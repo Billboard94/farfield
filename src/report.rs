@@ -146,7 +146,7 @@ pub fn build(sessions: &[InferenceSession], from: Millis, to: Millis, capture: &
     }
     let mut groups: Vec<Group> = groups.into_values().collect();
     for g in &mut groups {
-        g.destinations.sort_by(|a, b| (b.up + b.down).cmp(&(a.up + a.down)));
+        g.destinations.sort_by_key(|d| std::cmp::Reverse(d.up + d.down));
         g.far_flows = g.far_flows.max(g.destinations.iter().map(|d| d.flows).sum());
     }
     groups.sort_by(|a, b| rank(b.verdict).cmp(&rank(a.verdict)).then(b.inferring_ms.cmp(&a.inferring_ms)));

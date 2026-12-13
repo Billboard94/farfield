@@ -79,11 +79,12 @@ cargo build --release
 ./target/release/farfield
 ```
 
-Requires Rust 1.82 or newer. Platforms:
+Requires Rust 1.88 or newer. Platforms:
 
 - **macOS** (primary): `nettop`, libproc, csops and IORegistry. No root
   needed to watch. Silencing needs **Farfield Shield**, a Network Extension
-  (milestone M2).
+  in `shield/`. See [docs/shield.md](docs/shield.md) for how it works and
+  what a signed build needs.
 - **Linux** (watch-only for v1.0): sock_diag netlink and `/proc`. As an
   ordinary user you see your own processes in full and others' sockets without
   bytes. The `farfieldd` helper (milestone M3) gives full attribution.
@@ -171,7 +172,7 @@ All of these are plain text you can read and edit.
 |---|---|
 | M0 skeleton, CI, privacy checks, spike (`docs/spike-m0.md`) | done, except the signed Network Extension test build (needs the Developer ID) |
 | M1 watch: collectors, grouping, identity, labels, rules, TUI, CLI, inference watch | done |
-| M2 Farfield Shield (macOS) | in progress |
+| M2 Farfield Shield (macOS): app, filter extension, bridge, rules sync, `release --all` fallback, uninstall cleanup | code done and tested (`swift test`, unsigned build). Not yet run as an installed extension: that needs a Developer ID with the Network Extension entitlement ([docs/shield.md](docs/shield.md)) |
 | M3 farfieldd (Linux) | planned |
 | M4 polish | planned |
 

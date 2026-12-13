@@ -1,0 +1,99 @@
+# Farfield Shield: app + system extension + bridge. Generate with
+#   xcodegen generate
+# Build unsigned (CI, local checks):
+#   xcodebuild -project FarfieldShield.xcodeproj -scheme FarfieldShield CODE_SIGNING_ALLOWED=NO build
+# A working install needs a Developer ID with the Network Extension
+# entitlement: set DEVELOPMENT_TEAM (see docs/shield.md).
+name: FarfieldShield
+options:
+  bundleIdPrefix: com.nearfield.farfield
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+packages:
+  ShieldCore:
+    path: .
+settings:
+  base:
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    SWIFT_VERSION: 5.0
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: Developer ID Application
+    DEVELOPMENT_TEAM: ""
+    DEAD_CODE_STRIPPING: YES
+targets:
+  FarfieldShield:
+    type: application
+    platform: macOS
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nearfield.farfield.shield
+        INFOPLIST_FILE: Support/App-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Support/App.entitlements
+    dependencies:
+      - target: FarfieldShieldFilter
+        embed: true
+        codeSign: true
+      - target: farfield-shield-bridge
+        embed: false
+    postBuildScripts:
+      # The bridge and its LaunchAgent plist live inside the app bundle, so
+      # SMAppService can register it and code signing seals it with the app.
+      - name: Embed bridge
+        script: |
+          set -euo pipefail
+          app="${TARGET_BUILD_DIR}/${WRAPPER_NAME}/Contents"
+          mkdir -p "$app/MacOS" "$app/Library/LaunchAgents"
+          ditto "${BUILT_PRODUCTS_DIR}/farfield-shield-bridge" "$app/MacOS/farfield-shield-bridge"
+          ditto "${SRCROOT}/Support/com.nearfield.farfield.shield.bridge.plist" "$app/Library/LaunchAgents/com.nearfield.farfield.shield.bridge.plist"
+          if [ "${CODE_SIGNING_ALLOWED:-YES}" = "YES" ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            codesign --force --options runtime --timestamp --identifier com.nearfield.farfield.shield.bridge \
+              --sign "${EXPANDED_CODE_SIGN_IDENTITY}" "$app/MacOS/farfield-shield-bridge"
+            codesign --force --options runtime --timestamp --entitlements "${SRCROOT}/Support/App.entitlements" \
+              --sign "${EXPANDED_CODE_SIGN_IDENTITY}" "${TARGET_BUILD_DIR}/${WRAPPER_NAME}"
+          fi
+        inputFiles:
+          - $(BUILT_PRODUCTS_DIR)/farfield-shield-bridge
+          - $(SRCROOT)/Support/com.nearfield.farfield.shield.bridge.plist
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/MacOS/farfield-shield-bridge
+          - $(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Library/LaunchAgents/com.nearfield.farfield.shield.bridge.plist
+  FarfieldShieldFilter:
+    type: system-extension
+    platform: macOS
+    sources: [Filter]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nearfield.farfield.shield.filter
+        PRODUCT_NAME: com.nearfield.farfield.shield.filter
+        INFOPLIST_FILE: Support/Filter-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Support/Filter.entitlements
+        OTHER_LDFLAGS: -lbsm
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: ShieldCore
+        product: ShieldCore
+      - sdk: NetworkExtension.framework
+  farfield-shield-bridge:
+    type: tool
+    platform: macOS
+    sources: [Sources/farfield-shield-bridge]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nearfield.farfield.shield.bridge
+        INFOPLIST_FILE: Support/Bridge-Info.plist
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: ShieldCore
+        product: ShieldCore
+schemes:
+  FarfieldShield:
+    build:
+      targets:
+        FarfieldShield: all
+        FarfieldShieldFilter: all
+        farfield-shield-bridge: all

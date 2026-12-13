@@ -46,11 +46,28 @@ jobs:
           print("self-check:", sc)
           PY
 
+  shield:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShieldCore tests
+        working-directory: shield
+        run: swift test
+      - name: Unsigned app build
+        working-directory: shield
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project FarfieldShield.xcodeproj -scheme FarfieldShield -configuration Release \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          test -x "build/Build/Products/Release/FarfieldShield.app/Contents/MacOS/farfield-shield-bridge"
+          test -d "build/Build/Products/Release/FarfieldShield.app/Contents/Library/SystemExtensions/com.nearfield.farfield.shield.filter.systemextension"
+
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.82
+      - uses: dtolnay/rust-toolchain@1.88
       - run: cargo check --workspace --all-targets
 
   deny:

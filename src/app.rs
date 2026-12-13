@@ -54,6 +54,45 @@ struct AirlockDriver {
     retry_at: Option<Instant>,
 }
 
+/// The Shield extension's rules file (root-owned; ShieldConstants.rulesPath).
+pub const SHIELD_RULES_FILE: &str = "/Library/Application Support/Farfield Shield/rules.json";
+
+/// Deletes the Shield's rules file when the bridge can't be reached,
+/// through the standard macOS administrator prompt. The command is fixed:
+/// no part of it comes from input. Returns false when there is nothing to
+/// clear (no Shield installed, or not macOS).
+pub fn clear_shield_rules_file() -> Result<bool> {
+    if !cfg!(target_os = "macos") || std::fs::symlink_metadata(SHIELD_RULES_FILE).is_err() {
+        return Ok(false);
+    }
+    let script = format!("do shell script \"/bin/rm -f '{SHIELD_RULES_FILE}'\" with administrator privileges with prompt \"farfield wants to release every rule Farfield Shield enforces.\"");
+    let status = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(script).env_clear().status().context("running osascript")?;
+    anyhow::ensure!(status.success(), "the administrator prompt was cancelled");
+    Ok(true)
+}
+
+/// Adds every rule from rules.toml that the helper doesn't hold. Never
+/// removes: the helper may also hold "until restart" silences, which are
+/// deliberately not in the file. Returns how many rules were re-applied.
+pub fn sync_rules(h: &mut helper::Client, file: &crate::policy::RulesFile, now: Millis) -> Result<usize> {
+    let held = h.rules()?;
+    let mut n = 0;
+    for r in file.active_silence(now) {
+        let same = held.silenced.iter().any(|(id, until)| id == &r.id && *until == r.until);
+        if !same {
+            h.silence(&r.id, r.until, r.lan, false)?;
+            n += 1;
+        }
+    }
+    for d in &file.block_dest {
+        if !held.blocked_dests.contains(&d.cidr) {
+            h.block_dest(d.cidr)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// How long a silence lasts (F-ACT-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SilenceFor {
@@ -65,7 +104,7 @@ pub enum SilenceFor {
 impl SilenceFor {
     pub fn label(self) -> String {
         match self {
-            SilenceFor::Minutes(m) if m % 60 == 0 => format!("for {} h", m / 60),
+            SilenceFor::Minutes(m) if m.is_multiple_of(60) => format!("for {} h", m / 60),
             SilenceFor::Minutes(m) => format!("for {m} min"),
             SilenceFor::UntilRestart => "until restart".into(),
             SilenceFor::Always => "always".into(),
@@ -131,6 +170,11 @@ impl App {
             // helper without the op keeps its defaults.
             if h.can(&Cap::Silence) {
                 let _ = h.zones(cfg.lan, cfg.near_networks.clone());
+                // rules.toml is the source of truth (§11, F-ACT-8): re-apply
+                // what the helper lost (a reinstall, a cleared rules file).
+                if let Ok(rules) = Store::new(paths.clone()).load_rules() {
+                    let _ = sync_rules(h, &rules, crate::collector::probe::now_ms());
+                }
             }
         }
         let mode = match helper.as_ref().map(|h| h.kind) {
@@ -265,7 +309,7 @@ impl App {
             SilenceFor::Minutes(m) => Some(now + m * 60_000),
             SilenceFor::UntilRestart | SilenceFor::Always => None,
         };
-        self.helper_for(Cap::Silence)?.silence(id, until, lan)?;
+        self.helper_for(Cap::Silence)?.silence(id, until, lan, how == SilenceFor::UntilRestart)?;
         match how {
             SilenceFor::UntilRestart => {
                 self.session_silences.insert(id.clone(), None);
@@ -309,7 +353,15 @@ impl App {
         match helper_result {
             Ok(Ok(())) => Ok(format!("Released everything ({n} rules). Nothing is silenced or blocked.")),
             Ok(Err(e)) => Err(e),
-            Err(_) => Ok(format!("Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced.")),
+            Err(_) => match clear_shield_rules_file() {
+                // §10.4: the bridge is gone but the extension still enforces
+                // its own rules file. Deleting it releases everything.
+                Ok(true) => Ok(format!("Released everything ({n} rules). Farfield Shield's rules file was cleared; it stops enforcing within a second.")),
+                Ok(false) => Ok(format!("Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced.")),
+                Err(e) => Err(e.context(
+                    "rules.toml is cleared, but Farfield Shield may still enforce its rules: open Farfield Shield, or deactivate it in System Settings",
+                )),
+            },
         }
     }
 
@@ -587,5 +639,54 @@ mod tests {
             vec![(lms.to_string(), true), (lms.to_string(), false), (lms.to_string(), true), (lms.to_string(), false),],
             "never an `off` for Ollama or the unknown seal"
         );
+    }
+
+    #[test]
+    fn rules_file_is_pushed_to_the_helper() {
+        use crate::helper::{Ack, HelloReply, Op, Request, RulesReply};
+        use crate::policy::{DestRule, RulesFile, SilenceRule};
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            let mut seen = Vec::new();
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                let req: Request = serde_json::from_str(&line).unwrap();
+                line.clear();
+                let reply = match &req.op {
+                    Op::Hello => serde_json::to_string(&HelloReply { v: 1, caps: vec![Cap::Silence], version: "t".into() }).unwrap(),
+                    // The helper already holds one of the two silences.
+                    Op::Rules => serde_json::to_string(&RulesReply {
+                        v: 1,
+                        silenced: vec![(ServiceId::new("mac", "held"), None)],
+                        blocked_dests: vec![],
+                        airlocked: vec![],
+                    })
+                    .unwrap(),
+                    _ => serde_json::to_string(&Ack { v: 1, ok: true, error: None }).unwrap(),
+                };
+                seen.push(req.op);
+                writeln!(w, "{reply}").unwrap();
+            }
+            seen
+        });
+        let mut h = helper::Client::connect(&sock, helper::Kind::Shield).unwrap();
+        let rule = |id: &str, until| SilenceRule { id: ServiceId::new("mac", id), name: String::new(), until, lan: false, since: 0 };
+        let file = RulesFile {
+            silence: vec![rule("held", None), rule("missing", None), rule("expired", Some(5))],
+            block_dest: vec![DestRule { cidr: "203.0.113.0/24".parse().unwrap(), since: 0 }],
+        };
+        assert_eq!(sync_rules(&mut h, &file, 1_000).unwrap(), 2);
+        drop(h);
+        let seen = server.join().unwrap();
+        assert!(seen.iter().any(|o| matches!(o, Op::Silence { id, .. } if id.as_str() == "mac:missing")));
+        assert!(!seen.iter().any(|o| matches!(o, Op::Silence { id, .. } if id.as_str() != "mac:missing")), "{seen:?}");
+        assert!(seen.iter().any(|o| matches!(o, Op::BlockDest { .. })));
+        assert!(!seen.iter().any(|o| matches!(o, Op::Release { .. } | Op::ReleaseAll)), "sync never removes");
     }
 }

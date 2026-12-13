@@ -524,10 +524,8 @@ fn draw_services(buf: &mut Buffer, tui: &mut Tui, r: Rect) {
     let max = inner.right() - 1;
     if rows.is_empty() {
         let msg = if tui.search.is_empty() { present::EMPTY_PRIVATE } else { "No service matches." };
-        let mut y = inner.y;
-        for line in wrap(msg, (inner.width - 2) as usize) {
+        for (y, line) in (inner.y..).zip(wrap(msg, (inner.width - 2) as usize)) {
             put(buf, inner.x + 1, y, max, &line, t.fg(STEEL));
-            y += 1;
         }
     }
     let system_members = tui.system_members();
@@ -997,10 +995,9 @@ fn ctx_rules(buf: &mut Buffer, tui: &mut Tui, r: Rect) {
     if !enforced && items.iter().any(|i| !matches!(i, RuleItem::Trust { .. })) {
         let msg = crate::helper::Kind::for_platform().missing_text();
         let lines = wrap(msg, (max - x) as usize);
-        let mut yy = r.bottom().saturating_sub(1 + lines.len() as u16);
-        for l in lines {
+        let top = r.bottom().saturating_sub(1 + lines.len() as u16);
+        for (yy, l) in (top..).zip(lines) {
             put(buf, x, yy, max, &l, t.fg(AMBER));
-            yy += 1;
         }
     }
 }

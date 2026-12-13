@@ -1,0 +1,4 @@
+{"app_pid":500,"closed":null,"down":0,"event":"flow","flow":42,"inbound":false,"local":"192.168.1.10:50000","opened":1700000000000,"pid":90,"ppid":1,"proto":"tcp","remote":"[2a00:1450:4001::5]:443","service":"mac:com.spotify.client","up":0}
+{"closed":1700000001500,"down":90000,"event":"flow","flow":42,"inbound":false,"local":null,"opened":1700000000000,"pid":90,"proto":"tcp","remote":"[2a00:1450:4001::5]:443","service":"mac:com.spotify.client","up":4000}
+{"at":1700000002000,"event":"attempt","pid":77,"reason":"silence","remote":"13.107.4.50:443","service":"mac:com.microsoft.autoupdate"}
+{"count":3,"event":"lost"}

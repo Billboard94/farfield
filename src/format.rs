@@ -36,7 +36,7 @@ pub fn duration_ms(ms: u64) -> String {
     if ms < 1000 {
         return format!("{ms} ms");
     }
-    if ms % 1000 == 0 && ms < 60_000 {
+    if ms.is_multiple_of(1000) && ms < 60_000 {
         return format!("{} s", ms / 1000);
     }
     duration_s(ms / 1000)

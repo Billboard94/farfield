@@ -37,6 +37,10 @@ pub enum Op {
         until: Option<Millis>,
         #[serde(default)]
         lan: bool,
+        /// Ends with the boot session: the helper keeps it across its own
+        /// restarts but not across a reboot (F-ACT-1 "until restart").
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        until_restart: bool,
     },
     Release {
         id: ServiceId,
@@ -368,8 +372,8 @@ impl Client {
         }
     }
 
-    pub fn silence(&mut self, id: &ServiceId, until: Option<Millis>, lan: bool) -> Result<()> {
-        self.ack(Op::Silence { id: id.clone(), until, lan })
+    pub fn silence(&mut self, id: &ServiceId, until: Option<Millis>, lan: bool, until_restart: bool) -> Result<()> {
+        self.ack(Op::Silence { id: id.clone(), until, lan, until_restart })
     }
     pub fn release(&mut self, id: &ServiceId) -> Result<()> {
         self.ack(Op::Release { id: id.clone() })
@@ -414,7 +418,7 @@ mod tests {
 
     #[test]
     fn wire_format() {
-        let r = Request::new(Op::Silence { id: ServiceId::new("mac", "com.spotify.client"), until: None, lan: false });
+        let r = Request::new(Op::Silence { id: ServiceId::new("mac", "com.spotify.client"), until: None, lan: false, until_restart: false });
         assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"v":1,"op":"silence","id":"mac:com.spotify.client","until":null,"lan":false}"#);
         let r: Request = serde_json::from_str(r#"{"v":1,"op":"release_all"}"#).unwrap();
         assert_eq!(r.op, Op::ReleaseAll);
@@ -433,7 +437,7 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"v":1,"op":"exec","cmd":"rm -rf /"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"v":1,"op":"silence","id":"bogus:x","until":null}"#).map(|r| r.validate(now)).unwrap().is_err());
         assert!(serde_json::from_str::<Request>(r#"{"v":1,"op":"release","id":"path:relative"}"#).unwrap().validate(now).is_err());
-        let past = Request::new(Op::Silence { id: ServiceId::new("unit", "x.service"), until: Some(5), lan: false });
+        let past = Request::new(Op::Silence { id: ServiceId::new("unit", "x.service"), until: Some(5), lan: false, until_restart: false });
         assert!(past.validate(now).is_err());
         let all = Request::new(Op::BlockDest { cidr: "0.0.0.0/0".parse().unwrap() });
         assert!(all.validate(now).is_err());
@@ -478,7 +482,7 @@ mod tests {
         let mut c = Client::connect(&sock, Kind::Farfieldd).unwrap();
         assert!(c.can(&Cap::Silence));
         assert!(!c.can(&Cap::Airlock));
-        c.silence(&ServiceId::new("unit", "a.service"), None, false).unwrap();
+        c.silence(&ServiceId::new("unit", "a.service"), None, false, false).unwrap();
         assert_eq!(c.rules().unwrap().silenced.len(), 1);
         let err = c.release(&ServiceId::new("unit", "b.service")).unwrap_err();
         assert!(err.to_string().contains("not silenced"));
@@ -528,6 +532,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!sub.alive());
+    }
+
+    /// The Shield's encoder writes this file (shield/Tests/…/Golden); both
+    /// sides test against it, so the wire format can't drift.
+    #[test]
+    fn reads_the_shields_golden_events() {
+        let golden = include_str!("../shield/Tests/ShieldCoreTests/Golden/events.jsonl");
+        let events: Vec<Event> = golden.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"))).collect();
+        assert_eq!(events.len(), 4);
+        match &events[0] {
+            Event::Flow { flow, pid, ppid, app_pid, service, local, remote, closed, .. } => {
+                assert_eq!((*flow, *pid, *ppid, *app_pid), (42, 90, Some(1), Some(500)));
+                assert_eq!(service.as_str(), "mac:com.spotify.client");
+                assert_eq!(local.unwrap().to_string(), "192.168.1.10:50000");
+                assert_eq!(remote.to_string(), "[2a00:1450:4001::5]:443");
+                assert_eq!(*closed, None);
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(matches!(events[1], Event::Flow { closed: Some(1_700_000_001_500), up: 4_000, down: 90_000, local: None, .. }));
+        assert!(matches!(&events[2], Event::Attempt { reason: DropReason::Silence, pid: 77, .. }));
+        assert!(matches!(events[3], Event::Lost { count: 3 }));
+        // And the request the Shield's parser expects for "until restart".
+        let r = Request::new(Op::Silence { id: ServiceId::new("mac", "a"), until: None, lan: true, until_restart: true });
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"v":1,"op":"silence","id":"mac:a","until":null,"lan":true,"until_restart":true}"#);
     }
 
     #[test]

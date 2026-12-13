@@ -36,6 +36,10 @@ pub struct HelperState {
     pub running: bool,
     pub version: Option<String>,
     pub caps: Vec<String>,
+    /// Why the helper is unusable when its socket answers but the
+    /// handshake fails (e.g. the Shield's bridge runs but its filter is off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +62,12 @@ pub fn run(app: &mut App) -> Result<Report> {
         running: app.helper.is_some(),
         version: app.helper.as_ref().map(|h| h.hello.version.clone()),
         caps: app.helper.as_ref().map(|h| h.hello.caps.iter().map(|c| format!("{c:?}").to_lowercase()).collect()).unwrap_or_default(),
+        problem: match &app.helper {
+            Some(_) => None,
+            // Only worth saying when something is listening.
+            None if std::os::unix::net::UnixStream::connect(&socket).is_ok() => crate::helper::Client::connect(&socket, kind).err().map(|e| format!("{e:#}")),
+            None => None,
+        },
     };
 
     // P1 self-check (§14.1): run the collector against our own PID and
@@ -189,6 +199,9 @@ pub fn render(r: &Report) -> String {
             r.helper.socket,
             r.helper.caps.join(", ")
         );
+    } else if let Some(p) = &r.helper.problem {
+        let _ = writeln!(o, "helper      {} is installed but not working ({})", r.helper.name, r.helper.socket);
+        let _ = writeln!(o, "            {p}");
     } else {
         let _ = writeln!(o, "helper      {} is not running ({})", r.helper.name, r.helper.socket);
         let _ = writeln!(o, "            {}", crate::helper::Kind::for_platform().missing_text());

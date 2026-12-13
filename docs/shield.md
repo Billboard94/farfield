@@ -1,0 +1,99 @@
+# Farfield Shield
+
+Farfield Shield lets farfield silence services, block destinations and
+airlock local AI runtimes on macOS (§10.4). It has three parts, all in
+`shield/`:
+
+| Part | Runs as | Does |
+|---|---|---|
+| **Farfield Shield.app** (`App/`) | you, when opened | Installs and switches on the filter and the bridge. Has an Uninstall button. Makes no rules. |
+| **Filter** (`Filter/`), a Network Extension system extension | root | Sees every TCP and UDP flow. Allows near-field flows at once. Drops far-field flows from silenced, airlocked or blocked services and counts them as attempts. Reads byte *counts* only, never content. |
+| **Bridge** (`Sources/farfield-shield-bridge`), a LaunchAgent | you | Serves the §10.2 socket at `~/Library/Application Support/farfield/shield.sock` (mode 0600) and relays to the filter over XPC. |
+
+`ShieldCore` (`Sources/ShieldCore`) holds everything that can be tested
+without a signed extension: the protocol parser, service identity, zones,
+rules and their persistence, and the event log. Its tests mirror the Rust
+engine's, and both sides test against `Tests/ShieldCoreTests/Golden/events.jsonl`,
+so the wire format can't drift.
+
+## Security
+
+- Only your own user can connect to the socket (`getpeereid`). Only the
+  console user can change rules; anyone else gets read-only answers.
+- The filter re-parses and validates every request itself (SEC-3). The bridge
+  is not trusted.
+- The filter accepts XPC only from code signed by the same Team ID with the
+  bridge's identifier. Without a Team ID in its Info.plist it accepts nobody.
+- Identities come from the running code (`SecCode` from the flow's audit
+  token), cached per pid *and* pid version, so a reused pid cannot inherit a
+  silence or a trust decision.
+- Rule changes are logged to the unified log
+  (`log show --predicate 'subsystem == "com.nearfield.farfield.shield"'`).
+- No network connections, no DNS (P1, P2). Hostnames in flow endpoints are
+  ignored, never resolved.
+
+## Rules
+
+The filter keeps its rules in
+`/Library/Application Support/Farfield Shield/rules.json` (root, 0600).
+`rules.toml` in farfield's config stays the source of truth: farfield
+re-applies any rule the Shield is missing whenever it connects.
+
+- "Until restart" silences carry the boot session id and are dropped after a
+  reboot.
+- `farfield release --all` works with the app closed. If the bridge is gone,
+  farfield deletes the rules file through the standard administrator prompt;
+  the filter notices within a second and stops enforcing.
+- Uninstalling (the app's Uninstall button, or deleting the app) removes the
+  filter configuration, and the filter deletes its rules file. A reinstall
+  starts clean.
+
+## Build
+
+```sh
+cd shield
+swift test                      # ShieldCore tests, no signing needed
+xcodegen generate               # FarfieldShield.xcodeproj from project.yml
+xcodebuild -project FarfieldShield.xcodeproj -scheme FarfieldShield \
+  -configuration Release CODE_SIGNING_ALLOWED=NO build
+```
+
+The unsigned build checks that everything compiles and the bundle is laid out
+right. It cannot be installed.
+
+## What a working install needs
+
+System extensions only load when signed. Before Farfield Shield can be used:
+
+1. A Developer ID with the **Network Extension** capability
+   (content filter, system extension) granted by Apple.
+2. `DEVELOPMENT_TEAM` set in `project.yml`. It also names the XPC Mach service
+   (`<TEAM>.com.nearfield.farfield.shield.filter`) and the code-signing
+   requirement the filter checks the bridge against.
+3. Provisioning profiles for the app and the extension carrying those
+   entitlements, a hardened-runtime signature, and notarization.
+4. The app installed in `/Applications`, as macOS requires for system
+   extensions.
+
+Until then, silencing is not available on macOS and farfield stays in
+watch-only mode, which `farfield doctor` reports.
+
+## Integration checklist (signed build, test Mac or VM)
+
+Hosted CI can't run this, because system extensions need a person to
+approve them (§14.5):
+
+- [ ] Turn on: approve the extension and the login item; `farfield doctor`
+      shows the Shield with caps silence, block_dest, airlock, events,
+      delegation.
+- [ ] S3: silence an updater; new connections are dropped and its attempts
+      count in the TUI.
+- [ ] Silencing a service mid-download cuts the open connection.
+- [ ] Delegated attribution: a Safari download through `nsurlsessiond` shows
+      under Safari.
+- [ ] S10: airlock a runtime; a far-field request from it and from a child
+      `curl` is dropped; loopback callers still get answers.
+- [ ] S7: quit the bridge (`launchctl bootout gui/$UID/com.nearfield.farfield.shield.bridge`),
+      run `farfield release --all`, approve the prompt; every rule is gone.
+- [ ] Reboot: "always" silences survive, "until restart" ones don't.
+- [ ] Uninstall, then reinstall: no rules come back.
