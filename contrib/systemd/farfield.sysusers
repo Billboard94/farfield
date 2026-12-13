@@ -1,0 +1,3 @@
+# The group whose members may read farfieldd's attribution data.
+# Install to /usr/lib/sysusers.d/farfield.conf.
+g farfield -

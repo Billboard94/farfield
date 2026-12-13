@@ -216,6 +216,9 @@ impl App {
                 let source = collector::events::Source::live(h.path.clone(), h.kind);
                 Ok(Box::new(collector::events::EventMerger::new(inner, source)))
             }
+            // farfieldd sees every user's sockets (§10.3); the local
+            // collector stands in whenever it is unavailable.
+            Some(h) if h.can(&Cap::Attribution) => Ok(Box::new(collector::remote::RemoteCollector::new(h.path.clone(), inner))),
             _ => Ok(inner),
         }
     }

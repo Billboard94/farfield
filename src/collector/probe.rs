@@ -110,23 +110,32 @@ pub fn filter_models(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     v
 }
 
-/// SHA-256 of executables, cached by (path, size, mtime).
+/// Hashes by file identity (device, inode, size, mtime), so the same path
+/// in two mount namespaces (containers) is never confused.
 #[derive(Default)]
-pub struct HashCache {
-    map: HashMap<PathBuf, (u64, SystemTime, Option<String>)>,
+pub struct InodeHashCache {
+    map: HashMap<(u64, u64), (u64, SystemTime, Option<String>)>,
 }
 
-impl HashCache {
-    pub fn get(&mut self, path: &Path) -> Option<String> {
-        let md = std::fs::metadata(path).ok()?;
+impl InodeHashCache {
+    /// Hashes the file `open` refers to, e.g. `/proc/<pid>/exe`: the running
+    /// image itself, even when its path is in another mount namespace,
+    /// private /tmp included, or was deleted.
+    pub fn get(&mut self, open: &Path) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::metadata(open).ok()?;
         let mtime = md.modified().ok()?;
-        if let Some((len, mt, h)) = self.map.get(path) {
+        let key = (md.dev(), md.ino());
+        if let Some((len, mt, h)) = self.map.get(&key) {
             if *len == md.len() && *mt == mtime {
                 return h.clone();
             }
         }
-        let h = if md.len() <= HASH_LIMIT { sha256_file(path) } else { None };
-        self.map.insert(path.to_path_buf(), (md.len(), mtime, h.clone()));
+        let h = if md.len() <= HASH_LIMIT { sha256_file(open) } else { None };
+        if self.map.len() > 8192 {
+            self.map.clear();
+        }
+        self.map.insert(key, (md.len(), mtime, h.clone()));
         h
     }
 }
@@ -159,10 +168,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("bin");
         std::fs::write(&p, b"abc").unwrap();
-        let mut c = HashCache::default();
+        let mut c = InodeHashCache::default();
         assert_eq!(c.get(&p).as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
         assert_eq!(c.get(&p).as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
         assert_eq!(c.get(&d.path().join("missing")), None);
+        // A different file at the same path is a different binary.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(&p, b"abd").unwrap();
+        assert_ne!(c.get(&p).as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
     }
 
     #[test]

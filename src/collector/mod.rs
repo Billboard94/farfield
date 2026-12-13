@@ -5,6 +5,7 @@ pub mod events;
 pub mod linux_parse;
 pub mod nettop;
 pub mod probe;
+pub mod remote;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

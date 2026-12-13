@@ -1,0 +1,83 @@
+# farfieldd
+
+farfieldd is farfield's Linux helper (§10.3). On its own, farfield on Linux
+attributes only your own processes, because other users' `/proc/<pid>/fd`
+tables are closed to you. farfieldd runs as root and serves the full picture:
+every socket with its process, unit and code fingerprint, for watch and
+inference watch.
+
+**It is watch-only.** farfield doesn't block traffic on Linux (option C in
+§10.3). farfieldd refuses every rule operation. To silence an app on Linux,
+use OpenSnitch or Little Snitch for Linux.
+
+## Install
+
+```sh
+cargo build --release
+sudo install -m 0755 target/release/farfieldd /usr/bin/farfieldd
+sudo install -m 0644 contrib/systemd/farfieldd.service /etc/systemd/system/
+sudo install -m 0644 contrib/systemd/farfield.sysusers /usr/lib/sysusers.d/farfield.conf
+sudo systemd-sysusers
+sudo usermod -aG farfield "$USER"      # then log out and in again
+sudo systemctl enable --now farfieldd
+farfield doctor                         # mode: watch+farfieldd
+```
+
+## Who can see what
+
+- The socket is `/run/farfield/farfieldd.sock`, mode `0660`, group
+  `farfield`. Only root and members of that group can connect. farfieldd
+  checks the peer's credentials (`SO_PEERCRED`, and the groups of the peer
+  process itself) again on every connection (SEC-2).
+- A member sees what `farfield` shows: every user's processes that hold
+  sockets, their remote addresses, executable paths and code hashes. Add only
+  people who may see that.
+- farfieldd keeps nothing: no history, no logs beyond refusals and errors in
+  the journal.
+
+## Protocol
+
+The §10.2 protocol, with three ops that do something:
+
+| Op | Reply |
+|---|---|
+| `hello` | `{"v":1,"caps":["attribution"],"version":"…"}` |
+| `snapshot` | the whole sample: `sockets`, `processes`, `process_count`, plus `capabilities` and `collector` |
+| `rules` | an empty rule set |
+
+`silence`, `release`, `release_all`, `block_dest`, `unblock_dest` and
+`airlock` are refused with the watch-only explanation. Requests are limited
+to 64 KiB, and replies to 64 MiB. Samples are shared between clients for
+0.9 s and only taken while someone asks.
+
+## Hardening
+
+The unit (`contrib/systemd/farfieldd.service`) runs farfieldd as root with
+only `CAP_SYS_PTRACE` (reading other users' fd tables and `/proc/<pid>/exe`)
+and `CAP_DAC_READ_SEARCH`. It also sets:
+
+- `RestrictAddressFamilies=AF_UNIX AF_NETLINK` and `IPAddressDeny=any`, so it
+  can't open a network connection at all (P1);
+- `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp`,
+  `NoNewPrivileges`, `MemoryDenyWriteExecute`, and a `@system-service`
+  syscall filter.
+
+Executables are hashed through `/proc/<pid>/exe`, so binaries in a private
+`/tmp`, in containers or already deleted are still fingerprinted. Hashes
+are cached by inode, never by path.
+
+## Limits
+
+- UDP has no per-socket byte counters (§6.2); UDP rows show flows without
+  rates. An eBPF backend is planned for M4.
+- AI runtimes come from the shipped catalogue and `/etc/farfield/ai_runtimes.toml`.
+  A user's own `~/.config/farfield/ai_runtimes.toml` isn't read by the helper.
+- If farfieldd stops, farfield carries on with your own processes and says
+  so in its warnings, then reconnects by itself.
+
+## Tests
+
+`scripts/farfieldd-integration.sh` runs in CI on Ubuntu. It starts the root
+helper and checks the socket's mode and group, that a non-member is refused,
+that a member gets full attribution, that rules are refused, that farfieldd
+holds no inet socket, and that the unit file verifies.

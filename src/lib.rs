@@ -12,6 +12,7 @@ pub mod app;
 pub mod cli;
 pub mod collector;
 pub mod config;
+pub mod daemon;
 pub mod demo;
 pub mod doctor;
 pub mod engine;

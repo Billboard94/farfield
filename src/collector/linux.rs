@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::linux_parse::{self as lp, DiagChunk, DiagEntry};
-use super::probe::{self, AiProber, HashCache};
+use super::probe::{self, AiProber, InodeHashCache};
 use super::{Collector, Depth};
 use crate::ai::catalogue::Catalogue;
 use crate::model::{CodeIdentity, Millis, Pid, Proto};
@@ -35,7 +35,7 @@ pub struct LinuxCollector {
     diag_failed: bool,
     prober: AiProber,
     catalogue: Catalogue,
-    hashes: HashCache,
+    hashes: InodeHashCache,
     packages: PackageCache,
     known: HashMap<(Pid, Millis), Known>,
     /// socket inode → pid
@@ -78,7 +78,7 @@ impl LinuxCollector {
             diag_failed: false,
             prober: AiProber::new(catalogue, paths),
             catalogue: catalogue.clone(),
-            hashes: HashCache::default(),
+            hashes: InodeHashCache::default(),
             packages: PackageCache::default(),
             known: HashMap::new(),
             inodes: HashMap::new(),
@@ -202,7 +202,7 @@ impl LinuxCollector {
                 k.checked_system = true;
                 if let Some(exe) = k.exe.clone() {
                     if !k.deleted {
-                        k.fingerprint = self.hashes.get(&exe);
+                        k.fingerprint = self.hashes.get(&exe_link(pid));
                         k.os_component = k.group.system_unit && self.packages.is_system(&exe);
                     }
                 }
@@ -229,7 +229,7 @@ impl LinuxCollector {
         let os_component = has_sockets && system_unit && exe.as_deref().is_some_and(|e| !deleted && self.packages.is_system(e));
         let exe_name = exe.as_deref().and_then(|e| e.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| comm.to_string());
         let catalogue = AiProber::catalogue_match(&self.catalogue, &exe_name, None, group.unit.as_deref());
-        let fingerprint = if has_sockets && !deleted { exe.as_deref().and_then(|e| self.hashes.get(e)) } else { None };
+        let fingerprint = if has_sockets && !deleted && exe.is_some() { self.hashes.get(&exe_link(pid)) } else { None };
         let k = Known { exe, deleted, group, os_component, catalogue, fingerprint, checked_system: has_sockets };
         self.known.insert((pid, start), k.clone());
         k
@@ -399,6 +399,12 @@ impl Collector for LinuxCollector {
             "/proc".into()
         }
     }
+}
+
+/// The running image of `pid`, readable even when its path isn't (another
+/// mount namespace, a private /tmp).
+fn exe_link(pid: Pid) -> PathBuf {
+    PathBuf::from(format!("/proc/{pid}/exe"))
 }
 
 /// A netlink `NETLINK_SOCK_DIAG` socket. Requests are built from typed

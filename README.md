@@ -87,7 +87,8 @@ Requires Rust 1.88 or newer. Platforms:
   what a signed build needs.
 - **Linux** (watch-only for v1.0): sock_diag netlink and `/proc`. As an
   ordinary user you see your own processes in full and others' sockets without
-  bytes. The `farfieldd` helper (milestone M3) gives full attribution.
+  bytes. The `farfieldd` helper gives full attribution for every user; it
+  never blocks traffic. See [docs/farfieldd.md](docs/farfieldd.md).
 
 farfield refuses to run as root (`--i-know` overrides, for diagnostics only).
 
@@ -173,7 +174,7 @@ All of these are plain text you can read and edit.
 | M0 skeleton, CI, privacy checks, spike (`docs/spike-m0.md`) | done, except the signed Network Extension test build (needs the Developer ID) |
 | M1 watch: collectors, grouping, identity, labels, rules, TUI, CLI, inference watch | done |
 | M2 Farfield Shield (macOS): app, filter extension, bridge, rules sync, `release --all` fallback, uninstall cleanup | code done and tested (`swift test`, unsigned build). Not yet run as an installed extension: that needs a Developer ID with the Network Extension entitlement ([docs/shield.md](docs/shield.md)) |
-| M3 farfieldd (Linux) | planned |
+| M3 farfieldd (Linux): root helper, group-gated socket, full attribution, systemd unit | done. Tested end to end in CI on Ubuntu (`scripts/farfieldd-integration.sh`) |
 | M4 polish | planned |
 
 Differences from the spec (draft v0.2):

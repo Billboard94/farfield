@@ -34,7 +34,9 @@ jobs:
       - name: release build
         run: cargo build --release
       - name: privacy (P1 grep, P2/P3 symbols)
-        run: scripts/privacy-check.sh target/release/farfield
+        run: |
+          scripts/privacy-check.sh target/release/farfield
+          scripts/privacy-check.sh target/release/farfieldd
       - name: doctor self-check (P1)
         run: |
           ./target/release/farfield doctor --json > doctor.json
@@ -45,6 +47,9 @@ jobs:
           assert sc["ok"] and sc["far"] == 0, sc
           print("self-check:", sc)
           PY
+      - name: farfieldd integration (root helper, group gate, full attribution)
+        if: runner.os == 'Linux'
+        run: scripts/farfieldd-integration.sh target/release
 
   shield:
     runs-on: macos-latest
