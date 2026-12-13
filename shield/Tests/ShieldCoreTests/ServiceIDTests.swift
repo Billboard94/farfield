@@ -32,6 +32,19 @@ final class ServiceIDTests: XCTestCase {
                        "platform:com.apple.mail")
     }
 
+    func testOnlyTheSameSignerVouchesForABundleId() {
+        let chrome = BundleSigner(id: "com.google.Chrome", teamID: "EQHXZ8M8AV", platform: false)
+        XCTAssertTrue(chrome.vouches(for: team))
+        let other = CodeFacts(valid: true, adhoc: false, platform: false, identifier: "x", teamID: "OTHERTEAM1")
+        XCTAssertFalse(chrome.vouches(for: other), "another team's code in Chrome's bundle")
+        XCTAssertFalse(chrome.vouches(for: .unsigned))
+        XCTAssertFalse(chrome.vouches(for: CodeFacts(valid: true, adhoc: true, platform: false, identifier: "x", teamID: nil)))
+        XCTAssertFalse(chrome.vouches(for: CodeFacts(valid: false, adhoc: false, platform: false, identifier: "x", teamID: "EQHXZ8M8AV")))
+        let mail = BundleSigner(id: "com.apple.mail", teamID: nil, platform: true)
+        XCTAssertTrue(mail.vouches(for: CodeFacts(valid: true, adhoc: false, platform: true, identifier: "com.apple.mail", teamID: nil)))
+        XCTAssertFalse(mail.vouches(for: team), "a third party can't claim an Apple bundle's id")
+    }
+
     func testHostileNamesAreCleaned() {
         XCTAssertEqual(ServiceIdentity.derive(exe: "/tmp/\u{1b}[2J/x", bundleID: nil, code: .unsigned).raw, "path:/tmp/?[2J/x")
         let id = ServiceIdentity.derive(exe: "/Applications/W.app/Contents/MacOS/W", bundleID: "\u{200E}net.whatsapp.WhatsApp ",

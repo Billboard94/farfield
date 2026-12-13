@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Millis, ServiceId};
 use crate::net::Cidr;
-use crate::snapshot::{BlockedAttempt, SocketRecord};
+use crate::snapshot::{Capabilities, Snapshot};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Longest request or response line accepted, in bytes.
@@ -151,12 +151,17 @@ pub struct RulesReply {
     pub airlocked: Vec<ServiceId>,
 }
 
+/// farfieldd's whole sample: sockets (as §10.2 shows) and the processes
+/// that own them, which an unprivileged client cannot read itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotReply {
     pub v: u32,
-    pub sockets: Vec<SocketRecord>,
-    #[serde(default)]
-    pub blocked: Vec<BlockedAttempt>,
+    #[serde(flatten)]
+    pub snapshot: Snapshot,
+    /// What the helper's collector can see.
+    pub capabilities: Capabilities,
+    /// The helper's collector, for `doctor`.
+    pub collector: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

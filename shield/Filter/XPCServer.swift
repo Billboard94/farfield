@@ -6,11 +6,13 @@ import os
 /// the same team, with its own identifier, may connect.
 final class XPCServer: NSObject, NSXPCListenerDelegate, ShieldXPC {
     private let service: ShieldService
+    private let identities: IdentityResolver
     private var listener: NSXPCListener?
     private let logger = Logger(subsystem: ShieldConstants.subsystem, category: "xpc")
 
-    init(service: ShieldService) {
+    init(service: ShieldService, identities: IdentityResolver) {
         self.service = service
+        self.identities = identities
     }
 
     func start() {
@@ -54,8 +56,14 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, ShieldXPC {
         return true
     }
 
-    func request(_ line: Data, mayChange: Bool, reply: @escaping (Data) -> Void) {
-        reply(service.handle(line, mayChange: mayChange, now: nowMs()))
+    func request(_ line: Data, mayChange: Bool, peerToken: Data?, reply: @escaping (Data) -> Void) {
+        let requester: Requester
+        if case .known(let who) = identities.resolve(token: peerToken) {
+            requester = .known(service: who.service, ancestors: who.ancestors)
+        } else {
+            requester = .unknown
+        }
+        reply(service.handle(line, mayChange: mayChange, requester: requester, now: nowMs()))
     }
 
     func events(since: UInt64, reply: @escaping (Data, UInt64, UInt64) -> Void) {

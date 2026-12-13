@@ -129,7 +129,9 @@ impl MacCollector {
                 let info = self.bundles.get(&b);
                 group.bundle = Some(b);
                 group.bundle_name = info.name;
-                group.bundle_id = info.id;
+                // Only an id the bundle's own signer vouches for, and only
+                // when that signer also signed the running code.
+                group.bundle_id = info.signer.filter(|s| s.vouches_for(&identity)).map(|s| s.id);
             } else if self.depth == Depth::Full {
                 // Labels only set the kind (daemon/agent); the quick path
                 // skips the plist scan to stay fast.
@@ -304,16 +306,29 @@ impl Collector for MacCollector {
                 service_hint: None,
             });
         }
-        // Sockets whose process vanished between nettop and our walk keep a
-        // minimal record so their bytes are still counted.
+        // Sockets whose process vanished between nettop and our walk, or
+        // whose process info is unreadable, keep a minimal record so their
+        // bytes are still counted and attributed by name.
+        let mut unreadable = 0;
         for s in &net.sockets {
-            if !infos.contains_key(&s.pid) {
-                if let Some(p) = net.processes.iter().find(|p| p.pid == s.pid) {
-                    if !processes.iter().any(|r: &ProcessRecord| r.pid == p.pid) {
-                        processes.push(ProcessRecord { pid: p.pid, name: p.name.clone(), start: 0, ..Default::default() });
-                    }
-                }
+            if processes.iter().any(|r: &ProcessRecord| r.pid == s.pid) {
+                continue;
             }
+            let name = net
+                .processes
+                .iter()
+                .find(|p| p.pid == s.pid)
+                .map(|p| p.name.clone())
+                .or_else(|| libproc::name(s.pid))
+                .map(|n| crate::format::clean_name(&n))
+                .unwrap_or_else(|| format!("pid {}", s.pid));
+            if infos.contains_key(&s.pid) || libproc::exists(s.pid) {
+                unreadable += 1;
+            }
+            processes.push(ProcessRecord { pid: s.pid, name, start: 0, ..Default::default() });
+        }
+        if unreadable > 0 {
+            warnings.push(format!("{unreadable} process(es) with network sockets could not be inspected; they are shown by name only."));
         }
 
         self.known.retain(|k, _| alive.contains(k));

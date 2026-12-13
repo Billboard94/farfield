@@ -7,8 +7,10 @@ import os
 /// already checked.
 @objc public protocol ShieldXPC {
     /// One protocol request line. `mayChange` is the bridge's verdict that
-    /// the peer is the console user (§10.2).
-    func request(_ line: Data, mayChange: Bool, reply: @escaping (Data) -> Void)
+    /// the peer is the console user (§10.2); `peerToken` is the requesting
+    /// process's audit token (LOCAL_PEERTOKEN), so the extension can check
+    /// who is asking.
+    func request(_ line: Data, mayChange: Bool, peerToken: Data?, reply: @escaping (Data) -> Void)
     /// Event lines after sequence `since`, the newest sequence, and how many
     /// events were lost to overflow.
     func events(since: UInt64, reply: @escaping (Data, UInt64, UInt64) -> Void)
@@ -21,6 +23,12 @@ public enum ShieldConstants {
     /// The extension's rules file. Root-owned; `farfield release --all`
     /// deletes it with an authorization prompt when the bridge is gone.
     public static let rulesPath = "/Library/Application Support/Farfield Shield/rules.json"
+}
+
+/// The process behind a request, as far as the extension could tell.
+public enum Requester: Sendable {
+    case known(service: ServiceID, ancestors: [ServiceID])
+    case unknown
 }
 
 public final class ShieldService: @unchecked Sendable {
@@ -54,12 +62,12 @@ public final class ShieldService: @unchecked Sendable {
         return rules
     }
 
-    public func decide(service: ServiceID, ancestors: [ServiceID], remote: IPAddress, now: Millis) -> Decision {
+    public func decide(service: ServiceID, ancestors: [ServiceID], remote: IPAddress?, now: Millis) -> Decision {
         current.decide(service: service, ancestors: ancestors, remote: remote, now: now)
     }
 
     /// Handles one request line and returns the reply line.
-    public func handle(_ line: Data, mayChange: Bool, now: Millis) -> Data {
+    public func handle(_ line: Data, mayChange: Bool, requester: Requester, now: Millis) -> Data {
         let req: Request
         do {
             req = try Request.parse(line, now: now)
@@ -86,6 +94,11 @@ public final class ShieldService: @unchecked Sendable {
                 return Wire.ack("only the console user may change rules")
             }
             lock.lock()
+            if let refusal = refusal(req.op, requester: requester, now: now) {
+                lock.unlock()
+                logger.notice("refused a rule change: \(refusal, privacy: .public)")
+                return Wire.ack(refusal)
+            }
             let error = rules.apply(req.op)
             rules.expire(now: now)
             let r = rules
@@ -95,6 +108,18 @@ public final class ShieldService: @unchecked Sendable {
             logger.log("rule change: \(String(describing: req.op), privacy: .public)")
             onChange?(r)
             return Wire.ack()
+        }
+    }
+
+    /// Caller holds the lock.
+    private func refusal(_ op: Op, requester: Requester, now: Millis) -> String? {
+        switch requester {
+        case .known(let service, let ancestors) where rules.restricts(service: service, ancestors: ancestors, now: now):
+            return "a silenced or airlocked service (or a process it started) cannot change Farfield Shield's rules; run farfield from a terminal that isn't silenced"
+        case .unknown where rules.loosens(op):
+            return "could not identify the process asking to loosen a rule"
+        default:
+            return nil
         }
     }
 

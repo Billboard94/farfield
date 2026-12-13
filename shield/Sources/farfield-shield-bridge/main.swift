@@ -49,12 +49,12 @@ final class ExtensionLink: @unchecked Sendable {
     }
 
     /// Synchronous call with a 3 s budget, like the protocol's own timeouts.
-    func request(_ line: Data, mayChange: Bool) -> Data {
+    func request(_ line: Data, mayChange: Bool, peerToken: Data?) -> Data {
         let done = DispatchSemaphore(value: 0)
         var out = Wire.ack("Farfield Shield's filter is not active. Open Farfield Shield and allow it in System Settings → General → Login Items & Extensions.")
         let box = NSLock()
         guard let p = proxy({ _ in done.signal() }) else { return out }
-        p.request(line, mayChange: mayChange) { reply in
+        p.request(line, mayChange: mayChange, peerToken: peerToken) { reply in
             box.lock()
             out = reply
             box.unlock()
@@ -93,6 +93,15 @@ func consoleUID() -> uid_t? {
     var uid: uid_t = 0
     guard let name = SCDynamicStoreCopyConsoleUser(nil, &uid, nil) as String?, name != "loginwindow" else { return nil }
     return uid
+}
+
+/// The connecting process's audit token, so the extension can tell which
+/// service is asking (a silenced one may not change rules).
+func peerToken(_ fd: Int32) -> Data? {
+    var token = audit_token_t()
+    var len = socklen_t(MemoryLayout<audit_token_t>.size)
+    guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &len) == 0, len == MemoryLayout<audit_token_t>.size else { return nil }
+    return withUnsafeBytes(of: &token) { Data($0) }
 }
 
 func peerUID(_ fd: Int32) -> uid_t? {
@@ -210,10 +219,12 @@ func serve(_ fd: Int32, link: ExtensionLink) {
         logger.notice("refused a connection from another user")
         return
     }
+    // Taken once, at connect: the process that opened the connection.
+    let token = peerToken(fd)
     let reader = LineReader(fd: fd)
     while let line = reader.next() {
         let mayChange = consoleUID() == uid
-        let reply = link.request(line, mayChange: mayChange)
+        let reply = link.request(line, mayChange: mayChange, peerToken: token)
         guard writeAll(fd, reply) else { return }
         if isSubscribe(line), reply.range(of: Data("\"ok\":true".utf8)) != nil {
             stream(fd, link: link)

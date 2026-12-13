@@ -34,6 +34,30 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(r.isEmpty)
     }
 
+    func testUnknownRemoteFailsClosed() {
+        var r = RuleSet()
+        XCTAssertEqual(r.decide(service: spotify, remote: nil, now: 0), .allow)
+        r.apply(.silence(id: spotify, until: nil, lan: false, untilRestart: false))
+        r.apply(.airlock(id: ollama, on: true))
+        XCTAssertEqual(r.decide(service: spotify, remote: nil, now: 0), .drop(.silence), "unknown counts as far")
+        XCTAssertEqual(r.decide(service: curl, ancestors: [ollama], remote: nil, now: 0), .drop(.airlock))
+        XCTAssertEqual(r.decide(service: curl, remote: nil, now: 0), .allow)
+        XCTAssertTrue(r.hasIdentityRules)
+    }
+
+    func testLoosening() {
+        var r = RuleSet()
+        XCTAssertFalse(r.loosens(.silence(id: spotify, until: nil, lan: false, untilRestart: false)), "a new silence tightens")
+        r.apply(.silence(id: spotify, until: nil, lan: true, untilRestart: false))
+        XCTAssertTrue(r.loosens(.silence(id: spotify, until: 5, lan: false, untilRestart: false)), "replacing one can shorten it")
+        XCTAssertTrue(r.loosens(.airlock(id: ollama, on: false)))
+        XCTAssertFalse(r.loosens(.airlock(id: ollama, on: true)))
+        XCTAssertTrue(r.loosens(.zones(lanNear: true, near: [])))
+        XCTAssertFalse(r.loosens(.blockDest(CIDR("10.0.0.0/8")!)))
+        XCTAssertTrue(r.restricts(service: curl, ancestors: [spotify], now: 0))
+        XCTAssertFalse(r.restricts(service: curl, ancestors: [], now: 0))
+    }
+
     func testExpiry() {
         var r = RuleSet()
         r.apply(.silence(id: spotify, until: 10_000, lan: false, untilRestart: false))

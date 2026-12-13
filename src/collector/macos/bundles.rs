@@ -19,35 +19,54 @@ pub fn outer_bundle(exe: &Path) -> Option<PathBuf> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleInfo {
-    pub id: Option<String>,
+    /// The bundle's signed identity; `None` when it is unsigned, ad-hoc
+    /// signed, or was changed after signing.
+    pub signer: Option<super::codesign::BundleSigner>,
+    /// Display name only: from the signature if there is one, otherwise
+    /// from the Info.plist on disk.
     pub name: Option<String>,
 }
 
 pub fn read_bundle(bundle: &Path) -> BundleInfo {
-    let plist = bundle.join("Contents/Info.plist");
-    let Ok(v) = plist::Value::from_file(&plist) else {
-        return BundleInfo::default();
-    };
-    let Some(d) = v.as_dictionary() else { return BundleInfo::default() };
-    let s = |k: &str| d.get(k).and_then(|v| v.as_string()).map(crate::format::clean_name).filter(|s| !s.is_empty() && s.len() <= 256);
-    BundleInfo { id: s("CFBundleIdentifier"), name: s("CFBundleDisplayName").or_else(|| s("CFBundleName")) }
+    let signer = super::codesign::bundle_signer(bundle);
+    let name = signer.as_ref().and_then(|s| s.name.clone()).or_else(|| disk_name(bundle));
+    BundleInfo { signer, name }
 }
 
+fn disk_name(bundle: &Path) -> Option<String> {
+    let v = plist::Value::from_file(bundle.join("Contents/Info.plist")).ok()?;
+    let d = v.as_dictionary()?;
+    let s = |k: &str| d.get(k).and_then(|v| v.as_string()).map(crate::format::clean_name).filter(|s| !s.is_empty() && s.len() <= 256);
+    s("CFBundleDisplayName").or_else(|| s("CFBundleName"))
+}
+
+/// Bundles by path, re-read when the Info.plist or the main executable
+/// changes (an edit after launch must not keep a validated id).
 #[derive(Default)]
 pub struct BundleCache {
-    map: HashMap<PathBuf, BundleInfo>,
+    map: HashMap<PathBuf, (Stamp, BundleInfo)>,
+}
+
+type Stamp = (Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+
+fn stamp(bundle: &Path) -> Stamp {
+    let m = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    (m(bundle.join("Contents/Info.plist")), m(bundle.join("Contents/MacOS")))
 }
 
 impl BundleCache {
     pub fn get(&mut self, bundle: &Path) -> BundleInfo {
-        if let Some(b) = self.map.get(bundle) {
-            return b.clone();
+        let now = stamp(bundle);
+        if let Some((s, b)) = self.map.get(bundle) {
+            if *s == now {
+                return b.clone();
+            }
         }
         let b = read_bundle(bundle);
         if self.map.len() > 4096 {
             self.map.clear();
         }
-        self.map.insert(bundle.to_path_buf(), b.clone());
+        self.map.insert(bundle.to_path_buf(), (now, b.clone()));
         b
     }
 }
@@ -157,6 +176,6 @@ mod tests {
     #[test]
     fn reads_system_bundle() {
         let b = read_bundle(Path::new("/System/Applications/Calculator.app"));
-        assert_eq!(b.id.as_deref(), Some("com.apple.calculator"));
+        assert_eq!(b.signer.as_ref().map(|s| s.id.as_str()), Some("com.apple.calculator"));
     }
 }

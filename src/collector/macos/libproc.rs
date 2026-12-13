@@ -359,6 +359,13 @@ pub fn cs_team(pid: Pid) -> Option<String> {
     cs_blob(pid, CS_OPS_TEAMID).filter(|t| t.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// Whether `pid` is a live process (signal 0 reaches it, or it exists but
+/// belongs to someone else).
+pub fn exists(pid: Pid) -> bool {
+    // SAFETY: signal 0 performs only the existence and permission checks.
+    pid > 0 && (unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
 /// Command-line-free process name, for processes we cannot inspect.
 pub fn name(pid: Pid) -> Option<String> {
     let mut buf = [0u8; 256];

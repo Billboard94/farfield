@@ -12,8 +12,10 @@ final class ServiceTests: XCTestCase {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    func call(_ s: ShieldService, _ line: String, may: Bool = true) -> [String: Any] {
-        let reply = s.handle(Data(line.utf8), mayChange: may, now: 1_000)
+    let farfield = Requester.known(service: try! ServiceID(parsing: "path:/opt/homebrew/bin/farfield"), ancestors: [try! ServiceID(parsing: "mac:com.apple.Terminal")])
+
+    func call(_ s: ShieldService, _ line: String, may: Bool = true, from: Requester? = nil) -> [String: Any] {
+        let reply = s.handle(Data(line.utf8), mayChange: may, requester: from ?? farfield, now: 1_000)
         XCTAssertEqual(reply.last, 0x0A)
         return (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] ?? [:]
     }
@@ -64,6 +66,36 @@ final class ServiceTests: XCTestCase {
         XCTAssertTrue(s.current.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.path))
         XCTAssertTrue(ShieldService(store: store, bootID: "b", version: "test", now: 0).current.isEmpty, "a reinstall starts clean")
+    }
+
+    /// A silenced binary must not be able to release itself, directly or
+    /// by starting farfield, and an unidentified caller may only tighten.
+    func testSilencedServicesCannotLoosenRules() {
+        let s = ShieldService(store: nil, bootID: "b", version: "test", now: 0)
+        let bad = try! ServiceID(parsing: "path:/tmp/x/uploader")
+        XCTAssertEqual(call(s, #"{"v":1,"op":"silence","id":"path:/tmp/x/uploader","until":null}"#)["ok"] as? Bool, true)
+
+        let itself = Requester.known(service: bad, ancestors: [])
+        let child = Requester.known(service: try! ServiceID(parsing: "path:/opt/homebrew/bin/farfield"), ancestors: [bad])
+        for who in [itself, child] {
+            for op in [#"{"v":1,"op":"release_all"}"#, #"{"v":1,"op":"release","id":"path:/tmp/x/uploader"}"#,
+                       #"{"v":1,"op":"silence","id":"path:/tmp/x/uploader","until":2000}"#, #"{"v":1,"op":"silence","id":"mac:other","until":null}"#] {
+                let r = call(s, op, from: who)
+                XCTAssertEqual(r["ok"] as? Bool, false, op)
+                XCTAssertTrue((r["error"] as? String)?.contains("cannot change") == true)
+            }
+        }
+        XCTAssertNotNil(s.current.silences[bad], "still silenced")
+
+        // Unknown requester: tightening is fine, loosening is not.
+        XCTAssertEqual(call(s, #"{"v":1,"op":"block_dest","cidr":"203.0.113.0/24"}"#, from: .unknown)["ok"] as? Bool, true)
+        XCTAssertEqual(call(s, #"{"v":1,"op":"unblock_dest","cidr":"203.0.113.0/24"}"#, from: .unknown)["ok"] as? Bool, false)
+        XCTAssertEqual(call(s, #"{"v":1,"op":"release_all"}"#, from: .unknown)["ok"] as? Bool, false)
+        XCTAssertEqual(call(s, #"{"v":1,"op":"rules"}"#, from: itself)["v"] as? Int, 1, "reading is always fine")
+
+        // farfield from an ordinary terminal can.
+        XCTAssertEqual(call(s, #"{"v":1,"op":"release_all"}"#)["ok"] as? Bool, true)
+        XCTAssertTrue(s.current.isEmpty)
     }
 
     func testEventLog() {

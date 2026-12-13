@@ -20,6 +20,12 @@ so the wire format can't drift.
 
 - Only your own user can connect to the socket (`getpeereid`). Only the
   console user can change rules; anyone else gets read-only answers.
+- The bridge passes the connecting process's audit token to the filter. A
+  process that is silenced or airlocked, or was started by one, cannot change
+  rules at all, so a silenced binary can't release itself, even by running
+  `farfield`. A caller the filter can't identify may only tighten rules.
+  What remains: another, unrestricted program running as you can still use
+  farfield's socket, just as it could run `farfield release --all`.
 - The filter re-parses and validates every request itself (SEC-3). The bridge
   is not trusted.
 - The filter accepts XPC only from code signed by the same Team ID with the
@@ -27,6 +33,16 @@ so the wire format can't drift.
 - Identities come from the running code (`SecCode` from the flow's audit
   token), cached per pid *and* pid version, so a reused pid cannot inherit a
   silence or a trust decision.
+- A bundle id is used only when the bundle's own signature binds it and the
+  same signer (Team ID, or Apple) signed the running code. An Info.plist edited
+  after signing, or an id copied into someone else's bundle, is ignored, and
+  the signing identifier is used instead. farfield's engine applies the same
+  rule, so both name every service the same way.
+- Every doubt resolves towards the rules. Blocked destinations are checked
+  before identity. A flow with an unknown remote counts as far field. A
+  process that can't be identified is dropped while any silence or airlock is
+  in force. A flow missing from the filter's table is evaluated again, never
+  passed through.
 - Rule changes are logged to the unified log
   (`log show --predicate 'subsystem == "com.nearfield.farfield.shield"'`).
 - No network connections, no DNS (P1, P2). Hostnames in flow endpoints are

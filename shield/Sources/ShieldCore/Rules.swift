@@ -65,18 +65,49 @@ public struct RuleSet: Equatable, Sendable {
         silences = silences.filter { $0.value.until.map { $0 > now } ?? true }
     }
 
+    /// Whether `remote` is in a blocked destination range. Needs no
+    /// identity, so it is checked first.
+    public func isBlocked(_ remote: IPAddress?) -> Bool {
+        remote.map { r in blocked.contains(where: { $0.contains(r) }) } ?? false
+    }
+
     /// The verdict for a flow from `service` (or a process descending from
-    /// one of `ancestors`, for airlock's spawned scope) to `remote`.
-    public func decide(service: ServiceID, ancestors: [ServiceID] = [], remote: IPAddress, now: Millis) -> Decision {
-        if blocked.contains(where: { $0.contains(remote) }) { return .drop(.blockDest) }
-        let silence = silences[service].flatMap { s in s.until.map { $0 > now } ?? true ? s : nil }
-        switch zones.classify(remote) {
+    /// one of `ancestors`, for airlock's spawned scope) to `remote`. An
+    /// unknown remote counts as far field: fail closed.
+    public func decide(service: ServiceID, ancestors: [ServiceID] = [], remote: IPAddress?, now: Millis) -> Decision {
+        if isBlocked(remote) { return .drop(.blockDest) }
+        let silence = activeSilence(service, now: now)
+        switch remote.map(zones.classify) ?? .far {
         case .near:
             return silence?.lan == true ? .drop(.silence) : .allow
         case .far:
             if silence != nil { return .drop(.silence) }
             if airlocked.contains(service) || ancestors.contains(where: airlocked.contains) { return .drop(.airlock) }
             return .allow
+        }
+    }
+
+    private func activeSilence(_ id: ServiceID, now: Millis) -> Silence? {
+        silences[id].flatMap { s in s.until.map { $0 > now } ?? true ? s : nil }
+    }
+
+    /// Whether any rule is about identities (as opposed to destinations).
+    public var hasIdentityRules: Bool { !silences.isEmpty || !airlocked.isEmpty }
+
+    /// A process that is, or descends from, a silenced or airlocked service.
+    /// It may not change rules: a silenced binary must not release itself.
+    public func restricts(service: ServiceID, ancestors: [ServiceID], now: Millis) -> Bool {
+        ([service] + ancestors).contains { activeSilence($0, now: now) != nil || airlocked.contains($0) }
+    }
+
+    /// Whether applying `op` could let traffic through that is dropped now.
+    public func loosens(_ op: Op) -> Bool {
+        switch op {
+        case .release, .releaseAll, .unblockDest, .zones: return true
+        case .airlock(_, let on): return !on
+        // Replacing a silence can shorten it or drop its `lan` scope.
+        case .silence(let id, _, _, _): return silences[id] != nil
+        case .blockDest, .hello, .snapshot, .subscribe, .rules: return false
         }
     }
 

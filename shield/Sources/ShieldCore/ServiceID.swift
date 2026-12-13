@@ -102,12 +102,35 @@ public enum ServiceIdentity {
         }
     }
 
-    static func cleanName(_ s: String) -> String {
+    public static func cleanName(_ s: String) -> String {
         String(String.UnicodeScalarView(s.unicodeScalars.filter { !isUnsafe($0) })).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func printable(_ s: String) -> String {
         guard s.unicodeScalars.contains(where: isUnsafe) else { return s }
         return String(String.UnicodeScalarView(s.unicodeScalars.map { isUnsafe($0) ? "?" : $0 }))
+    }
+}
+
+/// A bundle's identity as its own valid signature states it (mirrors the
+/// engine's `BundleSigner`).
+public struct BundleSigner: Equatable, Sendable {
+    public let id: String
+    public let teamID: String?
+    public let platform: Bool
+
+    public init(id: String, teamID: String?, platform: Bool) {
+        self.id = id
+        self.teamID = teamID
+        self.platform = platform
+    }
+
+    /// The bundle's signer also signed the running code, so the bundle id
+    /// may name it. An id in someone else's bundle never qualifies.
+    public func vouches(for code: CodeFacts) -> Bool {
+        guard code.valid, !code.adhoc else { return false }
+        if code.platform { return platform }
+        guard let team = code.teamID else { return false }
+        return !platform && teamID == team
     }
 }
