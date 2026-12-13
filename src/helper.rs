@@ -144,6 +144,114 @@ pub struct Ack {
     pub error: Option<String>,
 }
 
+/// Why the Shield dropped a flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropReason {
+    Silence,
+    BlockDest,
+    Airlock,
+}
+
+/// One event from `subscribe` (macOS Shield). Flow events are sent when a
+/// far-field flow opens and when it closes, with byte counts taken from the
+/// filter's data callbacks (lengths only: P3). `service` is the identity the
+/// Shield computed from the flow's audit token, the same rules as the
+/// engine's grouping (§5.1). `app_pid` is the originating app when the flow
+/// was made on its behalf (§6.5), as `sourceAppAuditToken` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Flow {
+        flow: u64,
+        pid: crate::model::Pid,
+        #[serde(default)]
+        ppid: Option<crate::model::Pid>,
+        #[serde(default)]
+        app_pid: Option<crate::model::Pid>,
+        service: ServiceId,
+        proto: crate::model::Proto,
+        local: Option<std::net::SocketAddr>,
+        remote: std::net::SocketAddr,
+        #[serde(default)]
+        inbound: bool,
+        opened: Millis,
+        #[serde(default)]
+        closed: Option<Millis>,
+        #[serde(default)]
+        up: u64,
+        #[serde(default)]
+        down: u64,
+    },
+    Attempt {
+        service: ServiceId,
+        pid: crate::model::Pid,
+        remote: std::net::SocketAddr,
+        at: Millis,
+        reason: DropReason,
+    },
+    /// The subscriber fell behind and events were dropped.
+    Lost {
+        count: u64,
+    },
+}
+
+/// A `subscribe` stream on its own connection, read on its own thread.
+pub struct Subscription {
+    pub rx: crossbeam_channel::Receiver<Event>,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Subscription {
+    /// Opens a second connection and subscribes. Events arrive on `rx`
+    /// until the helper goes away; `alive` then turns false.
+    pub fn start(path: &Path, kind: Kind) -> Result<Self> {
+        let mut c = Client::connect(path, kind)?;
+        if !c.can(&Cap::Events) {
+            bail!("{} does not offer events", kind.name());
+        }
+        c.ack(Op::Subscribe)?;
+        // The stream is long-lived: no read timeout from here on.
+        c.stream.get_ref().set_read_timeout(None)?;
+        let (tx, rx) = crossbeam_channel::bounded(65_536);
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = alive.clone();
+        std::thread::Builder::new().name("farfield-events".into()).spawn(move || {
+            let mut reader = c.stream;
+            let mut line = String::new();
+            let mut lost = 0u64;
+            loop {
+                line.clear();
+                match (&mut reader).take(MAX_LINE as u64).read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                // Unknown or malformed events are skipped, not fatal: a newer
+                // Shield may send kinds this build does not know.
+                let Ok(ev) = serde_json::from_str::<Event>(&line) else { continue };
+                match tx.try_send(ev) {
+                    Ok(()) => {}
+                    // The collector is behind: drop, and say so in the stream.
+                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        lost += 1;
+                        continue;
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
+                }
+                if lost > 0 && tx.try_send(Event::Lost { count: lost }).is_ok() {
+                    lost = 0;
+                }
+            }
+            flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        })?;
+        Ok(Subscription { rx, alive })
+    }
+
+    pub fn alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Which helper this platform uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

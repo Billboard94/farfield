@@ -83,6 +83,10 @@ pub struct ProcessRecord {
     /// system unit (§7.3).
     pub os_component: bool,
     pub ai: AiProbe,
+    /// The service this process belongs to, when a helper already worked it
+    /// out (a process that exited before the collector could inspect it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_hint: Option<crate::model::ServiceId>,
 }
 
 /// Platform facts used for grouping (§5.1), most specific first.
@@ -144,4 +148,84 @@ pub struct Capabilities {
     pub gpu_time: bool,
     /// Passive hostname source active.
     pub passive_dns: bool,
+}
+
+impl Snapshot {
+    /// True when no string from the outside world (process and bundle
+    /// names, paths, models, hostnames) carries a control, bidi or invisible
+    /// character. Such text ends up in the terminal and in JSON output.
+    pub fn is_clean(&self) -> bool {
+        let ok = |s: &str| !s.chars().any(crate::format::is_unsafe);
+        let okp = |p: &std::path::Path| ok(&p.to_string_lossy());
+        self.processes.iter().all(|p| {
+            ok(&p.name)
+                && p.exe.as_deref().is_none_or(okp)
+                && p.group.bundle.as_deref().is_none_or(okp)
+                && [&p.group.bundle_name, &p.group.bundle_id, &p.group.launchd_label, &p.group.unit, &p.fingerprint].iter().all(|o| o.as_deref().is_none_or(ok))
+                && p.group.sandbox_app.as_ref().is_none_or(|(a, b)| ok(a) && ok(b))
+                && p.ai.models.iter().all(|m| ok(m))
+                && p.ai.model_files.iter().all(|m| okp(m))
+        }) && self.sockets.iter().all(|s| ok(&s.state_text))
+            && self.hostnames.iter().all(|(_, h)| ok(h))
+            && self.warnings.iter().all(|w| ok(w))
+    }
+
+    /// Replaces every unsafe character with `?` (see [`Snapshot::is_clean`]).
+    /// Deterministic, so identities derived from cleaned paths stay stable.
+    pub fn sanitize(&mut self) {
+        use crate::format::printable;
+        let fix = |s: &mut String| {
+            if let std::borrow::Cow::Owned(o) = printable(s) {
+                *s = o;
+            }
+        };
+        let fixp = |p: &mut PathBuf| {
+            let s = p.to_string_lossy();
+            if let std::borrow::Cow::Owned(o) = printable(&s) {
+                *p = PathBuf::from(o);
+            }
+        };
+        for p in &mut self.processes {
+            fix(&mut p.name);
+            p.exe.as_mut().map(fixp);
+            p.group.bundle.as_mut().map(fixp);
+            for o in [&mut p.group.bundle_name, &mut p.group.bundle_id, &mut p.group.launchd_label, &mut p.group.unit, &mut p.fingerprint] {
+                o.as_mut().map(fix);
+            }
+            if let Some((a, b)) = p.group.sandbox_app.as_mut() {
+                fix(a);
+                fix(b);
+            }
+            p.ai.models.iter_mut().for_each(fix);
+            p.ai.model_files.iter_mut().for_each(fixp);
+        }
+        self.sockets.iter_mut().for_each(|s| fix(&mut s.state_text));
+        self.hostnames.iter_mut().for_each(|(_, h)| fix(h));
+        self.warnings.iter_mut().for_each(fix);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_hostile_names() {
+        let mut s = Snapshot::default();
+        s.processes.push(ProcessRecord {
+            pid: 1,
+            name: "evil\u{1b}]52;c;AAAA\u{7}".into(),
+            exe: Some("/tmp/\u{1b}[2J/x".into()),
+            ai: AiProbe { models: vec!["m\u{202E}odel".into()], ..Default::default() },
+            ..Default::default()
+        });
+        assert!(!s.is_clean());
+        s.sanitize();
+        assert!(s.is_clean());
+        assert_eq!(s.processes[0].name, "evil?]52;c;AAAA?");
+        assert_eq!(s.processes[0].exe.as_deref(), Some(std::path::Path::new("/tmp/?[2J/x")));
+        let mut again = s.clone();
+        again.sanitize();
+        assert_eq!(again, s, "idempotent");
+    }
 }

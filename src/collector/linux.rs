@@ -365,6 +365,7 @@ impl Collector for LinuxCollector {
                 exe_replaced: k.deleted,
                 os_component: k.os_component,
                 ai,
+                service_hint: None,
             });
         }
 

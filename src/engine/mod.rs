@@ -494,7 +494,9 @@ pub fn evaluate(mut prev: State, snap: &Snapshot, ctx: &Ctx<'_>) -> State {
         svc.exe_paths = members.iter().filter_map(|p| p.exe.clone()).collect();
         if let Some(best) = members.iter().find(|p| p.identity != CodeIdentity::Unknown).or(members.first()) {
             svc.identity = worst_identity(&members).unwrap_or_else(|| best.identity.clone());
-            svc.fingerprint = members.iter().find_map(|p| p.fingerprint.clone()).or(svc.fingerprint.take());
+            // This sample's identity only: carrying an earlier fingerprint
+            // over a missing one would let replaced code keep the old trust.
+            svc.fingerprint = members.iter().find_map(|p| p.fingerprint.clone());
         }
         svc.facts = Facts {
             temp_exe: members.iter().filter_map(|p| p.exe.as_ref()).find(|e| rules::in_temp_location(e, &ctx.downloads)).cloned(),
@@ -661,6 +663,11 @@ fn trust_state(svc: &Service, policy: &Policy, now: Millis) -> TrustState {
     match policy.trusted.get(&svc.id) {
         Some(e) => match (&e.fingerprint, &svc.fingerprint) {
             (Some(a), Some(b)) if a != b => TrustState::Suspended,
+            // Trust was bound to an identity that can't be verified now (an
+            // unreadable or oversized executable). Fail closed as soon as it
+            // matters: when the service reaches the far field. Quiet services
+            // keep their state; Linux hashes only socket owners.
+            (Some(_), None) if svc.last_far_activity == Some(now) => TrustState::Suspended,
             _ => TrustState::Trusted,
         },
         None => TrustState::Unknown,

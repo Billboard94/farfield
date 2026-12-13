@@ -73,7 +73,7 @@ impl AsnTable {
         let mut orgs = Vec::with_capacity(n_org);
         for _ in 0..n_org {
             let len = r.u16()? as usize;
-            orgs.push(String::from_utf8_lossy(r.take(len)?).into_owned());
+            orgs.push(crate::format::clean_name(&String::from_utf8_lossy(r.take(len)?)));
         }
         let mut v4 = Vec::with_capacity(n4);
         let mut last_end: Option<u32> = None;

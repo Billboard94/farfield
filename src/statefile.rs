@@ -121,6 +121,11 @@ pub fn read(path: &Path) -> Option<Status> {
     if !md.is_file() || md.len() > 32 << 20 {
         return None;
     }
+    // Only our own file: the runtime directory is ours, but be strict.
+    // SAFETY: getuid has no preconditions.
+    if std::os::unix::fs::MetadataExt::uid(&md) != unsafe { libc::getuid() } {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     let s: Status = serde_json::from_slice(&bytes).ok()?;
     (s.v == VERSION).then_some(s)

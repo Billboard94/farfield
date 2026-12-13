@@ -29,13 +29,23 @@ fn group_raw(p: &ProcessRecord, is_self: bool) -> Grouped {
     if is_self {
         return Grouped { id: ServiceId::self_id(), display_name: "farfield".into(), kind: Kind::SelfProc };
     }
+    if let Some(id) = &p.service_hint {
+        let name = if p.name.is_empty() { id.value().rsplit(['/', '.']).next().unwrap_or(id.value()).to_string() } else { p.name.clone() };
+        let kind = match id.scheme() {
+            "platform" => Kind::System,
+            "path" => Kind::Cli,
+            _ => Kind::App,
+        };
+        return Grouped { id: id.clone(), display_name: name, kind };
+    }
     let g = &p.group;
     let exe_name = p.exe.as_deref().and_then(|e| e.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.name.clone());
 
     // macOS 1: outermost .app bundle.
     if let Some(bundle) = &g.bundle {
         let display = g.bundle_name.clone().unwrap_or_else(|| bundle_stem(bundle));
-        let id = signed_id(&p.identity, g.bundle_id.as_deref()).unwrap_or_else(|| ServiceId::new("path", &bundle.to_string_lossy()));
+        let id = signed_id(&p.identity, trusted_bundle_id(&p.identity, bundle, g.bundle_id.as_deref()))
+            .unwrap_or_else(|| ServiceId::new("path", &bundle.to_string_lossy()));
         // Apps the user opens (Safari, Mail, anything in /Applications) are
         // apps. OS components that happen to be bundles (ControlCenter's
         // AirPlay receiver, Siri, …) live under /System/Library and belong
@@ -79,6 +89,19 @@ fn group_raw(p: &ProcessRecord, is_self: bool) -> Grouped {
     let id = signed_id(&p.identity, None).unwrap_or_else(|| exe_id(p));
     let kind = if p.os_component { Kind::System } else { Kind::Cli };
     Grouped { id, display_name: exe_name, kind }
+}
+
+/// A bundle's `CFBundleIdentifier` names the service only where it can't be
+/// forged into someone else's identity. Info.plist is not covered by the
+/// kernel's platform flag: a copied Apple binary inside a fake `Mail.app`
+/// stays a platform binary, so for platform code only bundles on the sealed
+/// system volume count. Team-signed code may claim any bundle id, but trust
+/// is bound to the Team ID and a mismatch fires D4.
+fn trusted_bundle_id<'a>(identity: &CodeIdentity, bundle: &Path, bundle_id: Option<&'a str>) -> Option<&'a str> {
+    match identity {
+        CodeIdentity::Signed { platform: true, .. } if !bundle.starts_with("/System/") => None,
+        _ => bundle_id,
+    }
 }
 
 fn signed_id(identity: &CodeIdentity, bundle_id: Option<&str>) -> Option<ServiceId> {
@@ -250,6 +273,27 @@ mod tests {
         assert_eq!(a.id.as_str(), "mac:com.google.Chrome");
         assert_eq!(a.display_name, "Google Chrome");
         assert_eq!(a.kind, Kind::App);
+    }
+
+    #[test]
+    fn platform_binary_in_a_fake_bundle_cannot_claim_its_bundle_id() {
+        // /usr/bin/curl copied into ~/Desktop/Mail.app keeps its platform
+        // flag; the forged Info.plist must not make it `platform:com.apple.mail`.
+        let mut fake = proc_with(
+            "/Users/u/Desktop/Mail.app/Contents/MacOS/Mail",
+            GroupHint { bundle: Some("/Users/u/Desktop/Mail.app".into()), bundle_id: Some("com.apple.mail".into()), ..Default::default() },
+            CodeIdentity::Signed { team: None, ident: "com.apple.curl".into(), platform: true },
+        );
+        fake.os_component = true;
+        assert_eq!(group(&fake, false).id.as_str(), "platform:com.apple.curl");
+        // The real one, on the sealed system volume, keeps the bundle id.
+        let mut real = proc_with(
+            "/System/Applications/Mail.app/Contents/MacOS/Mail",
+            GroupHint { bundle: Some("/System/Applications/Mail.app".into()), bundle_id: Some("com.apple.mail".into()), ..Default::default() },
+            CodeIdentity::Signed { team: None, ident: "com.apple.mail".into(), platform: true },
+        );
+        real.os_component = true;
+        assert_eq!(group(&real, false).id.as_str(), "platform:com.apple.mail");
     }
 
     #[test]

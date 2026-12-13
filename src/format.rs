@@ -106,11 +106,24 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
 /// bidirectional and other invisible formatting characters (which can make
 /// one name look like another), and trims whitespace.
 pub fn clean_name(s: &str) -> String {
-    let invisible = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{00AD}' | '\u{061C}' | '\u{180E}')
-    };
-    s.chars().filter(|c| !invisible(*c)).collect::<String>().trim().to_string()
+    s.chars().filter(|c| !is_unsafe(*c)).collect::<String>().trim().to_string()
+}
+
+/// Control characters (C0 and C1, so terminal escapes), bidirectional
+/// overrides and invisible formatting characters.
+pub fn is_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{00AD}' | '\u{061C}' | '\u{180E}')
+}
+
+/// Replaces unsafe characters with `?`, keeping everything else: for paths
+/// and other text where dropping a character could make two values equal.
+pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().any(is_unsafe) {
+        std::borrow::Cow::Owned(s.chars().map(|c| if is_unsafe(c) { '?' } else { c }).collect())
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 pub fn truncate(s: &str, width: usize) -> String {
@@ -134,6 +147,9 @@ mod tests {
         assert_eq!(clean_name("\u{200E}WhatsApp"), "WhatsApp");
         assert_eq!(clean_name("evil\u{202E}gpj.exe"), "evilgpj.exe");
         assert_eq!(clean_name(" Mail\n"), "Mail");
+        assert_eq!(printable("/tmp/\u{1b}[2Jx"), "/tmp/?[2Jx");
+        assert_eq!(printable("/tmp/\u{9b}31m"), "/tmp/?31m", "C1 CSI too");
+        assert!(matches!(printable("/usr/bin/curl"), std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]

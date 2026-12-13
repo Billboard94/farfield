@@ -173,7 +173,14 @@ impl App {
             mode: self.mode,
         };
         let prev = std::mem::take(&mut self.state);
-        self.state = engine::evaluate(prev, snap, &ctx);
+        // Text from other processes reaches the terminal: clean it first.
+        self.state = if snap.is_clean() {
+            engine::evaluate(prev, snap, &ctx)
+        } else {
+            let mut clean = snap.clone();
+            clean.sanitize();
+            engine::evaluate(prev, &clean, &ctx)
+        };
     }
 
     pub fn now(&self) -> Millis {

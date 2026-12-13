@@ -62,7 +62,7 @@ pub fn evaluate_service(svc: &Service, blocklisted: &[IpAddr], ctx: &Ctx<'_>) ->
         }
     }
     if svc.trust == TrustState::Suspended {
-        let now = svc.fingerprint.as_deref().unwrap_or("unknown");
+        let now = svc.fingerprint.as_deref().unwrap_or("could not be verified");
         let was = ctx.policy.trusted.get(&svc.id).and_then(|e| e.fingerprint.as_deref()).unwrap_or("unknown");
         push(RuleId::D4, format!("{n}'s identity changed ({was} → {now}); trust is suspended until you confirm it"));
     }

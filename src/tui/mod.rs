@@ -871,9 +871,11 @@ impl Drop for TermGuard {
 }
 
 pub fn run(cli: &Cli, demo: bool) -> Result<i32> {
-    let demo_dir = if demo { Some(tempfile_dir()?) } else { None };
+    // The demo's config lives in a fresh private directory (mkdtemp: random
+    // name, created exclusively, mode 0700), removed when the TUI exits.
+    let demo_dir = if demo { Some(tempfile::Builder::new().prefix("farfield-demo-").tempdir()?) } else { None };
     let paths = match &demo_dir {
-        Some(d) => crate::paths::Paths::for_root(d),
+        Some(d) => crate::paths::Paths::for_root(d.path()),
         None => crate::paths::Paths::from_env(),
     };
     let mut app = App::load(paths)?;
@@ -967,16 +969,6 @@ pub fn run(cli: &Cli, demo: bool) -> Result<i32> {
         let _ = std::fs::remove_dir_all(d);
     }
     Ok(0)
-}
-
-/// A private scratch directory for the demo's config, so it never touches
-/// the user's trust or rules.
-fn tempfile_dir() -> Result<std::path::PathBuf> {
-    let base = std::env::temp_dir().join(format!("farfield-demo-{}", std::process::id()));
-    std::fs::create_dir_all(&base)?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))?;
-    Ok(base)
 }
 
 #[cfg(test)]

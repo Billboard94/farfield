@@ -195,6 +195,26 @@ fn d4_identity_change_suspends_trust() {
 }
 
 #[test]
+fn unverifiable_identity_fails_closed_when_it_talks() {
+    // Trust bound to a Team ID; this sample can't read the identity (an
+    // unreadable or oversized executable). The old fingerprint is not
+    // carried over, and reaching the far field suspends trust.
+    let mut w = World::new();
+    let id = ServiceId::new("mac", "com.example.mail");
+    w.policy.trusted.insert(id.clone(), TrustEntry { id: id.clone(), name: "Mail".into(), fingerprint: Some("TEAM123456".into()), since: 0 });
+    let blind = || ProcessRecord { fingerprint: None, ..app(10, "Mail") };
+    w.tick(vec![app(10, "Mail")], vec![]);
+    assert_eq!(w.svc("mac:com.example.mail").trust, TrustState::Trusted);
+    w.tick(vec![blind()], vec![]);
+    assert_eq!(w.svc("mac:com.example.mail").trust, TrustState::Trusted, "quiet: nothing at stake");
+    assert_eq!(w.svc("mac:com.example.mail").fingerprint, None, "no carry-over");
+    w.tick(vec![blind()], vec![sock(10, LOCAL, FAR, 0, 0)]);
+    assert_eq!(w.svc("mac:com.example.mail").trust, TrustState::Suspended);
+    let d4 = w.svc("mac:com.example.mail").reasons.iter().find(|r| r.rule == RuleId::D4).expect("D4");
+    assert!(d4.text.contains("could not be verified"), "{}", d4.text);
+}
+
+#[test]
 fn d1_d3_unsigned_binary_in_tmp() {
     let mut w = World::new();
     let node = cli(20, "/tmp/x/node", CodeIdentity::Unsigned);

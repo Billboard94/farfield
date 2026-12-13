@@ -301,6 +301,7 @@ impl Collector for MacCollector {
                 exe_replaced,
                 os_component: k.os_component,
                 ai,
+                service_hint: None,
             });
         }
         // Sockets whose process vanished between nettop and our walk keep a
