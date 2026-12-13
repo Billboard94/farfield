@@ -1,0 +1,15 @@
+{
+  "$comment": "farfield segment for oh-my-posh. Merge into a block's \"segments\". Colours are the Nearfield tokens from §13.2: Far for PRIVATE, Amber for NOISY, Flare for DANGER.",
+  "type": "command",
+  "style": "plain",
+  "foreground": "#4C89AE",
+  "foreground_templates": [
+    "{{ if eq .Output \"noisy\" }}#FFB03A{{ end }}",
+    "{{ if eq .Output \"danger\" }}#FF5A4E{{ end }}"
+  ],
+  "template": "{{ if .Output }}•{{ if eq .Output \"private\" }}){{ else if eq .Output \"noisy\" }})){{ else if eq .Output \"danger\" }}))){{ end }} {{ end }}",
+  "properties": {
+    "shell": "sh",
+    "command": "farfield status --short 2>/dev/null"
+  }
+}

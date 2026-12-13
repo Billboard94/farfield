@@ -1,0 +1,362 @@
+//! What the TUI and the CLI share: configuration, the user's decisions, the
+//! engine state, the helper connection, and the actions (§8).
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+
+use crate::ai::catalogue::Catalogue;
+use crate::collector::{self, Collector, Depth};
+use crate::config::Config;
+use crate::engine::{self, Ctx, Service, State};
+use crate::helper::{self, Cap};
+use crate::labels::{AsnTable, Labeler};
+use crate::model::{CaptureMode, Millis, Mode, Pid, ServiceId};
+use crate::net::Cidr;
+use crate::paths::Paths;
+use crate::policy::{DestRule, Policy, SilenceRule, Store, TrustEntry};
+use crate::snapshot::Snapshot;
+
+const POLICY_RELOAD: Duration = Duration::from_secs(2);
+
+pub struct App {
+    pub paths: Paths,
+    pub cfg: Config,
+    pub store: Store,
+    pub catalogue: Catalogue,
+    pub labels: AsnTable,
+    /// Why the ASN table is missing, if it is.
+    pub labels_note: Option<String>,
+    pub policy: Policy,
+    /// Problems with the user's files, shown in the TUI and `doctor`.
+    pub notes: Vec<String>,
+    /// "Until restart" silences: never written to rules.toml (F-ACT-8).
+    pub session_silences: BTreeMap<ServiceId, Option<Millis>>,
+    pub state: State,
+    pub mode: Mode,
+    pub capture: CaptureMode,
+    pub helper: Option<helper::Client>,
+    pub self_pid: Pid,
+    policy_loaded: Option<Instant>,
+}
+
+/// How long a silence lasts (F-ACT-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilenceFor {
+    Minutes(u64),
+    UntilRestart,
+    Always,
+}
+
+impl SilenceFor {
+    pub fn label(self) -> String {
+        match self {
+            SilenceFor::Minutes(m) if m % 60 == 0 => format!("for {} h", m / 60),
+            SilenceFor::Minutes(m) => format!("for {m} min"),
+            SilenceFor::UntilRestart => "until restart".into(),
+            SilenceFor::Always => "always".into(),
+        }
+    }
+}
+
+/// A guarded service needs a second confirmation (F-ACT-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guard {
+    pub consequence: &'static str,
+    /// Refused without `--force` (the current SSH session).
+    pub refuse: bool,
+}
+
+pub fn guard(svc: &Service) -> Option<Guard> {
+    let exes: Vec<String> = svc.exe_paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+    guard_names(&svc.display_name, &exes, &svc.id)
+}
+
+pub fn guard_names(display_name: &str, exe_names: &[String], id: &ServiceId) -> Option<Guard> {
+    let tail = id.value().rsplit('/').next().unwrap_or("").to_lowercase();
+    let names: Vec<String> = std::iter::once(display_name.to_lowercase())
+        .chain(exe_names.iter().map(|n| n.to_lowercase()))
+        .chain(std::iter::once(id.value().to_lowercase()))
+        .chain(std::iter::once(tail))
+        .collect();
+    let has = |list: &[&str]| names.iter().any(|n| list.iter().any(|g| n == g || n.trim_end_matches(".service") == *g));
+    if std::env::var_os("SSH_CONNECTION").is_some() && has(&["sshd", "sshd-session", "ssh", "dropbear", "mosh-server"]) {
+        return Some(Guard { consequence: "This would cut the connection you're using right now.", refuse: true });
+    }
+    let table: [(&[&str], &str); 6] = [
+        (&["mdnsresponder", "systemd-resolved", "dnsmasq"], "Every app will stop resolving names."),
+        (&["trustd", "ocspd"], "Certificate checks will fail; some sites and apps may refuse to load."),
+        (&["softwareupdated", "apt", "apt-get", "dnf", "packagekitd", "unattended-upgrade"], "You will stop receiving security updates."),
+        (&["nsurlsessiond"], "Background downloads for many apps will stop."),
+        (
+            &["networkmanager", "systemd-networkd", "dhclient", "dhcpcd", "configd", "timed", "chronyd", "systemd-timesyncd", "ntpd"],
+            "Network setup or the clock may break.",
+        ),
+        (
+            &["openvpn", "wireguard-go", "tailscaled", "tailscale", "mullvad-daemon", "nordvpnd", "protonvpn", "wg-quick", "nesessionmanager"],
+            "Traffic will fall back outside the VPN or stop, depending on the VPN's kill switch.",
+        ),
+    ];
+    table.iter().find(|(list, _)| has(list)).map(|(_, c)| Guard { consequence: c, refuse: false })
+}
+
+impl App {
+    pub fn load(paths: Paths) -> Result<Self> {
+        Self::load_opts(paths, true)
+    }
+
+    /// `with_labels = false` skips the ASN table, for `status --short`.
+    pub fn load_opts(paths: Paths, with_labels: bool) -> Result<Self> {
+        let cfg = Config::load(&paths.config_file()).with_context(|| format!("reading {}", paths.config_file().display()))?;
+        let catalogue = Catalogue::load(&paths.user_catalogue())?;
+        let (labels, labels_note) = if with_labels { AsnTable::discover(&paths.home) } else { (AsnTable::default(), None) };
+        let store = Store::new(paths.clone());
+        let helper = helper::connect(&paths);
+        let mode = match helper.as_ref().map(|h| h.kind) {
+            Some(helper::Kind::Shield) => Mode::WatchShield,
+            Some(helper::Kind::Farfieldd) => Mode::WatchFarfieldd,
+            None => Mode::WatchOnly,
+        };
+        let capture =
+            if helper.as_ref().is_some_and(|h| h.can(&Cap::Events)) { CaptureMode::EventBased } else { CaptureMode::Sampled { interval_ms: cfg.interval_ms } };
+        let now = crate::collector::probe::now_ms();
+        let mut app = App {
+            paths,
+            cfg,
+            store,
+            catalogue,
+            labels,
+            labels_note,
+            policy: Policy::default(),
+            notes: Vec::new(),
+            session_silences: BTreeMap::new(),
+            state: State::new(now),
+            mode,
+            capture,
+            helper,
+            self_pid: std::process::id(),
+            policy_loaded: None,
+        };
+        app.reload_policy(now)?;
+        Ok(app)
+    }
+
+    pub fn collector(&self, depth: Depth) -> Result<Box<dyn Collector>> {
+        collector::platform(depth, self.cfg.interval_ms, &self.paths, &self.catalogue)
+    }
+
+    pub fn reload_policy(&mut self, now: Millis) -> Result<()> {
+        let (p, warnings) = self.store.policy(now, &self.session_silences)?;
+        self.policy = p;
+        self.notes = warnings;
+        self.policy_loaded = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Feeds one sample through the engine.
+    pub fn ingest(&mut self, snap: &Snapshot) {
+        if self.policy_loaded.is_none_or(|t| t.elapsed() >= POLICY_RELOAD) {
+            if let Err(e) = self.reload_policy(snap.at) {
+                self.notes = vec![format!("{e:#}")];
+            }
+        }
+        self.session_silences.retain(|_, u| u.is_none_or(|u| u > snap.at));
+        let ctx = Ctx {
+            cfg: &self.cfg,
+            policy: &self.policy,
+            catalogue: &self.catalogue,
+            labels: &self.labels as &dyn Labeler,
+            self_pid: self.self_pid,
+            downloads: self.paths.downloads(),
+            capture: self.capture,
+            mode: self.mode,
+        };
+        let prev = std::mem::take(&mut self.state);
+        self.state = engine::evaluate(prev, snap, &ctx);
+    }
+
+    pub fn now(&self) -> Millis {
+        crate::collector::probe::now_ms()
+    }
+
+    pub fn service(&self, id: &ServiceId) -> Option<&Service> {
+        self.state.services.get(id)
+    }
+
+    // ------------------------------------------------------------ trust
+
+    pub fn trust(&mut self, id: &ServiceId, name: &str, fingerprint: Option<String>) -> Result<String> {
+        let mut t = self.store.load_trust()?;
+        t.entries.retain(|e| &e.id != id);
+        t.entries.push(TrustEntry { id: id.clone(), name: name.to_string(), fingerprint, since: self.now() });
+        self.store.save_trust(&t)?;
+        self.reload_policy(self.now())?;
+        Ok(format!("Trusted {name}. It no longer triggers N1–N3; DANGER rules still apply."))
+    }
+
+    pub fn revoke(&mut self, id: &ServiceId) -> Result<String> {
+        let mut t = self.store.load_trust()?;
+        let before = t.entries.len();
+        let name = t.entries.iter().find(|e| &e.id == id).map(|e| e.name.clone()).unwrap_or_else(|| id.to_string());
+        t.entries.retain(|e| &e.id != id);
+        if t.entries.len() == before {
+            bail!("{name} is not trusted");
+        }
+        self.store.save_trust(&t)?;
+        self.reload_policy(self.now())?;
+        Ok(format!("{name} is no longer trusted."))
+    }
+
+    // ---------------------------------------------------------- silence
+
+    fn helper_for(&mut self, cap: Cap) -> Result<&mut helper::Client> {
+        if self.helper.is_none() {
+            self.helper = helper::connect(&self.paths);
+        }
+        let kind = helper::Kind::for_platform();
+        match self.helper.as_mut() {
+            Some(h) if h.can(&cap) => Ok(h),
+            _ => bail!("{}", kind.missing_text()),
+        }
+    }
+
+    pub fn silence(&mut self, id: &ServiceId, name: &str, how: SilenceFor, lan: bool) -> Result<String> {
+        let now = self.now();
+        let until = match how {
+            SilenceFor::Minutes(m) => Some(now + m * 60_000),
+            SilenceFor::UntilRestart | SilenceFor::Always => None,
+        };
+        self.helper_for(Cap::Silence)?.silence(id, until, lan)?;
+        match how {
+            SilenceFor::UntilRestart => {
+                self.session_silences.insert(id.clone(), None);
+            }
+            _ => {
+                let mut r = self.store.load_rules()?;
+                r.upsert_silence(SilenceRule { id: id.clone(), name: name.to_string(), until, lan, since: now });
+                self.store.save_rules(&r)?;
+            }
+        }
+        self.reload_policy(now)?;
+        Ok(format!("Silenced {name} {}. It keeps running, it just can't reach the far field. `u` undoes it.", how.label()))
+    }
+
+    pub fn release(&mut self, id: &ServiceId, name: &str) -> Result<String> {
+        let mut r = self.store.load_rules()?;
+        let in_file = r.remove_silence(id);
+        let in_session = self.session_silences.remove(id).is_some();
+        if let Ok(h) = self.helper_for(Cap::Silence) {
+            h.release(id)?;
+        } else if !in_file && !in_session {
+            bail!("{name} is not silenced");
+        }
+        if in_file {
+            self.store.save_rules(&r)?;
+        }
+        self.reload_policy(self.now())?;
+        Ok(format!("Released {name}. It can reach the far field again."))
+    }
+
+    /// `release --all` (S7): every silence and destination rule, in one go.
+    pub fn release_all(&mut self) -> Result<String> {
+        let mut r = self.store.load_rules()?;
+        let n = r.silence.len() + r.block_dest.len() + self.session_silences.len();
+        let helper_result = self.helper_for(Cap::Silence).map(|h| h.release_all());
+        r.silence.clear();
+        r.block_dest.clear();
+        self.session_silences.clear();
+        self.store.save_rules(&r)?;
+        self.reload_policy(self.now())?;
+        match helper_result {
+            Ok(Ok(())) => Ok(format!("Released everything ({n} rules). Nothing is silenced or blocked.")),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(format!("Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced.")),
+        }
+    }
+
+    pub fn block_dest(&mut self, cidr: Cidr) -> Result<String> {
+        self.helper_for(Cap::BlockDest)?.block_dest(cidr)?;
+        let mut r = self.store.load_rules()?;
+        r.block_dest.retain(|d| d.cidr != cidr);
+        r.block_dest.push(DestRule { cidr, since: self.now() });
+        self.store.save_rules(&r)?;
+        self.reload_policy(self.now())?;
+        Ok(format!("Blocked {cidr} for every service."))
+    }
+
+    pub fn unblock_dest(&mut self, cidr: Cidr) -> Result<String> {
+        let mut r = self.store.load_rules()?;
+        let before = r.block_dest.len();
+        r.block_dest.retain(|d| d.cidr != cidr);
+        if r.block_dest.len() == before {
+            bail!("{cidr} is not blocked");
+        }
+        if let Ok(h) = self.helper_for(Cap::BlockDest) {
+            h.unblock_dest(cidr)?;
+        }
+        self.store.save_rules(&r)?;
+        self.reload_policy(self.now())?;
+        Ok(format!("Unblocked {cidr}."))
+    }
+
+    // ---------------------------------------------------------- airlock
+
+    pub fn set_airlock(&mut self, runtime: &str, mode: Option<crate::config::AirlockMode>) -> Result<String> {
+        let name = self.catalogue.by_name(runtime).map(|e| e.name.clone()).unwrap_or_else(|| runtime.to_string());
+        if mode.is_some() {
+            // Fail before writing anything: airlock needs enforcement.
+            self.helper_for(Cap::Airlock)?;
+        }
+        self.cfg.ai.airlock.retain(|k, _| !k.eq_ignore_ascii_case(&name));
+        let text = match mode {
+            Some(m) => {
+                self.cfg.ai.airlock.insert(name.clone(), m);
+                match m {
+                    crate::config::AirlockMode::Always => format!("Airlock on for {name}: it can never reach the far field."),
+                    crate::config::AirlockMode::Session => format!("Airlock on for {name}: no far-field traffic while it is inferring."),
+                }
+            }
+            None => format!("Airlock off for {name}."),
+        };
+        self.cfg.save(&self.paths.config_file())?;
+        Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svc(name: &str) -> Service {
+        Service::new(ServiceId::new("unit", name), name.into(), crate::model::Kind::Daemon, 0)
+    }
+
+    #[test]
+    fn guards() {
+        assert!(guard(&svc("systemd-resolved")).unwrap().consequence.contains("resolving names"));
+        assert!(guard(&svc("mDNSResponder")).is_some());
+        assert!(guard(&svc("Spotify")).is_none());
+        assert!(guard(&svc("tailscaled")).unwrap().consequence.contains("VPN"));
+    }
+
+    #[test]
+    fn trust_and_silence_without_helper() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::for_root(d.path());
+        let mut app = App::load(paths).unwrap();
+        let id = ServiceId::new("mac", "com.spotify.client");
+        app.trust(&id, "Spotify", Some("TEAM".into())).unwrap();
+        assert!(app.policy.is_trusted(&id));
+        app.revoke(&id).unwrap();
+        assert!(!app.policy.is_trusted(&id));
+        assert!(app.revoke(&id).is_err());
+        // F-ACT-7: without a helper nothing claims to be silenced, and no
+        // rule is written.
+        let err = app.silence(&id, "Spotify", SilenceFor::Always, false).unwrap_err();
+        assert!(err.to_string().contains("farfield"), "{err}");
+        assert!(app.store.load_rules().unwrap().silence.is_empty());
+        assert!(app.release(&id, "Spotify").is_err());
+        assert!(app.release_all().unwrap().contains("No helper"));
+    }
+}

@@ -1,0 +1,159 @@
+# farfield AI runtime catalogue (§9.7).
+#
+# Shipped with each release and updated only through farfield releases (P1).
+# Extend it in ~/.config/farfield/ai_runtimes.toml with the same format; user
+# entries with the same `name` replace shipped ones.
+#
+# match.exe        executable file names (exact, case-sensitive)
+# match.bundle_id  macOS bundle identifiers of the outermost .app
+# match.unit       Linux systemd units (normalised, e.g. "ollama.service")
+# ports            hints for caller detection only; identity always comes
+#                  from the process (§9.7)
+# hybrid           hands some requests to a cloud service by design (§9.5)
+# shared           a general-purpose process (a browser): inference traffic
+#                  cannot be told apart from other traffic (§9.4)
+# require_model    only counts as a runtime while a model file is mapped
+# caller           a front end that talks to runtimes; listed as a caller,
+#                  never as a runtime
+#
+# Entries marked "verify" are still to be confirmed against current releases
+# (SPEC §19.1).
+
+[[runtime]]
+name        = "Ollama"
+match.exe   = ["ollama", "ollama-runner", "Ollama"]
+match.bundle_id = ["com.electron.ollama"]
+match.unit  = ["ollama.service"]
+ports       = [11434]
+model_names = { ollama_manifests = "~/.ollama/models/manifests" }
+
+[[runtime]]
+name        = "LM Studio"
+match.exe   = ["lms", "LM Studio", "lmstudio"]
+match.bundle_id = ["ai.elementlabs.lmstudio"]
+ports       = [1234]
+
+[[runtime]]
+name        = "llama.cpp"
+match.exe   = ["llama-server", "llama-cli", "llama-run", "llama-simple", "llama-mtmd-cli"]
+ports       = [8080]
+
+[[runtime]]
+name        = "MLX"
+match.exe   = ["mlx_lm.server", "mlx_lm.generate", "mlx_lm.chat", "mlx-lm"]
+ports       = [8080]
+
+[[runtime]]
+name        = "Jan"
+match.exe   = ["Jan", "jan"]
+match.bundle_id = ["jan.ai.app"]
+ports       = [1337]
+
+[[runtime]]
+name        = "GPT4All"
+match.exe   = ["gpt4all", "GPT4All"]
+match.bundle_id = ["io.gpt4all.gpt4all"]  # verify
+ports       = [4891]
+
+[[runtime]]
+name        = "KoboldCpp"
+match.exe   = ["koboldcpp", "koboldcpp-mac-arm64", "koboldcpp-linux-x64"]
+ports       = [5001]
+
+[[runtime]]
+name        = "LocalAI"
+match.exe   = ["local-ai", "localai"]
+match.unit  = ["local-ai.service"]
+ports       = [8080]
+
+[[runtime]]
+name        = "vLLM"
+match.exe   = ["vllm"]
+match.unit  = ["vllm.service"]
+ports       = [8000]
+
+[[runtime]]
+name        = "text-generation-webui"
+match.exe   = []                          # Python: caught by model-file detection
+ports       = [7860, 5000]
+
+[[runtime]]
+name        = "ComfyUI"
+match.exe   = []                          # Python: caught by model-file detection
+ports       = [8188]
+
+[[runtime]]
+name        = "whisper.cpp"
+match.exe   = ["whisper-server", "whisper-cli", "whisper-stream"]
+ports       = [8080]
+
+[[runtime]]
+name        = "Draw Things"
+match.exe   = ["Draw Things"]
+match.bundle_id = ["com.liuliu.draw-things"]
+
+[[runtime]]
+name        = "Msty"
+match.exe   = ["Msty", "msty-local"]       # verify
+match.bundle_id = ["app.msty.app"]        # verify
+ports       = [10000]
+
+[[runtime]]
+name        = "AnythingLLM"
+match.exe   = ["AnythingLLM"]
+match.bundle_id = ["com.anythingllm"]     # verify
+ports       = [3001]
+
+[[runtime]]
+name        = "Open WebUI"
+match.exe   = ["open-webui"]
+caller      = true
+ports       = [8080, 3000]
+
+[[runtime]]
+name        = "Apple Intelligence"
+# Private Cloud Compute processes: verify in the M0 spike (§19.1).
+match.exe   = ["privatecloudcomputed", "generativeexperiencesd", "intelligenceplatformd", "modelmanagerd"]
+hybrid      = true
+hybrid_label = "Private Cloud Compute"
+
+# Shared processes: browsers running WebGPU inference or a built-in model.
+[[runtime]]
+name        = "Google Chrome"
+match.bundle_id = ["com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.canary"]
+match.exe   = ["chrome", "google-chrome"]
+shared      = true
+require_model = true
+
+[[runtime]]
+name        = "Microsoft Edge"
+match.bundle_id = ["com.microsoft.edgemac"]
+match.exe   = ["msedge", "microsoft-edge"]
+shared      = true
+require_model = true
+
+[[runtime]]
+name        = "Safari"
+match.bundle_id = ["com.apple.Safari"]
+shared      = true
+require_model = true
+
+[[runtime]]
+name        = "Firefox"
+match.bundle_id = ["org.mozilla.firefox"]
+match.exe   = ["firefox"]
+shared      = true
+require_model = true
+
+[[runtime]]
+name        = "Arc"
+match.bundle_id = ["company.thebrowser.Browser"]
+shared      = true
+require_model = true
+
+[[runtime]]
+name        = "Brave"
+match.bundle_id = ["com.brave.Browser"]
+match.exe   = ["brave", "brave-browser"]
+shared      = true
+require_model = true

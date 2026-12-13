@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Release-time tasks for farfield (not shipped)."
+
+[dependencies]
+anyhow = "1"
+farfield = { path = ".." }

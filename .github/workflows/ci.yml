@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace
+      - name: release build
+        run: cargo build --release
+      - name: privacy (P1 grep, P2/P3 symbols)
+        run: scripts/privacy-check.sh target/release/farfield
+      - name: doctor self-check (P1)
+        run: |
+          ./target/release/farfield doctor --json > doctor.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("doctor.json"))
+          sc = d["self_check"]
+          assert sc["ok"] and sc["far"] == 0, sc
+          print("self-check:", sc)
+          PY
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.82
+      - run: cargo check --workspace --all-targets
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - name: fuzz each parser for 60 s
+        working-directory: fuzz
+        run: |
+          for t in nettop linux_proc sock_diag helper_request asn_table; do
+            cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=1024
+          done

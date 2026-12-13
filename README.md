@@ -1,0 +1,187 @@
+# farfield
+
+**keep it near.**
+
+farfield shows what reaches the far field: which services on your computer talk
+to the internet, how much, and where. It also lets you silence any service with
+one key.
+
+It is one Rust binary. It is both a full-screen terminal UI and a scriptable CLI.
+farfield itself makes no network connections, and shows you its own row to
+prove it.
+
+```text
+╭ farfield ──────────────────────────────────╮╭[0] Google Chrome ─────────────────────── ⏎ or 0 focuses ╮
+│  ▄█▀▀██▄   ▄█▄  •)) NOISY                  ││ ◐ NOISY  N1 Google Chrome moved 214 KB to the far field   │
+│ █▀ ▄████▀  ███  keep it near.              ││                                                           │
+│ █ █▀ ██▀█▀ ███                             ││ identity   mac:com.google.Chrome                          │
+│ █ █▄ ██ ▀▀▀▀██  6 talkers · 214 procs      ││            EQHXZ8M8AV · signed by EQHXZ8M8AV              │
+│ █▄ ▀███   ▀███  ↑ 20.2 KB  ↓ 226.9 KB      ││ ↑ ▁▂▂▃▅▃▂▁▁▂▃▄▃▂                               12.1 KB/s  │
+│  ▀█▄▄██    ▀█▀  watch-only · 1 s · W 60 s  ││ ↓ ▃▅▆▇█▆▅▄▃▄▅▆▅▄                              190.4 KB/s  │
+╰────────────────────────────────────────────╯│                                                           │
+╭[1] ◆ Inference watch ──────────── 1 loaded ╮│ PROTO DIR REMOTE                  ORG              ↑    ↓  │
+│ ◆ INFERRING Ollama                   00:42 ││ tcp   ↗   142.250.185.78:443      Google      8.1 KB 1.2 MB│
+│ llama3.1:8b · GPU · Zed                    ││ quic  ↗   104.16.132.229:443      Cloudflare  1.0 KB 88 KB │
+│ far field 0 B ↑ 0 B ↓ · spawned 0          ││ …                                                         │
+│  SILENT*  nothing left so far              ││                                                           │
+╰────────────────────────────────────────────╯│ ─ actions ─────────────────────────────────────────────── │
+╭[2] Services ────────────────────── talkers ╮│ s  silence Google Chrome                                  │
+│› ◐ Google Chrome                  214.5 KB ││ t  trust it                                               │
+│  ◐ Spotify                         21.2 KB ││ ⏎  pick a flow (then b blocks its destination)            │
+│  ○ Mail                             0.4 KB ││ c  copy identity                                          │
+│  ▸ System (9, quiet)                3.4 KB ││                                                           │
+│  ○ farfield                       0 B ever ││ ─ why this level ──────────────────────────────────────── │
+╰────────────────────────────────────────────╯│ N1 fires when an untrusted service moves more than the    │
+ NOISY  Google Chrome moved 214 KB to the far field (N1)                          r all reasons
+ 1-3 panels  0 context  ↑↓ move  ⏎ open  s silence  u release  t trust  a ack  i AI  ? help  q quit
+```
+
+Try it without touching your machine's data: `farfield --demo` plays a
+two-minute synthetic scenario.
+
+## The field gauge
+
+| | Level | Meaning |
+|---|---|---|
+| `•)` | **PRIVATE** | everything reaching the far field is something you approved |
+| `•))` | **NOISY** | services you haven't approved are talking to the far field |
+| `•)))` | **DANGER** | something is worth a look now: an unsigned binary in `/tmp` reaching out, a trusted app whose identity changed, an upload shaped like exfiltration |
+
+Every level has a glyph and a word, so it reads without colour (`NO_COLOR` is
+respected). The reason bar always says which rule fired (D1–D8, N1–N4) and
+why. The rules are transparent; press `r` for all of them.
+
+## Inference watch
+
+When a local AI runtime (Ollama, LM Studio, llama.cpp, MLX, and more: see
+`data/ai_runtimes.toml`) works, farfield opens a **session**. Each session
+covers the runtime, everything it spawns, and its callers. When the session
+ends, it gets a verdict:
+
+| Verdict | Meaning |
+|---|---|
+| `SILENT` | nothing from the runtime or its children reached the far field |
+| `CHATTER` | some far-field traffic, below the sending threshold |
+| `SENDING` | 64 KB or more went to the far field while it was inferring |
+| `BLOCKED` | it tried, and silence stopped it |
+| `SHARED` | the model runs inside a process that also does other things (a browser) |
+| `REMOTE` | the runtime is configured to use a cloud model, or is hybrid by design |
+
+A verdict describes what was observed during specific sessions. It is not a
+property of the software. With watch-only sampling, verdicts carry a `*`:
+flows shorter than the 1 s interval can be missed. `farfield ai report` prints
+a **silence receipt** for the sessions so far.
+
+## Install and build
+
+```sh
+cargo build --release
+./target/release/farfield
+```
+
+Requires Rust 1.82 or newer. Platforms:
+
+- **macOS** (primary): `nettop`, libproc, csops and IORegistry. No root
+  needed to watch. Silencing needs **Farfield Shield**, a Network Extension
+  (milestone M2).
+- **Linux** (watch-only for v1.0): sock_diag netlink and `/proc`. As an
+  ordinary user you see your own processes in full and others' sockets without
+  bytes. The `farfieldd` helper (milestone M3) gives full attribution.
+
+farfield refuses to run as root (`--i-know` overrides, for diagnostics only).
+
+### Organisation labels (optional)
+
+To show "Google" instead of `142.250.185.78`, build an offline ASN table from
+the public-domain [iptoasn](https://iptoasn.com) dump. farfield never
+downloads it itself:
+
+```sh
+cargo run -p xtask --release -- asn ip2asn-combined.tsv ~/.local/state/farfield/asn.bin
+```
+
+## CLI
+
+```text
+farfield                         # TUI (--demo for the synthetic scenario)
+farfield status [--short|--json] # exit code 0 PRIVATE, 1 NOISY, 2 DANGER, 3 error
+farfield list [--json] [--all]
+farfield silence <service> [--for 1h|--until-restart] [--lan] [--force]
+farfield release <service> | --all
+farfield trust <service> | --revoke <service>
+farfield rules
+farfield doctor [--json]         # capabilities, helper, paths, limitations, P1 self-check
+farfield ai [--json]
+farfield ai report [--since 24h] [--json]
+farfield airlock <runtime> [--always] | --off <runtime>
+```
+
+`<service>` is an exact service id (`mac:com.spotify.client`) or a unique,
+case-insensitive name prefix.
+
+`status --short` reads the status file a running farfield keeps up to date, and
+otherwise takes one quick sample (≈ 20 ms on an M4). For a prompt segment, see
+`contrib/oh-my-posh/farfield.omp.json`.
+
+## Keys
+
+`1`/`i` inference watch · `2` services · `3` rules · `0`/`⏎` context ·
+`esc` back · `tab` cycles · `↑↓`/`jk` · `PgUp`/`PgDn` · `g`/`G` ·
+`s` silence · `u` release · `t` trust · `b` block a destination (from a flow) ·
+`c` copy identity (OSC 52) · `a` acknowledge DANGER · `f` filter · `o` sort ·
+`/` search · `r` reasons · `R` silence receipt · `A` airlock · `p` pause ·
+`m` logo motion · `?` help · `q` quit.
+The mouse works too: click to focus or select, double-click to open, and use
+the wheel to scroll.
+
+## Files
+
+| Path | Content |
+|---|---|
+| `~/.config/farfield/config.toml` | preferences (all optional) |
+| `~/.config/farfield/trust.toml` | trusted identities |
+| `~/.config/farfield/rules.toml` | silence and destination rules |
+| `~/.config/farfield/blocklists/*.txt` | your own blocklists, for D6 (none are shipped or downloaded) |
+| `$TMPDIR/farfield/status.json` | the running instance's status, mode 0600 (removed on exit) |
+
+All of these are plain text you can read and edit.
+
+## What farfield cannot see
+
+- traffic from other devices on the network
+- traffic inside a VPN or proxy process (the VPN client is shown as the talker)
+- kernel-originated traffic (some NFS, IPsec, kernel-level WireGuard)
+- short-lived flows between samples, unless an event-based backend is active
+
+## Privacy
+
+- **No network connections.** CI fails if a networking, TLS, DNS, or telemetry
+  crate enters the dependency tree (`deny.toml`). It also fails if the source
+  calls a resolver or opens an outbound socket, or if the binary imports
+  resolver symbols (`scripts/privacy-check.sh`). `farfield doctor` checks its
+  own sockets at run time.
+- **No reverse DNS.** Addresses are labelled from an offline table.
+- **Metadata only.** Byte counts and endpoints, never contents.
+- **Minimal state.** Sessions and history live in memory. Only your
+  preferences, trust and rules are written to disk.
+
+## Status
+
+| Milestone | State |
+|---|---|
+| M0 skeleton, CI, privacy checks, spike (`docs/spike-m0.md`) | done, except the signed Network Extension test build (needs the Developer ID) |
+| M1 watch: collectors, grouping, identity, labels, rules, TUI, CLI, inference watch | done |
+| M2 Farfield Shield (macOS) | in progress |
+| M3 farfieldd (Linux) | planned |
+| M4 polish | planned |
+
+Differences from the spec (draft v0.2):
+
+- Inference sessions are kept in memory, so `farfield ai report` needs a
+  running farfield. Persistence arrives with the optional history (M4).
+- The status file is how `status --short` meets its 50 ms budget while the TUI
+  runs.
+
+## Licence
+
+MIT OR Apache-2.0, at your option.

@@ -1,0 +1,52 @@
+[package]
+name = "farfield-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+farfield = { path = ".." }
+serde_json = "1"
+
+# Not part of the main workspace: cargo-fuzz needs nightly.
+[workspace]
+
+[[bin]]
+name = "nettop"
+path = "fuzz_targets/nettop.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "linux_proc"
+path = "fuzz_targets/linux_proc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sock_diag"
+path = "fuzz_targets/sock_diag.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "helper_request"
+path = "fuzz_targets/helper_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "asn_table"
+path = "fuzz_targets/asn_table.rs"
+test = false
+doc = false
+bench = false
