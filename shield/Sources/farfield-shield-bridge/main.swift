@@ -118,11 +118,11 @@ func peerUID(_ fd: Int32) -> uid_t? {
 enum Approval {
     private static let lock = NSLock()
 
-    static func ask(program: String, pid: pid_t, what: String) -> Bool {
+    static func ask(program: String, pid: pid_t, service: String, what: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let message = """
-        \(program) (pid \(pid)) wants to \(what).
+        \(program) (pid \(pid), identified as \(service)) wants to \(what).
 
         Allow only if you just asked farfield to do this. If you allow it, this program can loosen Farfield Shield's rules until it quits.
         """
@@ -136,15 +136,15 @@ enum Approval {
         return allowed
     }
 
-    /// The program behind a connection, for the prompt. Display only: the
-    /// filter decides on the audit token, not on this.
-    static func program(_ token: Data?) -> (String, pid_t) {
-        guard let token, token.count == MemoryLayout<audit_token_t>.size else { return ("An unknown program", 0) }
-        let t = token.withUnsafeBytes { $0.load(as: audit_token_t.self) }
-        let pid = audit_token_to_pid(t)
+    /// The program behind a connection, read through its audit token (not
+    /// its pid, which could have been reused). `nil` when the token no
+    /// longer names a live image: then nobody is asked anything.
+    static func program(_ token: Data?) -> (String, pid_t)? {
+        guard let token, token.count == MemoryLayout<audit_token_t>.size else { return nil }
+        var t = token.withUnsafeBytes { $0.load(as: audit_token_t.self) }
         var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return ("An unknown program", pid) }
-        return ("“\(ServiceIdentity.printable(String(cString: buf)))”", pid)
+        guard proc_pidpath_audittoken(&t, &buf, UInt32(buf.count)) > 0 else { return nil }
+        return ("“\(ServiceIdentity.printable(String(cString: buf)))”", audit_token_to_pid(t))
     }
 }
 
@@ -267,9 +267,8 @@ func serve(_ fd: Int32, link: ExtensionLink) {
     while let line = reader.next() {
         let mayChange = consoleUID() == uid
         var reply = link.request(line, mayChange: mayChange, peerToken: token, approved: approved)
-        if let what = Wire.isApprovalRequest(reply), mayChange, Date() >= refusedUntil {
-            let (program, pid) = Approval.program(token)
-            if Approval.ask(program: program, pid: pid, what: what) {
+        if let (what, service) = Wire.isApprovalRequest(reply), mayChange, Date() >= refusedUntil, let (program, pid) = Approval.program(token) {
+            if Approval.ask(program: program, pid: pid, service: service, what: what) {
                 approved = true
                 reply = link.request(line, mayChange: mayChange, peerToken: token, approved: true)
             } else {

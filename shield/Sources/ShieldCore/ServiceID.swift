@@ -15,8 +15,8 @@ public struct ServiceID: Hashable, CustomStringConvertible, Sendable, Comparable
         let scheme = String(s[..<colon]), value = String(s[s.index(after: colon)...])
         guard ServiceID.schemes.contains(scheme) else { throw ProtocolError.invalid("unknown service id scheme `\(scheme)`") }
         guard !value.isEmpty else { throw ProtocolError.invalid("empty service id value") }
-        guard !value.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
-            throw ProtocolError.invalid("service id contains control characters")
+        guard !value.unicodeScalars.contains(where: ServiceIdentity.isUnsafe) else {
+            throw ProtocolError.invalid("service id contains control, invisible or bidi characters")
         }
         if scheme == "path" && !value.hasPrefix("/") { throw ProtocolError.invalid("path service id must be absolute") }
         raw = s
@@ -94,11 +94,18 @@ public enum ServiceIdentity {
     }
 
     // format.rs `is_unsafe`, `clean_name` and `printable`.
-    static func isUnsafe(_ u: Unicode.Scalar) -> Bool {
+    /// Same list as format.rs `is_unsafe`: controls, line/paragraph
+    /// separators, and every format (Cf) character.
+    public static func isUnsafe(_ u: Unicode.Scalar) -> Bool {
         if u.properties.generalCategory == .control { return true }
         switch u.value {
-        case 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x2069, 0xFEFF, 0x00AD, 0x061C, 0x180E: return true
-        default: return false
+        case 0x00AD, 0x0600...0x0605, 0x061C, 0x06DD, 0x070F, 0x0890...0x0891, 0x08E2, 0x180E,
+             0x200B...0x200F, 0x2028...0x202E, 0x2060...0x2064, 0x2066...0x206F, 0xFEFF,
+             0xFFF9...0xFFFB, 0x110BD, 0x110CD, 0x13430...0x1343F, 0x1BCA0...0x1BCA3,
+             0x1D173...0x1D17A, 0xE0001, 0xE0020...0xE007F:
+            return true
+        default:
+            return false
         }
     }
 

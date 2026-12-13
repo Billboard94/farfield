@@ -102,7 +102,11 @@ public final class ShieldService: @unchecked Sendable {
             }
             if rules.loosens(req.op) && !approved {
                 lock.unlock()
-                return Wire.needsApproval(Self.describe(req.op))
+                // Only an identified requester gets as far as a prompt
+                // (`refusal` turned away unknown ones), and the prompt names
+                // it as the filter resolved it from the audit token.
+                guard case .known(let who, _) = requester else { return Wire.ack("could not identify the process asking") }
+                return Wire.needsApproval(Self.describe(req.op), requester: ServiceIdentity.printable(who.raw))
             }
             let error = rules.apply(req.op)
             rules.expire(now: now)
@@ -118,6 +122,10 @@ public final class ShieldService: @unchecked Sendable {
 
     /// What a loosening change does, for the approval prompt.
     public static func describe(_ op: Op) -> String {
+        ServiceIdentity.printable(describeRaw(op))
+    }
+
+    private static func describeRaw(_ op: Op) -> String {
         switch op {
         case .release(let id): return "release the silence on \(id.raw)"
         case .releaseAll: return "release every silence, block and airlock"

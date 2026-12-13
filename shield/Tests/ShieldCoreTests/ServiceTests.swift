@@ -109,11 +109,15 @@ final class ServiceTests: XCTestCase {
                            (#"{"v":1,"op":"release_all"}"#, "release every silence, block and airlock"),
                            (#"{"v":1,"op":"zones","lan":"near","near":["100.64.0.0/10"]}"#, "treat more networks as near field")] {
             let line = s.handle(Data(op.utf8), mayChange: true, requester: farfield, approved: false, now: 1_000)
-            XCTAssertEqual(Wire.isApprovalRequest(line), what, op)
+            XCTAssertEqual(Wire.isApprovalRequest(line)?.what, what, op)
+            XCTAssertEqual(Wire.isApprovalRequest(line)?.requester, "path:/opt/homebrew/bin/farfield")
         }
         XCTAssertNotNil(s.current.silences[try! ServiceID(parsing: "mac:a")], "nothing changed without approval")
         XCTAssertEqual(call(s, #"{"v":1,"op":"release","id":"mac:a"}"#, approved: true)["ok"] as? Bool, true)
         XCTAssertNil(Wire.isApprovalRequest(Wire.ack("x")))
+        // An unidentified requester never reaches a prompt.
+        let anon = s.handle(Data(#"{"v":1,"op":"release","id":"mac:a"}"#.utf8), mayChange: true, requester: .unknown, approved: false, now: 1_000)
+        XCTAssertNil(Wire.isApprovalRequest(anon))
     }
 
     func testEventLog() {

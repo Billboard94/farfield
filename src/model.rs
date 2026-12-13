@@ -69,8 +69,8 @@ impl ServiceId {
         if value.is_empty() {
             return Err("empty service id value".into());
         }
-        if value.chars().any(|c| c.is_control()) {
-            return Err("service id contains control characters".into());
+        if value.chars().any(crate::format::is_unsafe) {
+            return Err("service id contains control, invisible or bidi characters".into());
         }
         if scheme == "path" && !value.starts_with('/') {
             return Err("path service id must be absolute".into());
@@ -408,6 +408,9 @@ mod tests {
         assert!(ServiceId::parse("mac:").is_err());
         assert!(ServiceId::parse("nocolon").is_err());
         assert!(ServiceId::parse("mac:a\nb").is_err());
+        for bad in ["mac:a\u{2028}b", "mac:\u{202E}evil", "mac:a\u{2066}b", "mac:a\u{E0041}b", "mac:a\u{200B}b"] {
+            assert!(ServiceId::parse(bad).is_err(), "{bad:?}");
+        }
         assert!(ServiceId::parse(&format!("mac:{}", "a".repeat(2000))).is_err());
         let id = ServiceId::new("platform", "com.apple.mDNSResponder");
         assert_eq!(id.scheme(), "platform");

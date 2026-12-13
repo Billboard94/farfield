@@ -124,13 +124,16 @@ func isBool(_ n: NSNumber) -> Bool {
 public enum Wire {
     /// A loosening change that the user has not approved yet. The bridge
     /// asks, then repeats the request with approval, or passes the refusal on.
-    public static func needsApproval(_ what: String) -> Data {
-        line(["v": 1, "ok": false, "needs_approval": true, "error": "the change (\(what)) was not approved in Farfield Shield's prompt", "what": what])
+    public static func needsApproval(_ what: String, requester: String) -> Data {
+        line(["v": 1, "ok": false, "needs_approval": true, "error": "the change (\(what)) was not approved in Farfield Shield's prompt", "what": what,
+              "requester": requester])
     }
 
-    public static func isApprovalRequest(_ reply: Data) -> String? {
-        guard let o = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any], o["needs_approval"] as? Bool == true else { return nil }
-        return o["what"] as? String
+    /// What the change does and who asks, if `reply` asks for approval.
+    public static func isApprovalRequest(_ reply: Data) -> (what: String, requester: String)? {
+        guard let o = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any], o["needs_approval"] as? Bool == true,
+              let what = o["what"] as? String, let who = o["requester"] as? String else { return nil }
+        return (ServiceIdentity.printable(what), ServiceIdentity.printable(who))
     }
 
     public static func line(_ obj: [String: Any]) -> Data {

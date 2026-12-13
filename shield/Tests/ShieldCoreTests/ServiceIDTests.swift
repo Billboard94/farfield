@@ -55,7 +55,8 @@ final class ServiceIDTests: XCTestCase {
 
     func testParseMatchesTheEngine() throws {
         XCTAssertNoThrow(try ServiceID(parsing: "mac:com.spotify.client"))
-        for bad in ["bogus:x", "path:relative", "mac:", "nocolon", "mac:a\u{7}b", String(repeating: "a", count: 1100)] {
+        for bad in ["bogus:x", "path:relative", "mac:", "nocolon", "mac:a\u{7}b", String(repeating: "a", count: 1100),
+                    "mac:a\u{2028}b", "mac:a\u{2029}b", "mac:\u{202E}evil", "mac:a\u{2066}b", "mac:a\u{E0041}b", "mac:a\u{200B}b"] {
             XCTAssertThrowsError(try ServiceID(parsing: bad), bad)
         }
     }
