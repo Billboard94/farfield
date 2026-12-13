@@ -125,7 +125,14 @@ impl App {
         let catalogue = Catalogue::load(&paths.user_catalogue())?;
         let (labels, labels_note) = if with_labels { AsnTable::discover(&paths.home) } else { (AsnTable::default(), None) };
         let store = Store::new(paths.clone());
-        let helper = helper::connect(&paths);
+        let mut helper = helper::connect(&paths);
+        if let Some(h) = helper.as_mut() {
+            // The Shield classifies flows itself; give it our zones. An old
+            // helper without the op keeps its defaults.
+            if h.can(&Cap::Silence) {
+                let _ = h.zones(cfg.lan, cfg.near_networks.clone());
+            }
+        }
         let mode = match helper.as_ref().map(|h| h.kind) {
             Some(helper::Kind::Shield) => Mode::WatchShield,
             Some(helper::Kind::Farfieldd) => Mode::WatchFarfieldd,
@@ -369,11 +376,15 @@ impl App {
             }
         }
         let want = self.airlock_wanted();
+        let lift = self.airlock_liftable(false);
         let h = self.helper.as_mut().expect("checked above");
+        // Fail closed: a seal is lifted only when it is positively known to
+        // be unwanted. One we can't map to a detected runtime (an `always`
+        // airlock for a runtime that isn't running yet) stays.
         let changes: Vec<(ServiceId, bool)> = want
             .difference(&self.airlock.sealed)
             .map(|id| (id.clone(), true))
-            .chain(self.airlock.sealed.difference(&want).map(|id| (id.clone(), false)))
+            .chain(self.airlock.sealed.iter().filter(|id| !want.contains(*id) && lift.contains(*id)).map(|id| (id.clone(), false)))
             .collect();
         for (id, on) in changes {
             match h.airlock(&id, on) {
@@ -393,19 +404,31 @@ impl App {
         }
     }
 
-    /// Lifts session airlocks before farfield exits. `always` ones stay:
-    /// they hold even while farfield is closed.
-    pub fn release_session_airlocks(&mut self) {
-        let keep: std::collections::BTreeSet<ServiceId> = self
-            .state
+    /// Detected runtimes whose seal may be lifted: no airlock configured
+    /// any more, or `session` mode with no active session (or, on exit,
+    /// `session` mode at all). Never an `always` one, never an unknown id.
+    fn airlock_liftable(&self, exiting: bool) -> std::collections::BTreeSet<ServiceId> {
+        use crate::config::AirlockMode;
+        self.state
             .ai
             .runtimes
             .values()
-            .filter(|rt| self.cfg.airlock_for(&rt.name) == Some(crate::config::AirlockMode::Always))
+            .filter(|rt| match self.cfg.airlock_for(&rt.name) {
+                None => true,
+                Some(AirlockMode::Always) => false,
+                Some(AirlockMode::Session) => exiting || !rt.session.as_ref().is_some_and(|s| s.active),
+            })
             .map(|rt| rt.service.clone())
-            .collect();
+            .collect()
+    }
+
+    /// Lifts session airlocks before farfield exits. `always` ones, and any
+    /// seal farfield can't attribute to a session runtime, stay: they hold
+    /// while farfield is closed.
+    pub fn release_session_airlocks(&mut self) {
+        let lift = self.airlock_liftable(true);
         let Some(h) = self.helper.as_mut() else { return };
-        for id in self.airlock.sealed.clone().difference(&keep) {
+        for id in self.airlock.sealed.clone().intersection(&lift) {
             if h.airlock(id, false).is_ok() {
                 self.airlock.sealed.remove(id);
             }
@@ -468,5 +491,101 @@ mod tests {
         assert!(app.store.load_rules().unwrap().silence.is_empty());
         assert!(app.release(&id, "Spotify").is_err());
         assert!(app.release_all().unwrap().contains("No helper"));
+    }
+
+    /// A fake Shield that records airlock calls and starts out holding two
+    /// seals, as after a crash: an `always` one and one nobody can map.
+    fn fake_shield(sock: &std::path::Path) -> std::thread::JoinHandle<Vec<(String, bool)>> {
+        use crate::helper::{Ack, HelloReply, Op, Request, RulesReply};
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            let mut calls = Vec::new();
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                let req: Request = serde_json::from_str(&line).unwrap();
+                line.clear();
+                let reply = match req.op {
+                    Op::Hello => serde_json::to_string(&HelloReply { v: 1, caps: vec![Cap::Silence, Cap::Airlock], version: "t".into() }).unwrap(),
+                    Op::Rules => serde_json::to_string(&RulesReply {
+                        v: 1,
+                        silenced: vec![],
+                        blocked_dests: vec![],
+                        airlocked: vec![ServiceId::new("mac", "com.electron.ollama"), ServiceId::new("path", "/opt/unknown")],
+                    })
+                    .unwrap(),
+                    Op::Airlock { id, on } => {
+                        calls.push((id.to_string(), on));
+                        serde_json::to_string(&Ack { v: 1, ok: true, error: None }).unwrap()
+                    }
+                    _ => serde_json::to_string(&Ack { v: 1, ok: true, error: None }).unwrap(),
+                };
+                writeln!(w, "{reply}").unwrap();
+            }
+            calls
+        })
+    }
+
+    fn runtime(id: &str, name: &str, active: Option<bool>) -> crate::engine::ai::Runtime {
+        let session = active.map(|a| {
+            serde_json::json!({
+                "id": 1, "runtime": id, "runtime_name": name, "model": null, "accelerators": [], "started": 0, "ended": null,
+                "far_up": 0, "far_down": 0, "far_conns": 0, "far_flows": [], "attempts_blocked": 0, "spawned": [], "callers": [],
+                "capture": {"mode": "sampled", "interval_ms": 1000}, "verdict": "silent", "shared": false, "hybrid_label": null,
+                "expected_remote": false, "download": false, "active": a
+            })
+        });
+        serde_json::from_value(serde_json::json!({
+            "service": id, "name": name, "state": if active == Some(true) { "inferring" } else { "loaded" }, "models": [], "accelerators": [],
+            "hybrid": false, "hybrid_label": null, "shared": false, "expect_remote": false, "airlock": null, "ports": [], "callers": [],
+            "session": session, "last_signal": null, "last_verdict": null, "last_download": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn airlock_fails_closed() {
+        use crate::config::AirlockMode;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("shield.sock");
+        let server = fake_shield(&sock);
+        let mut app = App::load_opts(Paths::for_root(dir.path()), false).unwrap();
+        app.helper = Some(helper::Client::connect(&sock, helper::Kind::Shield).unwrap());
+        app.cfg.ai.airlock.insert("Ollama".into(), AirlockMode::Always);
+        app.cfg.ai.airlock.insert("LM Studio".into(), AirlockMode::Session);
+        let lms = ServiceId::new("mac", "ai.elementlabs.lmstudio");
+
+        // Nothing detected yet: the inherited seals stay (Ollama is
+        // `always` but not running; the other can't be attributed).
+        app.drive_airlock();
+        assert!(app.airlock.sealed.contains(&ServiceId::new("mac", "com.electron.ollama")));
+        assert_eq!(app.airlock.sealed.len(), 2);
+
+        // A session starts: sealed. It ends: lifted.
+        app.state.ai.runtimes.insert(lms.clone(), runtime(lms.as_str(), "LM Studio", Some(true)));
+        app.drive_airlock();
+        assert!(app.airlock.sealed.contains(&lms));
+        app.state.ai.runtimes.insert(lms.clone(), runtime(lms.as_str(), "LM Studio", Some(false)));
+        app.drive_airlock();
+        assert!(!app.airlock.sealed.contains(&lms));
+
+        // Exit while a session runs: only the session airlock is lifted.
+        app.state.ai.runtimes.insert(lms.clone(), runtime(lms.as_str(), "LM Studio", Some(true)));
+        let ollama = ServiceId::new("mac", "com.electron.ollama");
+        app.state.ai.runtimes.insert(ollama.clone(), runtime(ollama.as_str(), "Ollama", None));
+        app.drive_airlock();
+        app.release_session_airlocks();
+        assert!(app.airlock.sealed.contains(&ollama), "always stays");
+        assert!(app.airlock.sealed.contains(&ServiceId::new("path", "/opt/unknown")), "unknown stays");
+        drop(app);
+        let calls = server.join().unwrap();
+        assert_eq!(
+            calls,
+            vec![(lms.to_string(), true), (lms.to_string(), false), (lms.to_string(), true), (lms.to_string(), false),],
+            "never an `off` for Ollama or the unknown seal"
+        );
     }
 }

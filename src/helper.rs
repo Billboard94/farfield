@@ -54,7 +54,17 @@ pub enum Op {
         id: ServiceId,
         on: bool,
     },
+    /// The user's near/far settings (`lan`, `near_networks`), so the helper
+    /// classifies flows exactly as farfield does. Sent after `hello`.
+    Zones {
+        lan: crate::net::LanMode,
+        #[serde(default)]
+        near: Vec<Cidr>,
+    },
 }
+
+/// Most user `near_networks` a helper accepts.
+pub const MAX_NEAR_NETWORKS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -88,6 +98,15 @@ impl Request {
             Op::BlockDest { cidr } | Op::UnblockDest { cidr } => {
                 if cidr.prefix() == 0 {
                     return Err("refusing to block the whole address space".into());
+                }
+            }
+            Op::Zones { near, .. } => {
+                if near.len() > MAX_NEAR_NETWORKS {
+                    return Err(format!("at most {MAX_NEAR_NETWORKS} near networks"));
+                }
+                // Declaring the whole internet near would make silence a no-op.
+                if near.iter().any(|c| c.prefix() == 0) {
+                    return Err("a near network cannot cover the whole address space".into());
                 }
             }
             _ => {}
@@ -211,8 +230,9 @@ impl Subscription {
             bail!("{} does not offer events", kind.name());
         }
         c.ack(Op::Subscribe)?;
-        // The stream is long-lived: no read timeout from here on.
-        c.stream.get_ref().set_read_timeout(None)?;
+        // The stream is long-lived: no read timeout from here on. (This can
+        // fail if the helper already hung up; the reader notices that.)
+        let _ = c.stream.get_ref().set_read_timeout(None);
         let (tx, rx) = crossbeam_channel::bounded(65_536);
         let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let flag = alive.clone();
@@ -221,14 +241,23 @@ impl Subscription {
             let mut line = String::new();
             let mut lost = 0u64;
             loop {
-                line.clear();
-                match (&mut reader).take(MAX_LINE as u64).read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
+                // `line` keeps a partial line across a timeout; it is cleared
+                // once a whole line has been handled.
+                let budget = (MAX_LINE as u64).saturating_sub(line.len() as u64);
+                match (&mut reader).take(budget).read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) if !line.ends_with('\n') && line.len() >= MAX_LINE => break, // oversized: protocol error
+                    Ok(_) if !line.ends_with('\n') => continue,
                     Ok(_) => {}
+                    // A quiet stream is not a dead one.
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
+                    Err(_) => break,
                 }
                 // Unknown or malformed events are skipped, not fatal: a newer
                 // Shield may send kinds this build does not know.
-                let Ok(ev) = serde_json::from_str::<Event>(&line) else { continue };
+                let parsed = serde_json::from_str::<Event>(&line);
+                line.clear();
+                let Ok(ev) = parsed else { continue };
                 match tx.try_send(ev) {
                     Ok(()) => {}
                     // The collector is behind: drop, and say so in the stream.
@@ -363,6 +392,9 @@ impl Client {
     pub fn snapshot(&mut self) -> Result<SnapshotReply> {
         self.call(Op::Snapshot)
     }
+    pub fn zones(&mut self, lan: crate::net::LanMode, near: Vec<Cidr>) -> Result<()> {
+        self.ack(Op::Zones { lan, near })
+    }
 }
 
 /// Connects to this platform's helper, if one is running.
@@ -388,6 +420,11 @@ mod tests {
         assert_eq!(r.op, Op::ReleaseAll);
         let r: Request = serde_json::from_str(r#"{"v":1,"op":"block_dest","cidr":"203.0.113.0/24"}"#).unwrap();
         assert!(matches!(r.op, Op::BlockDest { .. }));
+        let z = Request::new(Op::Zones { lan: crate::net::LanMode::Near, near: vec!["100.101.0.0/16".parse().unwrap()] });
+        assert_eq!(serde_json::to_string(&z).unwrap(), r#"{"v":1,"op":"zones","lan":"near","near":["100.101.0.0/16"]}"#);
+        assert!(z.validate(0).is_ok());
+        let all = Request::new(Op::Zones { lan: crate::net::LanMode::Near, near: vec!["0.0.0.0/0".parse().unwrap()] });
+        assert!(all.validate(0).is_err());
     }
 
     #[test]
@@ -448,6 +485,49 @@ mod tests {
         drop(c);
         let seen = server.join().unwrap();
         assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn subscription_streams_events_until_the_helper_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            writeln!(w, "{}", serde_json::to_string(&HelloReply { v: 1, caps: vec![Cap::Events], version: "t".into() }).unwrap()).unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            assert!(line.contains("subscribe"));
+            writeln!(w, r#"{{"v":1,"ok":true}}"#).unwrap();
+            writeln!(
+                w,
+                r#"{{"event":"flow","flow":1,"pid":10,"service":"mac:com.spotify.client","proto":"tcp","local":null,"remote":"93.184.216.34:443","opened":5,"up":10,"down":20}}"#
+            )
+            .unwrap();
+            writeln!(w, "not json at all").unwrap();
+            writeln!(w, r#"{{"event":"from_the_future","x":1}}"#).unwrap();
+            writeln!(w, r#"{{"event":"attempt","service":"mac:x","pid":3,"remote":"1.1.1.1:443","at":9,"reason":"airlock"}}"#).unwrap();
+        });
+        let sub = Subscription::start(&sock, Kind::Shield).unwrap();
+        server.join().unwrap();
+        let mut got = Vec::new();
+        while let Ok(ev) = sub.rx.recv_timeout(Duration::from_secs(2)) {
+            got.push(ev);
+        }
+        assert_eq!(got.len(), 2, "garbage and unknown kinds skipped: {got:?}");
+        assert!(matches!(got[0], Event::Flow { up: 10, down: 20, .. }));
+        assert!(matches!(got[1], Event::Attempt { reason: DropReason::Airlock, .. }));
+        for _ in 0..50 {
+            if !sub.alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!sub.alive());
     }
 
     #[test]
