@@ -39,6 +39,19 @@ pub struct App {
     pub helper: Option<helper::Client>,
     pub self_pid: Pid,
     policy_loaded: Option<Instant>,
+    airlock: AirlockDriver,
+}
+
+/// What farfield has asked the helper to airlock, so only changes are sent.
+#[derive(Debug, Default)]
+struct AirlockDriver {
+    /// Runtimes currently airlocked at the helper, as far as we know.
+    sealed: std::collections::BTreeSet<ServiceId>,
+    /// The helper's own list has been read once (after a crash it may hold
+    /// airlocks nobody wants any more).
+    reconciled: bool,
+    /// After a failed call, wait before trying again.
+    retry_at: Option<Instant>,
 }
 
 /// How long a silence lasts (F-ACT-1).
@@ -137,13 +150,23 @@ impl App {
             helper,
             self_pid: std::process::id(),
             policy_loaded: None,
+            airlock: AirlockDriver::default(),
         };
         app.reload_policy(now)?;
         Ok(app)
     }
 
     pub fn collector(&self, depth: Depth) -> Result<Box<dyn Collector>> {
-        collector::platform(depth, self.cfg.interval_ms, &self.paths, &self.catalogue)
+        let inner = collector::platform(depth, self.cfg.interval_ms, &self.paths, &self.catalogue)?;
+        // With a Shield that streams events, every far-field flow is seen,
+        // short-lived and delegated ones included (§10.4).
+        match &self.helper {
+            Some(h) if depth == Depth::Full && h.can(&Cap::Events) => {
+                let source = collector::events::Source::live(h.path.clone(), h.kind);
+                Ok(Box::new(collector::events::EventMerger::new(inner, source)))
+            }
+            _ => Ok(inner),
+        }
     }
 
     pub fn reload_policy(&mut self, now: Millis) -> Result<()> {
@@ -181,6 +204,7 @@ impl App {
             clean.sanitize();
             engine::evaluate(prev, &clean, &ctx)
         };
+        self.drive_airlock();
     }
 
     pub fn now(&self) -> Millis {
@@ -308,6 +332,85 @@ impl App {
     }
 
     // ---------------------------------------------------------- airlock
+
+    /// The runtimes that should be airlocked right now (§9.6): `always`
+    /// ones all the time, `session` ones while they are inferring.
+    pub fn airlock_wanted(&self) -> std::collections::BTreeSet<ServiceId> {
+        self.state
+            .ai
+            .runtimes
+            .values()
+            .filter(|rt| match self.cfg.airlock_for(&rt.name) {
+                Some(crate::config::AirlockMode::Always) => true,
+                Some(crate::config::AirlockMode::Session) => rt.session.as_ref().is_some_and(|s| s.active),
+                None => false,
+            })
+            .map(|rt| rt.service.clone())
+            .collect()
+    }
+
+    /// Sends airlock changes to the helper. Failures are retried after 5 s
+    /// and reported in the notes; they never stop the watch.
+    fn drive_airlock(&mut self) {
+        let Some(h) = self.helper.as_mut().filter(|h| h.can(&Cap::Airlock)) else { return };
+        if self.airlock.retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        if !self.airlock.reconciled {
+            match h.rules() {
+                Ok(r) => {
+                    self.airlock.sealed = r.airlocked.into_iter().collect();
+                    self.airlock.reconciled = true;
+                }
+                Err(_) => {
+                    self.airlock.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                    return;
+                }
+            }
+        }
+        let want = self.airlock_wanted();
+        let h = self.helper.as_mut().expect("checked above");
+        let changes: Vec<(ServiceId, bool)> = want
+            .difference(&self.airlock.sealed)
+            .map(|id| (id.clone(), true))
+            .chain(self.airlock.sealed.difference(&want).map(|id| (id.clone(), false)))
+            .collect();
+        for (id, on) in changes {
+            match h.airlock(&id, on) {
+                Ok(()) => {
+                    if on {
+                        self.airlock.sealed.insert(id);
+                    } else {
+                        self.airlock.sealed.remove(&id);
+                    }
+                }
+                Err(e) => {
+                    self.notes.push(format!("airlock {}: {e:#}", if on { "on" } else { "off" }));
+                    self.airlock.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Lifts session airlocks before farfield exits. `always` ones stay:
+    /// they hold even while farfield is closed.
+    pub fn release_session_airlocks(&mut self) {
+        let keep: std::collections::BTreeSet<ServiceId> = self
+            .state
+            .ai
+            .runtimes
+            .values()
+            .filter(|rt| self.cfg.airlock_for(&rt.name) == Some(crate::config::AirlockMode::Always))
+            .map(|rt| rt.service.clone())
+            .collect();
+        let Some(h) = self.helper.as_mut() else { return };
+        for id in self.airlock.sealed.clone().difference(&keep) {
+            if h.airlock(id, false).is_ok() {
+                self.airlock.sealed.remove(id);
+            }
+        }
+    }
 
     pub fn set_airlock(&mut self, runtime: &str, mode: Option<crate::config::AirlockMode>) -> Result<String> {
         let name = self.catalogue.by_name(runtime).map(|e| e.name.clone()).unwrap_or_else(|| runtime.to_string());

@@ -29,7 +29,7 @@ fn group_raw(p: &ProcessRecord, is_self: bool) -> Grouped {
     if is_self {
         return Grouped { id: ServiceId::self_id(), display_name: "farfield".into(), kind: Kind::SelfProc };
     }
-    if let Some(id) = &p.service_hint {
+    if let Some(id) = p.service_hint.as_ref().filter(|id| ServiceId::parse(id.as_str()).is_ok()) {
         let name = if p.name.is_empty() { id.value().rsplit(['/', '.']).next().unwrap_or(id.value()).to_string() } else { p.name.clone() };
         let kind = match id.scheme() {
             "platform" => Kind::System,
@@ -99,9 +99,18 @@ fn group_raw(p: &ProcessRecord, is_self: bool) -> Grouped {
 /// is bound to the Team ID and a mismatch fires D4.
 fn trusted_bundle_id<'a>(identity: &CodeIdentity, bundle: &Path, bundle_id: Option<&'a str>) -> Option<&'a str> {
     match identity {
-        CodeIdentity::Signed { platform: true, .. } if !bundle.starts_with("/System/") => None,
+        CodeIdentity::Signed { platform: true, .. } if !on_sealed_volume(bundle) => None,
         _ => bundle_id,
     }
+}
+
+/// Paths on the sealed, signed system volume or in Apple's cryptexes.
+/// `/System/Volumes/Data` is the writable data volume and does not count,
+/// nor does any path with `..` in it.
+fn on_sealed_volume(p: &Path) -> bool {
+    const SEALED: [&str; 4] = ["/System/Applications/", "/System/Library/", "/System/Cryptexes/", "/System/Volumes/Preboot/Cryptexes/"];
+    let s = p.to_string_lossy();
+    !p.components().any(|c| matches!(c, std::path::Component::ParentDir)) && SEALED.iter().any(|root| s.starts_with(root))
 }
 
 fn signed_id(identity: &CodeIdentity, bundle_id: Option<&str>) -> Option<ServiceId> {
@@ -286,6 +295,11 @@ mod tests {
         );
         fake.os_component = true;
         assert_eq!(group(&fake, false).id.as_str(), "platform:com.apple.curl");
+        // The data volume is reachable under /System too.
+        for path in ["/System/Volumes/Data/Users/u/Mail.app", "/System/Applications/../Volumes/Data/x/Mail.app"] {
+            fake.group.bundle = Some(path.into());
+            assert_eq!(group(&fake, false).id.as_str(), "platform:com.apple.curl", "{path}");
+        }
         // The real one, on the sealed system volume, keeps the bundle id.
         let mut real = proc_with(
             "/System/Applications/Mail.app/Contents/MacOS/Mail",

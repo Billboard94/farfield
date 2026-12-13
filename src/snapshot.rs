@@ -165,6 +165,7 @@ impl Snapshot {
                 && p.group.sandbox_app.as_ref().is_none_or(|(a, b)| ok(a) && ok(b))
                 && p.ai.models.iter().all(|m| ok(m))
                 && p.ai.model_files.iter().all(|m| okp(m))
+                && p.service_hint.as_ref().is_none_or(|id| crate::model::ServiceId::parse(id.as_str()).is_ok())
         }) && self.sockets.iter().all(|s| ok(&s.state_text))
             && self.hostnames.iter().all(|(_, h)| ok(h))
             && self.warnings.iter().all(|w| ok(w))
@@ -198,6 +199,11 @@ impl Snapshot {
             }
             p.ai.models.iter_mut().for_each(fix);
             p.ai.model_files.iter_mut().for_each(fixp);
+            // A hint is only ever a valid identity (scheme, absolute path, no
+            // control characters); anything else is dropped.
+            if p.service_hint.as_ref().is_some_and(|id| crate::model::ServiceId::parse(id.as_str()).is_err()) {
+                p.service_hint = None;
+            }
         }
         self.sockets.iter_mut().for_each(|s| fix(&mut s.state_text));
         self.hostnames.iter_mut().for_each(|(_, h)| fix(h));
@@ -219,8 +225,10 @@ mod tests {
             ai: AiProbe { models: vec!["m\u{202E}odel".into()], ..Default::default() },
             ..Default::default()
         });
+        s.processes.push(ProcessRecord { pid: 2, service_hint: Some(crate::model::ServiceId("mac:\u{1b}[31mx".into())), ..Default::default() });
         assert!(!s.is_clean());
         s.sanitize();
+        assert_eq!(s.processes[1].service_hint, None, "invalid hint dropped");
         assert!(s.is_clean());
         assert_eq!(s.processes[0].name, "evil?]52;c;AAAA?");
         assert_eq!(s.processes[0].exe.as_deref(), Some(std::path::Path::new("/tmp/?[2J/x")));

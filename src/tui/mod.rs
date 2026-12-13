@@ -962,6 +962,8 @@ pub fn run(cli: &Cli, demo: bool) -> Result<i32> {
         }
     }
     drop(terminal);
+    // Session airlocks follow farfield's sessions; don't leave one behind.
+    tui.app.release_session_airlocks();
     if writes_status {
         statefile::remove(&tui.app.paths);
     }
