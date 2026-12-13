@@ -31,6 +31,7 @@ impl Env {
             .env("FARFIELD_STATE_DIR", root.join("state"))
             .env("FARFIELD_RUNTIME_DIR", root.join("run"))
             .env("FARFIELD_SHIELD_SOCKET", root.join("no-helper.sock"))
+            .env("FARFIELDD_SOCKET", root.join("no-farfieldd.sock"))
             .env("NO_COLOR", "1")
             .output()
             .unwrap()
@@ -150,4 +151,35 @@ fn garbage_fixture_is_an_error_not_a_panic() {
     let o = e.run(&["--fixture", p.to_str().unwrap(), "status", "--short"]);
     assert_eq!(o.status.code(), Some(3), "status errors exit 3");
     assert!(!String::from_utf8_lossy(&o.stderr).contains("panicked"));
+}
+
+#[test]
+fn history_is_opt_in_and_readable_without_a_running_farfield() {
+    let e = Env::new();
+    let o = e.run(&["history"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("history = true"));
+    let o = e.run(&["ai", "report"]);
+    assert_eq!(o.status.code(), Some(1), "no farfield and no history");
+
+    let root = e.dir.path();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(root.join("config/config.toml"), "history = true\n").unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let hour = now - now % 3_600_000;
+    let day = farfield::format::utc_date(hour);
+    std::fs::create_dir_all(root.join("state/history")).unwrap();
+    std::fs::write(
+        root.join(format!("state/history/{day}.jsonl")),
+        format!("{{\"kind\":\"hour\",\"hour\":{hour},\"service\":\"mac:com.spotify.client\",\"name\":\"Spotify\",\"up\":2048,\"down\":4096000}}\n"),
+    )
+    .unwrap();
+    let o = e.run(&["history", "--since", "24h"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(stdout(&o).contains("Spotify"), "{}", stdout(&o));
+    let v = json(&e.run(&["history", "--json"]));
+    assert_eq!(v[0]["down"], 4_096_000);
+    // The receipt works from history alone.
+    let o = e.run(&["ai", "report"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }

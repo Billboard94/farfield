@@ -18,6 +18,7 @@ pub mod doctor;
 pub mod engine;
 pub mod format;
 pub mod helper;
+pub mod history;
 pub mod labels;
 pub mod model;
 pub mod net;

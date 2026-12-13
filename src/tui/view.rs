@@ -781,7 +781,17 @@ fn ctx_service(buf: &mut Buffer, tui: &mut Tui, r: Rect, s: &Service) {
             format::bytes(s.lifetime.down_bytes)
         );
         put(buf, x, y, max, &line, t.fg(STEEL));
-        y += 2;
+        y += 1;
+        // With history on: the last 24 hours, one cell per hour.
+        if let Some(day) = tui.history_day(&s.id) {
+            if day.iter().any(|&v| v > 0) && y + 2 < bottom {
+                put(buf, x, y, max, "24h ", t.fg(STEEL));
+                put(buf, x + 4, y, max, &spark(&day, day.len()), t.fg(AMBER_HOT));
+                rput(buf, max, y, x, &format!("{} today", format::bytes(day.iter().sum())), t.fg(STEEL));
+                y += 1;
+            }
+        }
+        y += 1;
     }
     // Flow table.
     let flows = ordered_flows(s);

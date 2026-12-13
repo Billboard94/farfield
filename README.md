@@ -116,6 +116,7 @@ farfield doctor [--json]         # capabilities, helper, paths, limitations, P1 
 farfield ai [--json]
 farfield ai report [--since 24h] [--json]
 farfield airlock <runtime> [--always] | --off <runtime>
+farfield history [--since 7d] [--json]   # needs history = true
 ```
 
 `<service>` is an exact service id (`mac:com.spotify.client`) or a unique,
@@ -145,8 +146,18 @@ the wheel to scroll.
 | `~/.config/farfield/rules.toml` | silence and destination rules |
 | `~/.config/farfield/blocklists/*.txt` | your own blocklists, for D6 (none are shipped or downloaded) |
 | `$TMPDIR/farfield/status.json` | the running instance's status, mode 0600 (removed on exit) |
+| `~/.local/state/farfield/history/YYYY-MM-DD.jsonl` | **only with `history = true`** (off by default): hourly far-field totals per service and finished inference sessions, 30 days, mode 0600 |
 
 All of these are plain text you can read and edit.
+
+### History
+
+History is off by default (P4). With `history = true` in `config.toml`, the
+TUI keeps hourly far-field totals per service and every finished inference
+session for 30 days. `farfield history` lists the totals, `farfield ai report`
+works without a running farfield, and the service detail shows a 24-hour
+sparkline. Only the TUI records; `status`, `list` and the other commands
+never write history.
 
 ## What farfield cannot see
 
@@ -179,8 +190,12 @@ All of these are plain text you can read and edit.
 
 Differences from the spec (draft v0.2):
 
-- Inference sessions are kept in memory, so `farfield ai report` needs a
-  running farfield. Persistence arrives with the optional history (M4).
+- History is a folder of daily JSON-lines files, not a `history.db`, so it
+  stays readable with any text tool (P4). Without `history = true`, inference
+  sessions live only in the running farfield's memory, and `ai report` needs
+  it running.
+- `farfield history` is an addition: the spec keeps history but names no
+  command to read it.
 - The status file is how `status --short` meets its 50 ms budget while the TUI
   runs.
 

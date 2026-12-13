@@ -510,6 +510,20 @@ fn inference_session_silent() {
     assert_eq!(w.state.ai.sessions.len(), 1);
     assert_eq!(w.state.ai.sessions[0].verdict, Verdict::Silent);
     assert_eq!(w.state.level, Level::Private);
+
+    // With history on, the finished session is kept, once (§11).
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = crate::history::Recorder::open(dir.path(), w.state.at).unwrap();
+    rec.observe(&w.state, w.state.at).unwrap();
+    rec.observe(&w.state, w.state.at).unwrap();
+    let kept = crate::history::load(dir.path(), 0, w.state.at + 1).unwrap().sessions;
+    assert_eq!(kept.len(), 1);
+    let (a, b) = (&kept[0], &w.state.ai.sessions[0]);
+    assert_eq!((&a.runtime, a.started, a.ended, a.verdict, &a.model), (&b.runtime, b.started, b.ended, b.verdict, &b.model));
+    // A restart the same day doesn't write it again.
+    let mut again = crate::history::Recorder::open(dir.path(), w.state.at).unwrap();
+    again.observe(&w.state, w.state.at).unwrap();
+    assert_eq!(crate::history::load(dir.path(), 0, w.state.at + 1).unwrap().sessions.len(), 1);
 }
 
 #[test]

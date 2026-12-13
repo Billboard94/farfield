@@ -166,6 +166,8 @@ pub struct Tui {
     pub focus: Focus,
     /// Where `esc` from the context pane goes back to.
     pub ctx_from: Focus,
+    /// The last 24 h of history, re-read at most once a minute.
+    history_cache: Option<(Instant, crate::history::Loaded)>,
     pub overlay: Overlay,
     pub filter: Filter,
     pub sort: Sort,
@@ -194,6 +196,20 @@ pub struct Tui {
 }
 
 impl Tui {
+    /// Hourly far-field totals of a service over the last 24 hours, when
+    /// history is on.
+    pub fn history_day(&mut self, id: &ServiceId) -> Option<Vec<u64>> {
+        if !self.app.cfg.history {
+            return None;
+        }
+        let now = self.app.now();
+        let from = now.saturating_sub(23 * 3_600_000);
+        if self.history_cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(60)) {
+            self.history_cache = self.app.history(from, now).map(|h| (Instant::now(), h));
+        }
+        self.history_cache.as_ref().map(|(_, h)| h.hourly(id, from, now))
+    }
+
     pub fn new(app: App, collector: String, animate: bool, demo: bool) -> Self {
         let theme = Theme::detect(app.cfg.color);
         Tui {
@@ -202,6 +218,7 @@ impl Tui {
             logo: Logo::new(LOGO_COLS, LOGO_ROWS),
             focus: Focus::Services,
             ctx_from: Focus::Services,
+            history_cache: None,
             overlay: Overlay::None,
             filter: Filter::Talkers,
             sort: Sort::Level,
@@ -879,6 +896,9 @@ pub fn run(cli: &Cli, demo: bool) -> Result<i32> {
         None => crate::paths::Paths::from_env(),
     };
     let mut app = App::load(paths)?;
+    if !demo && cli.fixture.is_none() {
+        app.enable_history();
+    }
     let now = crate::collector::probe::now_ms();
     let collector: Box<dyn Collector> = if demo {
         // The demo trusts Mail, so every row state shows up.
@@ -964,6 +984,7 @@ pub fn run(cli: &Cli, demo: bool) -> Result<i32> {
     drop(terminal);
     // Session airlocks follow farfield's sessions; don't leave one behind.
     tui.app.release_session_airlocks();
+    tui.app.flush_history();
     if writes_status {
         statefile::remove(&tui.app.paths);
     }

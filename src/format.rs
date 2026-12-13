@@ -87,6 +87,50 @@ fn local_parts(t: Millis) -> (i32, u32, u32, u32, u32) {
 }
 
 /// Parses `90s`, `15m`, `1h`, `24h`, `7d` (used by `--for` and `--since`).
+/// The UTC calendar date of `t`, as `YYYY-MM-DD`.
+pub fn utc_date(t: Millis) -> String {
+    let (y, m, d) = civil_from_days((t / 86_400_000) as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Midnight UTC of a strict `YYYY-MM-DD` date, in ms.
+pub fn parse_utc_date(s: &str) -> Option<Millis> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !s.bytes().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
+        return None;
+    }
+    let (y, m, d): (i64, u32, u32) = (s[..4].parse().ok()?, s[5..7].parse().ok()?, s[8..].parse().ok()?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    let back = civil_from_days(days);
+    (back == (y, m, d) && days >= 0).then_some(days as Millis * 86_400_000)
+}
+
+// Howard Hinnant's civil-calendar algorithms (public domain).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
 pub fn parse_duration(s: &str) -> Result<u64, String> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| format!("missing unit in `{s}` (use s, m, h or d)"))?;
@@ -148,6 +192,20 @@ pub fn truncate(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_dates() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(951_782_400_000), "2000-02-29");
+        assert_eq!(utc_date(1_765_670_400_000), "2025-12-14");
+        assert_eq!(parse_utc_date("2000-02-29"), Some(951_782_400_000));
+        for t in [0, 951_782_400_000, 1_765_670_400_000, 4_102_444_800_000] {
+            assert_eq!(parse_utc_date(&utc_date(t)), Some(t));
+        }
+        for bad in ["2001-02-29", "2025-13-01", "2025-1-01", "../../etc", "2025-12-14x", "+025-12-14", "2025-00-10"] {
+            assert_eq!(parse_utc_date(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn cleans_names() {

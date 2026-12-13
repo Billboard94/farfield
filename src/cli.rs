@@ -107,6 +107,14 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Far-field totals per service from history (needs `history = true`).
+    History {
+        /// How far back, e.g. 24h, 7d (at most 30d).
+        #[arg(long, default_value = "7d")]
+        since: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Block a runtime's far-field traffic while it infers (or always).
     Airlock {
         runtime: Option<String>,
@@ -198,6 +206,7 @@ pub fn run(cli: &Cli, cmd: &Cmd) -> Result<i32> {
         }
         Cmd::Ai { sub: None, json } => ai(paths, cli, *json),
         Cmd::Ai { sub: Some(AiCmd::Report { since, json }), .. } => ai_report(paths, cli, since, *json),
+        Cmd::History { since, json } => history(paths, since, *json),
         Cmd::Airlock { runtime, always, off } => {
             let mut app = App::load(paths)?;
             let text = match (runtime, off) {
@@ -498,17 +507,63 @@ fn ai_report(paths: crate::paths::Paths, cli: &Cli, since: &str, json: bool) -> 
     let secs = format::parse_duration(since).map_err(anyhow::Error::msg)?;
     let app = App::load(paths)?;
     let now = app.now();
+    let from = now.saturating_sub(secs * 1000);
     let live = if cli.fixture.is_none() { statefile::read_fresh(&app.paths, now) } else { None };
-    let Some(st) = live else {
-        bail!("no farfield is running. Sessions live in the running farfield's memory (P4): start `farfield`, and run this from another terminal.");
+    // Finished sessions from history, then the running farfield's, which
+    // are newer and include the one in progress.
+    let mut sessions = app.history(from, now).map(|h| h.sessions).unwrap_or_default();
+    let capture = match &live {
+        Some(st) => {
+            for s in &st.sessions {
+                sessions.retain(|h| !(h.runtime == s.runtime && h.started == s.started));
+                sessions.push(s.clone());
+            }
+            st.capture.clone()
+        }
+        None if app.cfg.history => sessions.last().map(|s| s.capture.describe()).unwrap_or_else(|| "from history".into()),
+        None => bail!(
+            "no farfield is running, and history is off. Sessions live in the running farfield's memory (P4): start `farfield` and run this from another terminal, or set `history = true` in config.toml to keep them."
+        ),
     };
-    let sampled = st.capture.starts_with("sampled");
-    let r = crate::report::build(&st.sessions, now.saturating_sub(secs * 1000), now, &st.capture, sampled);
+    sessions.sort_by_key(|s| s.started);
+    let sampled = capture.starts_with("sampled");
+    let r = crate::report::build(&sessions, from, now, &capture, sampled);
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
         print!("{}", crate::report::render_text(&r));
     }
+    Ok(0)
+}
+
+fn history(paths: crate::paths::Paths, since: &str, json: bool) -> Result<i32> {
+    let secs = format::parse_duration(since).map_err(anyhow::Error::msg)?.min(crate::history::RETENTION_DAYS * 86_400);
+    let app = App::load(paths)?;
+    let now = app.now();
+    let Some(h) = app.history(now.saturating_sub(secs * 1000), now) else {
+        bail!("history is off (P4). Set `history = true` in {} to keep 30 days of hourly totals.", app.paths.config_file().display());
+    };
+    let totals = h.per_service();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&totals)?);
+        return Ok(0);
+    }
+    if totals.is_empty() {
+        println!("Nothing reached the far field in the last {since} (or farfield wasn't running).");
+        return Ok(0);
+    }
+    println!("{:<28} {:>10} {:>10} {:>9}  SINCE", "SERVICE", "↑", "↓", "BLOCKED");
+    for t in &totals {
+        println!(
+            "{:<28} {:>10} {:>10} {:>9}  {}",
+            format::truncate(&format::printable(&t.name), 28),
+            format::bytes(t.up),
+            format::bytes(t.down),
+            t.attempts,
+            format::local_datetime(t.hour)
+        );
+    }
+    println!("\nHourly totals while farfield was running, from {}.", app.paths.history_dir().display());
     Ok(0)
 }
 

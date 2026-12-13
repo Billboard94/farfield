@@ -40,6 +40,8 @@ pub struct App {
     pub self_pid: Pid,
     policy_loaded: Option<Instant>,
     airlock: AirlockDriver,
+    /// With `history = true`, the TUI's recorder (§11).
+    history: Option<crate::history::Recorder>,
 }
 
 /// What farfield has asked the helper to airlock, so only changes are sent.
@@ -202,6 +204,7 @@ impl App {
             self_pid: std::process::id(),
             policy_loaded: None,
             airlock: AirlockDriver::default(),
+            history: None,
         };
         app.reload_policy(now)?;
         Ok(app)
@@ -259,6 +262,38 @@ impl App {
             engine::evaluate(prev, &clean, &ctx)
         };
         self.drive_airlock();
+        if let Some(h) = &mut self.history {
+            if let Err(e) = h.observe(&self.state, snap.at) {
+                // History is optional: a write problem must not stop watching.
+                self.notes.push(format!("history is off for this session: {e:#}"));
+                self.history = None;
+            }
+        }
+    }
+
+    /// Starts recording history, if `history = true`. Only the TUI does:
+    /// it is the long-running watcher, and two recorders would count the
+    /// same bytes twice.
+    pub fn enable_history(&mut self) {
+        if !self.cfg.history {
+            return;
+        }
+        match crate::history::Recorder::open(&self.paths.history_dir(), self.now()) {
+            Ok(r) => self.history = Some(r),
+            Err(e) => self.notes.push(format!("history is off for this session: {e:#}")),
+        }
+    }
+
+    /// Writes the open hour (on exit).
+    pub fn flush_history(&mut self) {
+        if let Some(h) = &mut self.history {
+            let _ = h.flush();
+        }
+    }
+
+    /// History between `from` and `to`, when it is enabled.
+    pub fn history(&self, from: Millis, to: Millis) -> Option<crate::history::Loaded> {
+        self.cfg.history.then(|| crate::history::load(&self.paths.history_dir(), from, to).unwrap_or_default())
     }
 
     pub fn now(&self) -> Millis {
