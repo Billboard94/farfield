@@ -106,7 +106,7 @@ public enum ServiceIdentity {
         String(String.UnicodeScalarView(s.unicodeScalars.filter { !isUnsafe($0) })).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func printable(_ s: String) -> String {
+    public static func printable(_ s: String) -> String {
         guard s.unicodeScalars.contains(where: isUnsafe) else { return s }
         return String(String.UnicodeScalarView(s.unicodeScalars.map { isUnsafe($0) ? "?" : $0 }))
     }

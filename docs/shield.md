@@ -20,12 +20,16 @@ so the wire format can't drift.
 
 - Only your own user can connect to the socket (`getpeereid`). Only the
   console user can change rules; anyone else gets read-only answers.
+- **Loosening needs you.** Releasing a silence, lifting an airlock,
+  unblocking a destination or widening the near field makes the bridge ask
+  you in a system prompt naming the program that asks. "Don't Allow" is the
+  default, and other programs can't click the prompt without Accessibility
+  access. An approval lasts for that program's connection, so a farfield
+  session asks at most once. Silencing, blocking and airlocking never ask.
 - The bridge passes the connecting process's audit token to the filter. A
-  process that is silenced or airlocked, or was started by one, cannot change
-  rules at all, so a silenced binary can't release itself, even by running
-  `farfield`. A caller the filter can't identify may only tighten rules.
-  What remains: another, unrestricted program running as you can still use
-  farfield's socket, just as it could run `farfield release --all`.
+  process that is silenced or airlocked, or was started by one, can't change
+  rules even with approval. A caller the filter can't identify (exited, or
+  replaced by `exec` since it connected) may only tighten rules.
 - The filter re-parses and validates every request itself (SEC-3). The bridge
   is not trusted.
 - The filter accepts XPC only from code signed by the same Team ID with the

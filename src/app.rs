@@ -293,6 +293,9 @@ impl App {
     // ---------------------------------------------------------- silence
 
     fn helper_for(&mut self, cap: Cap) -> Result<&mut helper::Client> {
+        if self.helper.as_ref().is_some_and(|h| !h.usable()) {
+            self.helper = None;
+        }
         if self.helper.is_none() {
             self.helper = helper::connect(&self.paths);
         }

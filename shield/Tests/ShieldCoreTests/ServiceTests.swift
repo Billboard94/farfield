@@ -14,8 +14,8 @@ final class ServiceTests: XCTestCase {
 
     let farfield = Requester.known(service: try! ServiceID(parsing: "path:/opt/homebrew/bin/farfield"), ancestors: [try! ServiceID(parsing: "mac:com.apple.Terminal")])
 
-    func call(_ s: ShieldService, _ line: String, may: Bool = true, from: Requester? = nil) -> [String: Any] {
-        let reply = s.handle(Data(line.utf8), mayChange: may, requester: from ?? farfield, now: 1_000)
+    func call(_ s: ShieldService, _ line: String, may: Bool = true, from: Requester? = nil, approved: Bool = true) -> [String: Any] {
+        let reply = s.handle(Data(line.utf8), mayChange: may, requester: from ?? farfield, approved: approved, now: 1_000)
         XCTAssertEqual(reply.last, 0x0A)
         return (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] ?? [:]
     }
@@ -96,6 +96,24 @@ final class ServiceTests: XCTestCase {
         // farfield from an ordinary terminal can.
         XCTAssertEqual(call(s, #"{"v":1,"op":"release_all"}"#)["ok"] as? Bool, true)
         XCTAssertTrue(s.current.isEmpty)
+    }
+
+    /// Loosening needs the user's approval; tightening never asks.
+    func testLooseningNeedsApproval() {
+        let s = ShieldService(store: nil, bootID: "b", version: "test", now: 0)
+        XCTAssertEqual(call(s, #"{"v":1,"op":"silence","id":"mac:a","until":null}"#, approved: false)["ok"] as? Bool, true)
+        XCTAssertEqual(call(s, #"{"v":1,"op":"airlock","id":"mac:b","on":true}"#, approved: false)["ok"] as? Bool, true)
+        XCTAssertEqual(call(s, #"{"v":1,"op":"zones","lan":"near","near":[]}"#, approved: false)["ok"] as? Bool, true, "unchanged zones")
+        for (op, what) in [(#"{"v":1,"op":"release","id":"mac:a"}"#, "release the silence on mac:a"),
+                           (#"{"v":1,"op":"airlock","id":"mac:b","on":false}"#, "lift the airlock on mac:b"),
+                           (#"{"v":1,"op":"release_all"}"#, "release every silence, block and airlock"),
+                           (#"{"v":1,"op":"zones","lan":"near","near":["100.64.0.0/10"]}"#, "treat more networks as near field")] {
+            let line = s.handle(Data(op.utf8), mayChange: true, requester: farfield, approved: false, now: 1_000)
+            XCTAssertEqual(Wire.isApprovalRequest(line), what, op)
+        }
+        XCTAssertNotNil(s.current.silences[try! ServiceID(parsing: "mac:a")], "nothing changed without approval")
+        XCTAssertEqual(call(s, #"{"v":1,"op":"release","id":"mac:a"}"#, approved: true)["ok"] as? Bool, true)
+        XCTAssertNil(Wire.isApprovalRequest(Wire.ack("x")))
     }
 
     func testEventLog() {

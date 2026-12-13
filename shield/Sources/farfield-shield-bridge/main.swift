@@ -6,6 +6,7 @@
 // connections (P1), and accepts only the user it runs as; rule changes only
 // from the console user.
 
+import CoreFoundation
 import Darwin
 import Foundation
 import ShieldCore
@@ -49,12 +50,12 @@ final class ExtensionLink: @unchecked Sendable {
     }
 
     /// Synchronous call with a 3 s budget, like the protocol's own timeouts.
-    func request(_ line: Data, mayChange: Bool, peerToken: Data?) -> Data {
+    func request(_ line: Data, mayChange: Bool, peerToken: Data?, approved: Bool) -> Data {
         let done = DispatchSemaphore(value: 0)
         var out = Wire.ack("Farfield Shield's filter is not active. Open Farfield Shield and allow it in System Settings → General → Login Items & Extensions.")
         let box = NSLock()
         guard let p = proxy({ _ in done.signal() }) else { return out }
-        p.request(line, mayChange: mayChange, peerToken: peerToken) { reply in
+        p.request(line, mayChange: mayChange, peerToken: peerToken, approved: approved) { reply in
             box.lock()
             out = reply
             box.unlock()
@@ -107,6 +108,44 @@ func peerToken(_ fd: Int32) -> Data? {
 func peerUID(_ fd: Int32) -> uid_t? {
     var uid: uid_t = 0, gid: gid_t = 0
     return getpeereid(fd, &uid, &gid) == 0 ? uid : nil
+}
+
+// MARK: approval
+
+/// Asks the user whether a client may loosen the rules. One prompt at a
+/// time; "Don't Allow" is the default button, so a stray Return never
+/// approves. Programs can't click it without Accessibility access.
+enum Approval {
+    private static let lock = NSLock()
+
+    static func ask(program: String, pid: pid_t, what: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let message = """
+        \(program) (pid \(pid)) wants to \(what).
+
+        Allow only if you just asked farfield to do this. If you allow it, this program can loosen Farfield Shield's rules until it quits.
+        """
+        var response: CFOptionFlags = 0
+        let r = CFUserNotificationDisplayAlert(
+            120, CFOptionFlags(kCFUserNotificationCautionAlertLevel), nil, nil, nil,
+            "Loosen Farfield Shield's rules?" as CFString, message as CFString,
+            "Don't Allow" as CFString, "Allow" as CFString, nil, &response)
+        let allowed = r == 0 && (response & 0x3) == CFOptionFlags(kCFUserNotificationAlternateResponse)
+        logger.log("approval for \(program, privacy: .public) to \(what, privacy: .public): \(allowed ? "allowed" : "refused", privacy: .public)")
+        return allowed
+    }
+
+    /// The program behind a connection, for the prompt. Display only: the
+    /// filter decides on the audit token, not on this.
+    static func program(_ token: Data?) -> (String, pid_t) {
+        guard let token, token.count == MemoryLayout<audit_token_t>.size else { return ("An unknown program", 0) }
+        let t = token.withUnsafeBytes { $0.load(as: audit_token_t.self) }
+        let pid = audit_token_to_pid(t)
+        var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return ("An unknown program", pid) }
+        return ("“\(ServiceIdentity.printable(String(cString: buf)))”", pid)
+    }
 }
 
 // MARK: socket
@@ -221,10 +260,23 @@ func serve(_ fd: Int32, link: ExtensionLink) {
     }
     // Taken once, at connect: the process that opened the connection.
     let token = peerToken(fd)
+    // Approval holds for this connection (this client process) only.
+    var approved = false
+    var refusedUntil = Date.distantPast
     let reader = LineReader(fd: fd)
     while let line = reader.next() {
         let mayChange = consoleUID() == uid
-        let reply = link.request(line, mayChange: mayChange, peerToken: token)
+        var reply = link.request(line, mayChange: mayChange, peerToken: token, approved: approved)
+        if let what = Wire.isApprovalRequest(reply), mayChange, Date() >= refusedUntil {
+            let (program, pid) = Approval.program(token)
+            if Approval.ask(program: program, pid: pid, what: what) {
+                approved = true
+                reply = link.request(line, mayChange: mayChange, peerToken: token, approved: true)
+            } else {
+                // No prompt storms: a refusal stands for a while.
+                refusedUntil = Date().addingTimeInterval(30)
+            }
+        }
         guard writeAll(fd, reply) else { return }
         if isSubscribe(line), reply.range(of: Data("\"ok\":true".utf8)) != nil {
             stream(fd, link: link)

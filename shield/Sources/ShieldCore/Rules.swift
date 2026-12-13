@@ -103,7 +103,11 @@ public struct RuleSet: Equatable, Sendable {
     /// Whether applying `op` could let traffic through that is dropped now.
     public func loosens(_ op: Op) -> Bool {
         switch op {
-        case .release, .releaseAll, .unblockDest, .zones: return true
+        case .release, .releaseAll, .unblockDest: return true
+        // Sent on every connect; only a change that makes more of the
+        // network near counts.
+        case .zones(let lanNear, let near):
+            return (lanNear && !zones.lanNear) || !Set(near).isSubset(of: Set(zones.userNear))
         case .airlock(_, let on): return !on
         // Replacing a silence can shorten it or drop its `lan` scope.
         case .silence(let id, _, _, _): return silences[id] != nil

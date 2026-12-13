@@ -9,8 +9,9 @@ import os
     /// One protocol request line. `mayChange` is the bridge's verdict that
     /// the peer is the console user (§10.2); `peerToken` is the requesting
     /// process's audit token (LOCAL_PEERTOKEN), so the extension can check
-    /// who is asking.
-    func request(_ line: Data, mayChange: Bool, peerToken: Data?, reply: @escaping (Data) -> Void)
+    /// who is asking. A change that loosens the rules needs `approved`: the
+    /// user said yes in the bridge's prompt for this client.
+    func request(_ line: Data, mayChange: Bool, peerToken: Data?, approved: Bool, reply: @escaping (Data) -> Void)
     /// Event lines after sequence `since`, the newest sequence, and how many
     /// events were lost to overflow.
     func events(since: UInt64, reply: @escaping (Data, UInt64, UInt64) -> Void)
@@ -67,7 +68,7 @@ public final class ShieldService: @unchecked Sendable {
     }
 
     /// Handles one request line and returns the reply line.
-    public func handle(_ line: Data, mayChange: Bool, requester: Requester, now: Millis) -> Data {
+    public func handle(_ line: Data, mayChange: Bool, requester: Requester, approved: Bool, now: Millis) -> Data {
         let req: Request
         do {
             req = try Request.parse(line, now: now)
@@ -99,6 +100,10 @@ public final class ShieldService: @unchecked Sendable {
                 logger.notice("refused a rule change: \(refusal, privacy: .public)")
                 return Wire.ack(refusal)
             }
+            if rules.loosens(req.op) && !approved {
+                lock.unlock()
+                return Wire.needsApproval(Self.describe(req.op))
+            }
             let error = rules.apply(req.op)
             rules.expire(now: now)
             let r = rules
@@ -108,6 +113,19 @@ public final class ShieldService: @unchecked Sendable {
             logger.log("rule change: \(String(describing: req.op), privacy: .public)")
             onChange?(r)
             return Wire.ack()
+        }
+    }
+
+    /// What a loosening change does, for the approval prompt.
+    public static func describe(_ op: Op) -> String {
+        switch op {
+        case .release(let id): return "release the silence on \(id.raw)"
+        case .releaseAll: return "release every silence, block and airlock"
+        case .unblockDest(let c): return "unblock \(c)"
+        case .airlock(let id, _): return "lift the airlock on \(id.raw)"
+        case .silence(let id, _, _, _): return "change the silence on \(id.raw)"
+        case .zones: return "treat more networks as near field"
+        default: return "change Farfield Shield's rules"
         }
     }
 

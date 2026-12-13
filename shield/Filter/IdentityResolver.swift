@@ -46,8 +46,11 @@ final class IdentityResolver: @unchecked Sendable {
             return .known(id)
         }
         lock.unlock()
-        guard let service = Self.service(token: data, pid: key.pid) else { return .unknown }
+        // Path and parent are read by pid first; the token is validated after
+        // (inside `service`), so a pid that was reused or exec'd in between
+        // fails the check instead of lending its identity.
         let ppid = Self.parent(of: key.pid)
+        guard let service = Self.service(token: data, pid: key.pid) else { return .unknown }
         let id = Identity(pid: key.pid, ppid: ppid, service: service, ancestors: ancestors(from: ppid))
         lock.lock()
         if cache.count > 8192 { cache.removeAll(keepingCapacity: true) }
@@ -83,8 +86,7 @@ final class IdentityResolver: @unchecked Sendable {
     }
 
     static func service(token: Data?, pid: pid_t) -> ServiceID? {
-        guard let exe = path(of: pid) else { return nil }
-        let code = facts(token: token, pid: pid)
+        guard let exe = path(of: pid), let code = facts(token: token, pid: pid) else { return nil }
         // Only an id the bundle's own valid signature binds, from the same
         // signer as the running code; never the editable Info.plist on disk.
         let bundleID = ServiceIdentity.outerBundle(exe).flatMap(bundles.signer).flatMap { $0.vouches(for: code) ? $0.id : nil }
@@ -93,12 +95,16 @@ final class IdentityResolver: @unchecked Sendable {
 
     static let bundles = BundleSignerCache()
 
-    /// The running code's signing facts. Unsigned or unreadable is
-    /// `.unsigned`, which identifies by path, as the engine does.
-    static func facts(token: Data?, pid: pid_t) -> CodeFacts {
+    /// The running code's signing facts. Unsigned code is `.unsigned`, which
+    /// identifies by path, as the engine does. `nil` when an audit token no
+    /// longer names a live process image (exited, or exec'd since): the
+    /// caller must not fall back to whatever the pid is now.
+    static func facts(token: Data?, pid: pid_t) -> CodeFacts? {
         let attrs: [CFString: Any] = token.map { [kSecGuestAttributeAudit: $0] } ?? [kSecGuestAttributePid: pid]
         var code: SecCode?
-        guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &code) == errSecSuccess, let code else { return .unsigned }
+        guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &code) == errSecSuccess, let code else {
+            return token == nil ? .unsigned : nil
+        }
         let valid = SecCodeCheckValidity(code, [], nil) == errSecSuccess
         var staticCode: SecStaticCode?
         guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return .unsigned }

@@ -15,7 +15,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "ShieldCore"),
-        .executableTarget(name: "farfield-shield-bridge", dependencies: ["ShieldCore"]),
+        .executableTarget(name: "farfield-shield-bridge", dependencies: ["ShieldCore"], linkerSettings: [.linkedLibrary("bsm")]),
         .testTarget(name: "ShieldCoreTests", dependencies: ["ShieldCore"], exclude: ["Golden"]),
     ]
 )

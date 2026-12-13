@@ -122,6 +122,17 @@ func isBool(_ n: NSNumber) -> Bool {
 
 /// Reply and event encoding. Keys sorted, so output is stable for tests.
 public enum Wire {
+    /// A loosening change that the user has not approved yet. The bridge
+    /// asks, then repeats the request with approval, or passes the refusal on.
+    public static func needsApproval(_ what: String) -> Data {
+        line(["v": 1, "ok": false, "needs_approval": true, "error": "the change (\(what)) was not approved in Farfield Shield's prompt", "what": what])
+    }
+
+    public static func isApprovalRequest(_ reply: Data) -> String? {
+        guard let o = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any], o["needs_approval"] as? Bool == true else { return nil }
+        return o["what"] as? String
+    }
+
     public static func line(_ obj: [String: Any]) -> Data {
         var d = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
         d.append(0x0A)

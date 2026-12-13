@@ -21,6 +21,8 @@ use crate::snapshot::{Capabilities, Snapshot};
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Longest request or response line accepted, in bytes.
 pub const MAX_LINE: usize = 4 << 20;
+/// farfieldd's snapshot replies may be larger: every socket on a busy host.
+pub const MAX_SNAPSHOT_LINE: usize = 64 << 20;
 /// Timestamps beyond this are rejected (SEC-3): year 2200.
 pub const MAX_TIMESTAMP: Millis = 7_258_118_400_000;
 
@@ -329,7 +331,15 @@ pub struct Client {
     pub kind: Kind,
     pub hello: HelloReply,
     pub path: PathBuf,
+    /// A call failed mid-exchange (timeout, short read): a late reply could
+    /// be read as the answer to the next request, so the connection is not
+    /// used again.
+    broken: bool,
 }
+
+/// Rule changes may wait for the user: the Shield asks before loosening a
+/// rule (a prompt that times out after 120 s).
+const RULE_CHANGE_TIMEOUT: Duration = Duration::from_secs(150);
 
 impl Client {
     /// Connects and says hello. Fails quickly when no helper is listening.
@@ -337,8 +347,13 @@ impl Client {
         let stream = UnixStream::connect(path).with_context(|| format!("{} is not running ({})", kind.name(), path.display()))?;
         stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        let mut c =
-            Client { stream: BufReader::new(stream), kind, hello: HelloReply { v: 0, caps: Vec::new(), version: String::new() }, path: path.to_path_buf() };
+        let mut c = Client {
+            stream: BufReader::new(stream),
+            kind,
+            hello: HelloReply { v: 0, caps: Vec::new(), version: String::new() },
+            path: path.to_path_buf(),
+            broken: false,
+        };
         let hello: HelloReply = c.call(Op::Hello)?;
         if hello.v != PROTOCOL_VERSION {
             bail!("{} speaks protocol v{}, farfield speaks v{PROTOCOL_VERSION}; update both", kind.name(), hello.v);
@@ -351,25 +366,64 @@ impl Client {
         self.hello.caps.contains(cap)
     }
 
+    /// False once a call failed mid-exchange; reconnect instead.
+    pub fn usable(&self) -> bool {
+        !self.broken
+    }
+
     fn call<T: for<'de> Deserialize<'de>>(&mut self, op: Op) -> Result<T> {
+        self.call_limited(op, MAX_LINE)
+    }
+
+    fn call_limited<T: for<'de> Deserialize<'de>>(&mut self, op: Op, limit: usize) -> Result<T> {
+        if self.broken {
+            bail!("the connection to {} was lost", self.kind.name());
+        }
         let mut line = serde_json::to_string(&Request::new(op))?;
         line.push('\n');
-        self.stream.get_mut().write_all(line.as_bytes())?;
         let mut reply = String::new();
-        let n = (&mut self.stream).take(MAX_LINE as u64).read_line(&mut reply)?;
+        let exchange = (|| -> std::io::Result<usize> {
+            self.stream.get_mut().write_all(line.as_bytes())?;
+            (&mut self.stream).take(limit as u64).read_line(&mut reply)
+        })();
+        let n = match exchange {
+            Ok(n) => n,
+            Err(e) => {
+                self.broken = true;
+                return Err(e).with_context(|| format!("no answer from {}", self.kind.name()));
+            }
+        };
         if n == 0 {
+            self.broken = true;
             bail!("{} closed the connection", self.kind.name());
         }
-        if let Ok(ack) = serde_json::from_str::<Ack>(&reply) {
-            if !ack.ok {
-                bail!("{}: {}", self.kind.name(), ack.error.unwrap_or_else(|| "request refused".into()));
-            }
+        if !reply.ends_with('\n') {
+            self.broken = true;
+            bail!("{} sent a reply over {} MiB", self.kind.name(), limit >> 20);
         }
-        serde_json::from_str(&reply).with_context(|| format!("unexpected reply from {}", self.kind.name()))
+        // A refusal parses as an Ack with ok = false; check that first only
+        // when the expected type doesn't parse, so big replies parse once.
+        match serde_json::from_str::<T>(&reply) {
+            Ok(t) => {
+                if let Ok(Ack { ok: false, error, .. }) = serde_json::from_str::<Ack>(&reply) {
+                    bail!("{}: {}", self.kind.name(), error.unwrap_or_else(|| "request refused".into()));
+                }
+                Ok(t)
+            }
+            Err(e) => match serde_json::from_str::<Ack>(&reply) {
+                Ok(Ack { ok: false, error, .. }) => bail!("{}: {}", self.kind.name(), error.unwrap_or_else(|| "request refused".into())),
+                _ => Err(e).with_context(|| format!("unexpected reply from {}", self.kind.name())),
+            },
+        }
     }
 
     fn ack(&mut self, op: Op) -> Result<()> {
-        let a: Ack = self.call(op)?;
+        // Best effort: macOS refuses timeouts on a socket the peer closed
+        // (EINVAL), and the call itself reports that better.
+        let _ = self.stream.get_ref().set_read_timeout(Some(RULE_CHANGE_TIMEOUT));
+        let a = self.call::<Ack>(op);
+        let _ = self.stream.get_ref().set_read_timeout(Some(Duration::from_secs(3)));
+        let a = a?;
         if a.ok {
             Ok(())
         } else {
@@ -398,8 +452,13 @@ impl Client {
     pub fn rules(&mut self) -> Result<RulesReply> {
         self.call(Op::Rules)
     }
+    /// farfieldd's current sample. Allowed longer than other calls: a full
+    /// sample of a busy host takes a moment.
     pub fn snapshot(&mut self) -> Result<SnapshotReply> {
-        self.call(Op::Snapshot)
+        let _ = self.stream.get_ref().set_read_timeout(Some(Duration::from_secs(10)));
+        let r = self.call_limited(Op::Snapshot, MAX_SNAPSHOT_LINE);
+        let _ = self.stream.get_ref().set_read_timeout(Some(Duration::from_secs(3)));
+        r
     }
     pub fn zones(&mut self, lan: crate::net::LanMode, near: Vec<Cidr>) -> Result<()> {
         self.ack(Op::Zones { lan, near })
@@ -537,6 +596,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!sub.alive());
+    }
+
+    #[test]
+    fn a_failed_exchange_retires_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            writeln!(w, r#"{{"v":1,"caps":["silence"],"version":"t"}}"#).unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            // Hang up without answering.
+        });
+        let mut c = Client::connect(&sock, Kind::Shield).unwrap();
+        assert!(c.usable());
+        assert!(c.release_all().is_err());
+        assert!(!c.usable());
+        let err = c.rules().unwrap_err();
+        assert!(format!("{err:#}").contains("lost"), "{err:#}");
     }
 
     /// The Shield's encoder writes this file (shield/Tests/…/Golden); both
