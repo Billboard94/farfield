@@ -549,7 +549,7 @@ fn history(paths: crate::paths::Paths, since: &str, json: bool) -> Result<i32> {
         return Ok(0);
     }
     if totals.is_empty() {
-        println!("Nothing reached the far field in the last {since} (or farfield wasn't running).");
+        println!("No far-field traffic recorded in the last {since}. History counts only while farfield runs.");
         return Ok(0);
     }
     println!("{:<28} {:>10} {:>10} {:>9}  SINCE", "SERVICE", "↑", "↓", "BLOCKED");

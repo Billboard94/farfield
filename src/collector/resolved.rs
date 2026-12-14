@@ -230,6 +230,18 @@ mod tests {
         assert_eq!(parse_monitor(&json!({"parameters": answer(), "continues": true})).len(), 2);
     }
 
+    /// Recorded from `resolvectl monitor --json=short` on systemd 259 (CI's
+    /// Ubuntu runner).
+    #[test]
+    fn reads_real_resolved_output() {
+        let lines = r#"{"state":"success","question":[{"class":1,"type":1,"name":"example.com"}],"answer":[{"rr":{"key":{"class":1,"type":1,"name":"example.com"},"address":[104,20,23,154]},"raw":"B2V4YW1wbGUDY29tAAABAAEAAAAdAARoFBea","ifindex":2},{"rr":{"key":{"class":1,"type":1,"name":"example.com"},"address":[172,66,147,243]},"raw":"B2V4YW1wbGUDY29tAAABAAEAAAAdAASsQpPz","ifindex":2}]}
+{"state":"success","question":[{"class":1,"type":28,"name":"example.com"}],"answer":[{"rr":{"key":{"class":1,"type":28,"name":"example.com"},"address":[38,6,71,0,0,16,0,0,0,0,0,0,172,66,147,243]},"raw":"B2V4YW1wbGUDY29tAAAcAAEAAAEsABAmBkcAABAAAAAAAACsQpPz","ifindex":2}]}"#;
+        let out: Vec<_> = lines.lines().flat_map(|l| parse_monitor(&serde_json::from_str(l).unwrap())).collect();
+        let ips: Vec<String> = out.iter().map(|(ip, _)| ip.to_string()).collect();
+        assert_eq!(ips, ["104.20.23.154", "172.66.147.243", "2606:4700:10::ac42:93f3"]);
+        assert!(out.iter().all(|(_, n)| n == "example.com"));
+    }
+
     #[test]
     fn ignores_what_it_does_not_understand() {
         let mut failed = answer();

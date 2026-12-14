@@ -408,6 +408,10 @@ pub fn evaluate(mut prev: State, snap: &Snapshot, ctx: &Ctx<'_>) -> State {
             Direction::Outbound
         };
         let org = if zone == Zone::Far { ctx.labels.org(remote.ip()).map(String::from) } else { None };
+        // A hint for display only: the latest name a passive source saw
+        // for this address. Many names share CDN addresses, and anyone who
+        // controls a zone can point a name at any address, so no rule,
+        // block or zone ever depends on it (D6 and block_dest match IPs).
         let hostname = prev.dns.get(remote.ip()).map(String::from);
         if ctx.policy.on_blocklist(remote.ip()) {
             a.blocklisted.push(remote.ip());

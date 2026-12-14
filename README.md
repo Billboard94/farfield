@@ -23,7 +23,7 @@ prove it.
 │ ◆ INFERRING Ollama                   00:42 ││ tcp   ↗   142.250.185.78:443      Google      8.1 KB 1.2 MB│
 │ llama3.1:8b · GPU · Zed                    ││ quic  ↗   104.16.132.229:443      Cloudflare  1.0 KB 88 KB │
 │ far field 0 B ↑ 0 B ↓ · spawned 0          ││ …                                                         │
-│  SILENT*  nothing left so far              ││                                                           │
+│  SILENT*  0 B seen leaving so far          ││                                                           │
 ╰────────────────────────────────────────────╯│ ─ actions ─────────────────────────────────────────────── │
 ╭[2] Services ────────────────────── talkers ╮│ s  silence Google Chrome                                  │
 │› ◐ Google Chrome                  214.5 KB ││ t  trust it                                               │
@@ -60,7 +60,7 @@ ends, it gets a verdict:
 
 | Verdict | Meaning |
 |---|---|
-| `SILENT` | nothing from the runtime or its children reached the far field |
+| `SILENT` | farfield saw 0 B from the runtime or its children reach the far field |
 | `CHATTER` | some far-field traffic, below the sending threshold |
 | `SENDING` | 64 KB or more went to the far field while it was inferring |
 | `BLOCKED` | it tried, and silence stopped it |
@@ -203,7 +203,7 @@ never write history.
 | M1 watch: collectors, grouping, identity, labels, rules, TUI, CLI, inference watch | done |
 | M2 Farfield Shield (macOS): app, filter extension, bridge, rules sync, `release --all` fallback, uninstall cleanup | code done and tested (`swift test`, unsigned build). Not yet run as an installed extension: that needs a Developer ID with the Network Extension entitlement ([docs/shield.md](docs/shield.md)) |
 | M3 farfieldd (Linux): root helper, group-gated socket, full attribution, systemd unit | done. Tested end to end in CI on Ubuntu (`scripts/farfieldd-integration.sh`) |
-| M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history, passive DNS on Linux (farfieldd), `.deb`/`.rpm`/Homebrew packaging, draft releases. Open: the copy review, the website page. Not yet: a published release |
+| M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history, passive DNS on Linux (farfieldd), `.deb`/`.rpm`/Homebrew packaging, draft releases, copy review. Open: the website page, eBPF UDP/QUIC bytes. Not yet: a published release |
 
 Differences from the spec (draft v0.2):
 
@@ -215,6 +215,10 @@ Differences from the spec (draft v0.2):
   command to read it.
 - The status file is how `status --short` meets its 50 ms budget while the TUI
   runs.
+- Copy review (§18): two §13.5 lines said what was not seen as fact. They
+  now say what was seen: "0 B seen reaching the far field" and "Nothing
+  untrusted seen reaching the far field". On Linux, the sampling footnote
+  no longer points to Shield, which is macOS only.
 
 ## Licence
 

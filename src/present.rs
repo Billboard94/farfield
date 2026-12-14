@@ -47,7 +47,7 @@ pub fn gauge(level: Level) -> String {
 }
 
 pub const TAGLINE: &str = "keep it near.";
-pub const EMPTY_PRIVATE: &str = "Nothing untrusted is reaching the far field. Your near field is quiet.";
+pub const EMPTY_PRIVATE: &str = "Nothing untrusted seen reaching the far field. Your near field is quiet.";
 pub const SELF_ROW: &str = "farfield makes no network connections. This row proves it.";
 pub const ACKNOWLEDGED: &str = "Acknowledged. Nothing was trusted or silenced.";
 

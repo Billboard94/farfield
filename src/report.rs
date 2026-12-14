@@ -20,7 +20,11 @@ pub const LIMITATIONS: [&str; 4] = [
 ];
 
 pub const FOOTER: &str = "Observed, not guaranteed. farfield sees this machine's sockets only; see `farfield doctor`.";
+/// Shield exists on macOS only; on Linux sampling is all there is (v1.0).
+#[cfg(target_os = "macos")]
 pub const SAMPLED_NOTE: &str = "* Seen at 1 s sampling. Install Shield to see every flow.";
+#[cfg(not(target_os = "macos"))]
+pub const SAMPLED_NOTE: &str = "* Seen at 1 s sampling: flows shorter than that can be missed.";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Receipt {

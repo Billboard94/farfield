@@ -40,6 +40,10 @@ farfield doctor                         # mode: watch+farfieldd
   memory. It never sends a query (P2). A snapshot carries names only for the
   remote addresses in that snapshot, so members learn the names of
   connections they can see, not every name anyone on the machine looked up.
+  A hostname is a hint: the latest name the resolver returned for that
+  address. Many names share an address, and whoever controls a domain can
+  point it at any address. Rules, blocklists and blocks match addresses
+  only.
   Without systemd-resolved, `farfield doctor` shows "passive hostnames" as
   unavailable and the journal says why.
 - farfieldd keeps nothing: no history, no logs beyond refusals and errors in

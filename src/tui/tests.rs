@@ -104,7 +104,7 @@ fn ai_context_and_receipt() {
     t.on_key(KeyEvent::from(KeyCode::Enter));
     let s = render(&mut t, 120, 40);
     assert!(s.contains("Inference watch · Ollama"), "{s}");
-    assert!(s.contains("Nothing reached the far field"), "{s}");
+    assert!(s.contains("0 B seen reaching the far field."), "{s}");
     assert!(s.contains("llama3.1:8b"), "{s}");
     assert!(s.contains("Zed"), "caller: {s}");
     t.on_key(KeyEvent::from(KeyCode::Char('R')));

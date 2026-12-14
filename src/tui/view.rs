@@ -459,7 +459,7 @@ fn draw_ai(buf: &mut Buffer, tui: &mut Tui, r: Rect) {
 
 fn verdict_short(s: &InferenceSession) -> String {
     match s.verdict {
-        Verdict::Silent => "nothing left so far".into(),
+        Verdict::Silent => "0 B seen leaving so far".into(),
         Verdict::Chatter => format!("reached the far field · {} ↑", format::bytes(s.far_up)),
         Verdict::Sending => format!("sent {} to the far field", format::bytes(s.far_up)),
         Verdict::Blocked => format!("tried · {} attempts blocked", s.attempts_blocked),
@@ -1036,7 +1036,7 @@ fn ctx_ai(buf: &mut Buffer, tui: &mut Tui, r: Rect) {
     if let Some(s) = current.as_ref().or(last.as_ref()) {
         let label = crate::engine::ai::verdict_label(s.verdict, tui.app.capture);
         let cx = badge(buf, &t, x, y, max, &label, verdict_color(s.verdict));
-        put(buf, cx + 1, y, max, &verdict_sentence(s, now, sampled(tui)), t.fg(IVORY));
+        put(buf, cx + 1, y, max, &verdict_sentence(s, now), t.fg(IVORY));
         y += 2;
     }
     let state = match rt.state {
@@ -1142,12 +1142,14 @@ fn ctx_ai(buf: &mut Buffer, tui: &mut Tui, r: Rect) {
 }
 
 /// The session sentence (§13.5 microcopy).
-fn verdict_sentence(s: &InferenceSession, now: crate::model::Millis, sampled: bool) -> String {
+fn verdict_sentence(s: &InferenceSession, now: crate::model::Millis) -> String {
     let n = &s.runtime_name;
     let dur = format::duration_ms(s.duration_ms(now));
     let worked = if s.active { "has worked" } else { "worked" };
     match s.verdict {
-        Verdict::Silent => format!("{n} {worked} for {dur}. Nothing reached the far field{}.", if sampled { " (seen at 1 s sampling)" } else { "" }),
+        // §13.5 says "Nothing reached the far field"; §18 asks for what was
+        // seen instead. The badge's * and the pane's note carry sampling.
+        Verdict::Silent => format!("{n} {worked} for {dur}. 0 B seen reaching the far field."),
         Verdict::Sending => format!("{n} sent {} to the far field while it was inferring. ⏎ shows where.", format::bytes(s.far_up)),
         Verdict::Chatter => format!("{n} reached the far field while inferring ({} ↑ · {} ↓).", format::bytes(s.far_up), format::bytes(s.far_down)),
         Verdict::Blocked => format!("{n} tried to reach the far field while inferring. {} attempts were blocked.", s.attempts_blocked),
