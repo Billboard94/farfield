@@ -286,9 +286,11 @@ PY
   # service is its own path). curl exits 7 when it cannot connect, and
   # reports its last transfer. A loopback transfer goes first: a new
   # process is tagged once farfieldd reads its exec event (the known gap,
-  # §10.3), and this test checks enforcement, not that race.
+  # §10.3), and this test checks enforcement, not that race. It runs in a
+  # transient scope: in the CI runner's own unit it would be grouped as
+  # that unit, not by its path (and the runner must never be silenced).
   sudo install -m 0755 "$(command -v curl)" "$fcurl"
-  try() { set +e; "$fcurl" -s -m 2 "http://127.0.0.1:$eport/" "http://$1:$eport/" >/dev/null 2>"$dir/curl.err"; echo $?; set -e; }
+  try() { set +e; sudo systemd-run --quiet --scope "$fcurl" -s -m 2 "http://127.0.0.1:$eport/" "http://$1:$eport/" >/dev/null 2>"$dir/curl.err"; echo $?; set -e; }
 
   op '{"v":1,"op":"hello"}' | grep -q '"silence"' || { echo "no silence cap in eBPF mode"; exit 1; }
   [ "$(try "$far")" != 7 ] || { cat "$dir/curl.err"; echo "far address unreachable before any rule"; exit 1; }
