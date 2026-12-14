@@ -21,11 +21,18 @@ pub struct RemoteCollector {
     /// What farfieldd last said about itself; `None` while on the local
     /// collector.
     remote: Option<(Capabilities, String)>,
+    /// The sample taken while starting, handed out by the first `sample()`.
+    primed: Option<Snapshot>,
 }
 
 impl RemoteCollector {
+    /// Takes a first sample right away, so `capabilities()` and
+    /// `describe()` are farfieldd's from the start (doctor and the runner
+    /// ask before sampling).
     pub fn new(path: PathBuf, local: Box<dyn Collector>) -> Self {
-        RemoteCollector { path, client: None, retry_at: Instant::now(), local, remote: None }
+        let mut c = RemoteCollector { path, client: None, retry_at: Instant::now(), local, remote: None, primed: None };
+        c.primed = c.try_remote();
+        c
     }
 
     fn try_remote(&mut self) -> Option<Snapshot> {
@@ -50,6 +57,9 @@ impl RemoteCollector {
 
 impl Collector for RemoteCollector {
     fn sample(&mut self) -> Result<Snapshot> {
+        if let Some(s) = self.primed.take() {
+            return Ok(s);
+        }
         if let Some(s) = self.try_remote() {
             return Ok(s);
         }
@@ -83,6 +93,7 @@ mod tests {
         let sock = dir.path().join("d.sock");
         let local = FixtureCollector::new(vec![Snapshot { at: 1, process_count: 1, ..Default::default() }; 4]);
         let mut c = RemoteCollector::new(sock.clone(), Box::new(local));
+        assert!(!c.describe().starts_with("farfieldd"), "nothing to ask yet");
 
         // Not running: local, with a warning.
         let s = c.sample().unwrap();
@@ -101,5 +112,12 @@ mod tests {
         assert_eq!(s.process_count, 300);
         assert!(s.warnings.is_empty());
         assert!(c.describe().starts_with("farfieldd ("), "{}", c.describe());
+
+        // A collector made while farfieldd runs knows its capabilities
+        // before the first sample.
+        let local = FixtureCollector::new(vec![Snapshot::default(); 2]);
+        let mut fresh = RemoteCollector::new(sock.clone(), Box::new(local));
+        assert!(fresh.describe().starts_with("farfieldd ("), "{}", fresh.describe());
+        assert_eq!(fresh.sample().unwrap().process_count, 300, "the primed sample");
     }
 }

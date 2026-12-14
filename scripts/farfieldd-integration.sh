@@ -8,7 +8,7 @@ bin=${1:-target/release}
 dir=$(mktemp -d)
 sock="$dir/run/farfieldd.sock"
 log="$dir/farfieldd.log"
-cleanup() { sudo pkill -f "farfieldd --socket $sock" 2>/dev/null || true; rm -rf "$dir"; }
+cleanup() { sudo pkill -f "farfieldd --socket $sock" 2>/dev/null || true; sudo rm -rf "$dir"; }
 trap cleanup EXIT
 
 getent group farfield >/dev/null || sudo groupadd --system farfield
@@ -60,5 +60,19 @@ if command -v systemd-analyze >/dev/null; then
   sed "s|/usr/bin/farfieldd|$(realpath "$bin/farfieldd")|" contrib/systemd/farfieldd.service >"$tmpunit"
   systemd-analyze verify "$tmpunit"
   echo "unit: verified"
+fi
+
+# Diagnostic, not a check: what `resolvectl monitor` prints on this system,
+# for the passive-DNS parser's fixtures. (The query is the runner's own;
+# farfield and farfieldd never look anything up.)
+if command -v resolvectl >/dev/null; then
+  ( sudo timeout 6 resolvectl monitor --json=short >"$dir/monitor.jsonl" 2>"$dir/monitor.err" || true ) &
+  sleep 2
+  resolvectl query example.com >/dev/null 2>&1 || true
+  wait
+  echo "--- resolvectl monitor sample ($(resolvectl --version | head -1)):"
+  head -c 3000 "$dir/monitor.jsonl" || true
+  head -c 500 "$dir/monitor.err" || true
+  echo "--- end sample"
 fi
 echo "farfieldd integration: ok"
