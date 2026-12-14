@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>farfield — keep it near.</title>
+<meta name="description" content="farfield shows what reaches the far field: which services on your computer talk to the internet, how much, and where. Silence any service with one key.">
+<!-- Draft for nearfield-hq.de/farfield. Self-contained: no fonts, scripts,
+     images or analytics from anywhere else, so the page itself loads nothing
+     you didn't ask for. -->
+<style>
+  :root {
+    --ground: #0D1117; --panel: #161C24; --line: #232C36; --steel: #8695A4;
+    --ivory: #EEF2F6; --amber: #FFB03A; --amber-hot: #FFC96E; --far: #4C89AE;
+    --flare: #FF5A4E;
+    --ramp: linear-gradient(90deg, #FFC96E 0%, #FFAE38 46%, #C98F52 74%, #4C89AE 100%);
+    --display: "Helvetica Neue", Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--ground); color: var(--ivory); }
+  body { margin: 0; font: 17px/1.6 var(--display); -webkit-font-smoothing: antialiased; }
+  a { color: var(--amber); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  main { max-width: 1040px; margin: 0 auto; padding: 0 24px 96px; }
+  .eyebrow { font: 600 12px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--steel); margin: 0 0 16px; }
+  h1, h2 { font-family: var(--display); font-weight: 700; letter-spacing: -.02em; margin: 0; }
+  h2 { font-size: 32px; line-height: 1.15; margin-bottom: 16px; }
+  p { margin: 0 0 16px; max-width: 64ch; }
+  .muted { color: var(--steel); }
+  code, kbd, pre { font-family: var(--mono); font-size: .88em; }
+  code { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+  kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 6px; color: var(--ivory); }
+
+  /* hero */
+  header { display: grid; grid-template-columns: auto 1fr; gap: 40px; align-items: center; padding: 96px 0 72px; }
+  .mark { width: 168px; height: 168px; }
+  .arc { transform-origin: 33px 50px; animation: pulse 3.2s ease-out infinite; }
+  .arc:nth-child(2) { animation-delay: .5s; }
+  .arc:nth-child(3) { animation-delay: 1s; }
+  @keyframes pulse { 0% { opacity: .02; } 30% { opacity: .5; } 100% { opacity: .02; } }
+  @media (prefers-reduced-motion: reduce) { .arc { animation: none; opacity: .14; } }
+  h1 { font-size: 72px; line-height: 1; }
+  .tag { font: 600 15px/1 var(--mono); letter-spacing: .08em; background: var(--ramp); -webkit-background-clip: text; background-clip: text; color: transparent; margin: 12px 0 24px; display: inline-block; }
+  .lede { font-size: 22px; line-height: 1.45; max-width: 36ch; }
+  .lede strong { color: var(--amber); font-weight: 700; }
+
+  section { padding: 56px 0; border-top: 1px solid var(--line); }
+
+  /* terminal */
+  .term { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; margin: 8px 0 0; }
+  .term pre { margin: 0; padding: 20px 22px; font-size: 13px; line-height: 1.18; color: var(--ivory); white-space: pre; }
+  .a { color: var(--amber); } .s { color: var(--steel); } .f { color: var(--far); } .h { color: var(--amber-hot); }
+  .caption { font: 13px/1.5 var(--mono); color: var(--steel); margin-top: 12px; }
+
+  /* gauge */
+  .levels { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 24px; }
+  .level { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+  .level .glyph { font: 700 22px/1 var(--mono); }
+  .level h3 { font: 700 13px/1 var(--mono); letter-spacing: .12em; margin: 14px 0 10px; }
+  .level p { font-size: 15px; margin: 0; color: var(--steel); }
+  .private .glyph, .private h3 { color: var(--far); }
+  .noisy .glyph, .noisy h3 { color: var(--amber); }
+  .danger .glyph, .danger h3 { color: var(--flare); }
+
+  /* two columns */
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; align-items: start; }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; }
+  td { padding: 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td:first-child { font: 600 13px/1.6 var(--mono); color: var(--amber); width: 110px; }
+  td:last-child { color: var(--steel); }
+  .receipt { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; font: 13px/1.55 var(--mono); color: var(--steel); white-space: pre-wrap; }
+  .receipt b { color: var(--ivory); font-weight: 600; }
+
+  ul.plain { list-style: none; padding: 0; margin: 0; }
+  ul.plain li { padding: 10px 0 10px 22px; border-bottom: 1px solid var(--line); position: relative; max-width: 64ch; }
+  ul.plain li::before { content: "•)"; position: absolute; left: 0; color: var(--far); font: 600 12px/2.2 var(--mono); }
+  .platforms { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 8px; }
+  .platform { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+  .platform h3 { font-size: 18px; margin: 0 0 8px; }
+  .platform p { font-size: 15px; color: var(--steel); margin: 0; }
+  pre.install { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; overflow-x: auto; margin: 16px 0; }
+
+  footer { border-top: 1px solid var(--line); padding: 32px 0 0; font: 13px/1.6 var(--mono); color: var(--steel); display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+
+  @media (max-width: 760px) {
+    header { grid-template-columns: 1fr; gap: 24px; padding: 56px 0 40px; }
+    .mark { width: 112px; height: 112px; }
+    h1 { font-size: 52px; }
+    .levels, .split, .platforms { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <svg class="mark" viewBox="0 0 100 100" role="img" aria-label="Nearfield mark: an N in a field-intensity ramp, with arcs radiating from its source">
+    <defs>
+      <linearGradient id="falloff" x1="0" y1="0" x2="1" y2="0">
+        <stop stop-color="#FFC96E"/><stop offset=".46" stop-color="#FFAE38"/>
+        <stop offset=".74" stop-color="#C98F52"/><stop offset="1" stop-color="#4C89AE"/>
+      </linearGradient>
+      <clipPath id="sq"><rect width="100" height="100" rx="22"/></clipPath>
+    </defs>
+    <g clip-path="url(#sq)">
+      <rect width="100" height="100" fill="#161C24"/>
+      <g fill="none" stroke="#FFB03A" stroke-linecap="round" stroke-width="2.4">
+        <circle class="arc" cx="33" cy="50" r="26" opacity=".16"/>
+        <circle class="arc" cx="33" cy="50" r="40" opacity=".09"/>
+        <circle class="arc" cx="33" cy="50" r="55" opacity=".05"/>
+      </g>
+    </g>
+    <path d="M28 78V22H39L61 58V22H72V78H61L39 42V78Z" fill="url(#falloff)"/>
+  </svg>
+  <div>
+    <h1>farfield</h1>
+    <span class="tag">keep it near.</span>
+    <p class="lede">farfield shows <strong>what reaches the far field</strong>: which services on your computer talk to the internet, how much, and where. Silence any service with one key.</p>
+  </div>
+</header>
+
+<section aria-labelledby="look">
+  <p class="eyebrow" id="look">In your terminal</p>
+  <h2>Type <code>farfield</code>. Everything that talks is on one screen.</h2>
+  <p>A full-screen terminal UI, keyboard first, with the mouse there when you want it. Every row is a service: an app, a daemon, a container. Not a wall of sockets. farfield itself makes no network connections, and shows you its own row to prove it.</p>
+  <div class="term" role="img" aria-label="The farfield terminal UI: the gauge reads NOISY because Google Chrome moved 214 KB to the far field; the inference watch shows Ollama inferring with 0 B seen leaving.">
+<pre><span class="s">╭</span><span class="s"> farfield </span><span class="s">────────────────────────────────</span><span class="s">╮</span><span class="s">╭[0] Google Chrome ────────────────────── ⏎ or 0 focuses ╮</span>
+<span class="s">│</span> <span class="h"> ▄█▀▀██▄   ▄█▄</span>  <span class="a">•)) NOISY</span>                <span class="s">││</span><span class="a"> ◐ NOISY</span>  N1 Chrome moved 214 KB to the far field       <span class="s">│</span>
+<span class="s">│</span> <span class="h">█▀ ▄████▀  ███</span>  <span class="s">keep it near.</span>            <span class="s">││</span>                                                        <span class="s">│</span>
+<span class="s">│</span> <span class="a">█ █▀ ██▀█▀ ███</span>                           <span class="s">││</span><span class="s"> identity</span>   mac:com.google.Chrome                       <span class="s">│</span>
+<span class="s">│</span> <span class="a">█ █▄ ██ ▀▀▀▀██</span>  6 talkers · 214 procs    <span class="s">││</span><span class="a"> ↑ ▁▂▂▃▅▃▂▁▁▂▃▄▃▂</span>                           12.1 KB/s   <span class="s">│</span>
+<span class="s">│</span> <span class="f">█▄ ▀███   ▀███</span>  ↑ 20.2 KB  ↓ 226.9 KB    <span class="s">││</span><span class="f"> ↓ ▃▅▆▇█▆▅▄▃▄▅▆▅▄</span>                          190.4 KB/s   <span class="s">│</span>
+<span class="s">│</span> <span class="f"> ▀█▄▄██    ▀█▀</span>  <span class="s">watch-only · 1 s · W 60 s</span><span class="s">││</span>                                                        <span class="s">│</span>
+<span class="s">╰──────────────────────────────────────────╯</span><span class="s">│</span><span class="s"> PROTO DIR REMOTE               ORG            ↑      ↓</span> <span class="s">│</span>
+<span class="s">╭</span><span class="s">[1] </span><span class="a">◆ Inference watch</span><span class="s"> </span><span class="s">──────────</span><span class="s"> 1 loaded </span><span class="s">╮</span><span class="s">│</span> tcp   ↗   142.250.185.78:443   Google    8.1 KB  1.2 MB<span class="s">│</span>
+<span class="s">│</span><span class="a"> ◆ INFERRING</span> Ollama                 00:42 <span class="s">││</span> quic  ↗   104.16.132.229:443   Cloudflare 1.0 KB  88 KB<span class="s">│</span>
+<span class="s">│</span> llama3.1:8b · GPU · Zed                  <span class="s">││</span>                                                        <span class="s">│</span>
+<span class="s">│</span> far field 0 B ↑ 0 B ↓ · spawned 0        <span class="s">││</span><span class="s"> ─ actions ──────────────────────────────────────────── </span><span class="s">│</span>
+<span class="s">│</span> <span class="f">SILENT*</span>  0 B seen leaving so far         <span class="s">││</span><span class="a"> s</span>  silence Google Chrome                               <span class="s">│</span>
+<span class="s">╰──────────────────────────────────────────╯</span><span class="s">│</span><span class="a"> t</span>  trust it                                            <span class="s">│</span>
+<span class="s">╭</span><span class="s">[2] Services </span><span class="s">────────────────────</span><span class="s"> talkers </span><span class="s">╮</span><span class="s">│</span><span class="a"> ⏎</span>  pick a flow (then <span class="a">b</span> blocks its destination)         <span class="s">│</span>
+<span class="s">│</span><span class="a">›</span> <span class="a">◐</span> Google Chrome                214.5 KB <span class="s">││</span><span class="a"> c</span>  copy identity                                       <span class="s">│</span>
+<span class="s">│</span>  <span class="a">◐</span> Spotify                       21.2 KB <span class="s">││</span>                                                        <span class="s">│</span>
+<span class="s">│</span>  <span class="f">○</span> Mail                           0.4 KB <span class="s">││</span><span class="s"> ─ why this level ───────────────────────────────────── </span><span class="s">│</span>
+<span class="s">│</span><span class="s">  ▸ System (9, quiet)              3.4 KB </span><span class="s">││</span> N1 fires when an untrusted service moves more than the <span class="s">│</span>
+<span class="s">│</span>  <span class="f">○</span> farfield                     0 B ever <span class="s">││</span> noise floor (1 KB) within the window.                  <span class="s">│</span>
+<span class="s">╰──────────────────────────────────────────╯</span><span class="s">╰────────────────────────────────────────────────────────╯</span></pre>
+  </div>
+  <p class="caption"><kbd>s</kbd> silence · <kbd>u</kbd> release · <kbd>t</kbd> trust · <kbd>b</kbd> block a destination · <kbd>r</kbd> every reason · <kbd>?</kbd> all keys. Try it on synthetic data first: <code>farfield --demo</code>.</p>
+</section>
+
+<section aria-labelledby="gauge">
+  <p class="eyebrow" id="gauge">The field gauge</p>
+  <h2>One word for how far your computer is reaching.</h2>
+  <p>Every level has a glyph and a word, so it reads without colour. The reason bar always names the rule that fired and why. The rules are short, written down, and one key away.</p>
+  <div class="levels">
+    <div class="level private"><div class="glyph">•)</div><h3>PRIVATE</h3><p>Everything reaching the far field is something you approved.</p></div>
+    <div class="level noisy"><div class="glyph">•))</div><h3>NOISY</h3><p>Services you haven't approved are talking to the far field.</p></div>
+    <div class="level danger"><div class="glyph">•)))</div><h3>DANGER</h3><p>Something is worth a look now: an unsigned binary in <code>/tmp</code> reaching out, a trusted app whose identity changed, an upload shaped like exfiltration.</p></div>
+  </div>
+</section>
+
+<section aria-labelledby="ai">
+  <div class="split">
+    <div>
+      <p class="eyebrow" id="ai">Inference watch</p>
+      <h2>Your local model, on the record.</h2>
+      <p>When Ollama, LM Studio, llama.cpp, MLX or another local runtime starts working, farfield opens a session. It watches the runtime, everything it spawns and the app that called it. When the session ends, you get a verdict on what was seen.</p>
+      <table>
+        <tr><td>SILENT</td><td>0 B seen from the runtime or its children reaching the far field</td></tr>
+        <tr><td>CHATTER</td><td>some far-field traffic, below the sending threshold</td></tr>
+        <tr><td>SENDING</td><td>64 KB or more went out while it was inferring</td></tr>
+        <tr><td>BLOCKED</td><td>it tried, and silence stopped it</td></tr>
+        <tr><td>SHARED</td><td>the model runs inside a process that does other things too</td></tr>
+        <tr><td>REMOTE</td><td>configured for a cloud model, or hybrid by design</td></tr>
+      </table>
+    </div>
+    <div>
+      <p class="muted">A verdict describes specific sessions, never the software. <code>farfield ai report</code> prints a receipt you can keep:</p>
+      <div class="receipt"><b>farfield silence receipt</b> · today 09:00 → 18:00 · capture: event-based
+
+<b>Ollama · llama3.1:8b</b>
+  14 sessions · 1 h 52 min inferring · far field 0 B ↑ · 0 B ↓       SILENT
+
+<b>LM Studio · qwen2.5-coder-14b</b>
+  3 sessions · 21 min inferring · far field 4.1 KB ↑ · 12 KB ↓       CHATTER
+   └ 104.18.3.4 (Cloudflare) · LM Studio · 2 flows
+
+Observed, not guaranteed. farfield sees this machine's
+sockets only; see `farfield doctor`.</div>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="honest">
+  <div class="split">
+    <div>
+      <p class="eyebrow" id="honest">How it keeps its word</p>
+      <h2>A privacy tool that doesn't phone home.</h2>
+      <ul class="plain">
+        <li>No network connections. CI fails if a networking or telemetry library enters the build, or if the binary imports a resolver. <code>farfield doctor</code> checks its own sockets at run time.</li>
+        <li>No reverse DNS. Addresses are labelled from an offline table. Hostnames come only from answers your system's resolver already received.</li>
+        <li>Metadata only: byte counts and endpoints, never contents.</li>
+        <li>History is off unless you turn it on, and then it's plain text you can read.</li>
+      </ul>
+    </div>
+    <div>
+      <p class="eyebrow">What it cannot see</p>
+      <h2>And where it stops.</h2>
+      <ul class="plain">
+        <li>Traffic from other machines on your network, or from VMs with their own network stack.</li>
+        <li>Without event-based capture, flows shorter than the 1 s sample. Verdicts say so with a <code>*</code>.</li>
+        <li>What happens to data after it leaves. farfield sees that it left, how much, and where it went.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="get">
+  <p class="eyebrow" id="get">Get it</p>
+  <h2>One Rust binary. Two platforms.</h2>
+  <div class="platforms">
+    <div class="platform"><h3>macOS</h3><p>Watching needs no root. To silence services, install Farfield Shield, a Network Extension. farfield tells you when it's missing.</p></div>
+    <div class="platform"><h3>Linux</h3><p>Watch-only in v1.0. The optional <code>farfieldd</code> helper adds every user's processes, passive hostnames, and exact UDP and QUIC bytes.</p></div>
+  </div>
+  <pre class="install"><span class="s"># the first release is on its way; until then, from source (Rust 1.88+)</span>
+cargo build --release
+./target/release/farfield</pre>
+  <p class="muted">Releases come as Homebrew, <code>.deb</code>, <code>.rpm</code> and tarballs, with checksums signed through Sigstore. MIT or Apache-2.0.</p>
+</section>
+
+<footer>
+  <span>farfield · a Nearfield project</span>
+  <span>Observed, not guaranteed.</span>
+</footer>
+
+</main>
+</body>
+</html>
