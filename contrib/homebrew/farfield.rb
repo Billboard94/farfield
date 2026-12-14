@@ -1,26 +1,27 @@
-# Homebrew formula for a nearfield tap (`brew tap nearfield-hq/tap`).
-# seal.yml fills in `version` and `sha256` for each tag.
+# Homebrew formula template for the tap at github.com/Billboard94/homebrew-tap
+# (`brew install billboard94/tap/farfield`). seal.yml fills in @VERSION@ and
+# @SHA256@ for each release and attaches the result as farfield.rb; copy it
+# to the tap's Formula/farfield.rb.
 class Farfield < Formula
-  desc "Shows which services talk to the internet, and lets you silence them"
+  desc "Shows which services talk to the internet, how much, and where"
   homepage "https://nearfield-hq.de/farfield"
-  version "0.1.0"
+  url "https://github.com/Billboard94/farfield/releases/download/v@VERSION@/farfield-@VERSION@-macos-universal.tar.gz"
+  sha256 "@SHA256@"
   license any_of: ["MIT", "Apache-2.0"]
 
-  on_macos do
-    url "https://github.com/Billboard94/farfield/releases/download/v#{version}/farfield-#{version}-macos-universal.tar.gz"
-    sha256 "REPLACED_BY_RELEASE_WORKFLOW"
-  end
+  depends_on :macos
 
   def install
     bin.install "bin/farfield"
-    (share/"farfield").install "share/farfield/asn.bin" if File.exist?("share/farfield/asn.bin")
+    pkgshare.install "share/farfield/asn.bin" if File.exist?("share/farfield/asn.bin")
     doc.install "README.md"
   end
 
   def caveats
     <<~EOS
-      farfield watches without privileges. To silence services, install
-      Farfield Shield (a separate, notarised app) and run `farfield doctor`.
+      farfield watches without privileges. Silencing services needs Farfield
+      Shield, a Network Extension that is not released yet. `farfield doctor`
+      shows what is set up.
     EOS
   end
 

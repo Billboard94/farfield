@@ -75,11 +75,19 @@ a **silence receipt** for the sessions so far.
 ## Install and build
 
 ```sh
+brew install billboard94/tap/farfield     # macOS
+sudo apt install ./farfield_0.1.0-1_amd64.deb   # Linux; .rpm and tarballs too
+```
+
+Downloads are on the [releases page](https://github.com/Billboard94/farfield/releases),
+with signed checksums. From source (Rust 1.88 or newer):
+
+```sh
 cargo build --release
 ./target/release/farfield
 ```
 
-Requires Rust 1.88 or newer. Platforms:
+Platforms:
 
 - **macOS** (primary): `nettop`, libproc, csops and IORegistry. No root
   needed to watch. Silencing needs **Farfield Shield**, a Network Extension
@@ -96,7 +104,7 @@ farfield refuses to run as root (`--i-know` overrides, for diagnostics only).
 
 ### Packages
 
-A release is a draft until a person checks and publishes it. Three steps:
+A release is a draft until a person checks and publishes it. Four steps:
 
 1. Pushing a version tag runs `.github/workflows/release.yml`. It builds the
    offline ASN table (from iptoasn), then Linux tarballs, `.deb` and `.rpm`
@@ -112,6 +120,9 @@ A release is a draft until a person checks and publishes it. Three steps:
    Then it writes `SHA256SUMS`, signs it keyless with Sigstore (SEC-6), and
    adds the Homebrew formula (`contrib/homebrew/farfield.rb`) and the
    release notes, which give the `cosign verify-blob` command.
+4. A person checks the draft and publishes it, then copies its
+   `farfield.rb` to `Formula/farfield.rb` in
+   [Billboard94/homebrew-tap](https://github.com/Billboard94/homebrew-tap).
 
 ### Organisation labels (optional)
 
@@ -209,7 +220,7 @@ never write history.
 | M1 watch: collectors, grouping, identity, labels, rules, TUI, CLI, inference watch | done |
 | M2 Farfield Shield (macOS): app, filter extension, bridge, rules sync, `release --all` fallback, uninstall cleanup | code done and tested (`swift test`, unsigned build). Not yet run as an installed extension: that needs a Developer ID with the Network Extension entitlement ([docs/shield.md](docs/shield.md)) |
 | M3 farfieldd (Linux): root helper, group-gated socket, full attribution, systemd unit | done. Tested end to end in CI on Ubuntu (`scripts/farfieldd-integration.sh`) |
-| M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history; on Linux with farfieldd, passive DNS and eBPF capture (UDP/QUIC bytes, short flows, event-based verdicts); `.deb`/`.rpm`/Homebrew packaging; draft releases; copy review. The website page is drafted in `site/farfield/` (not published). Not yet: a published release |
+| M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history; on Linux with farfieldd, passive DNS and eBPF capture (UDP/QUIC bytes, short flows, event-based verdicts); `.deb`/`.rpm`/Homebrew packaging; releases (v0.1.0) with a Homebrew tap; copy review; the website page at [nearfield-hq.de/farfield](https://nearfield-hq.de/farfield) (its source is in the website repo; `site/farfield/` is the original draft) |
 
 Differences from the spec (draft v0.2):
 
