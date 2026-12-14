@@ -105,7 +105,9 @@ cgroup.
   A silence with "LAN too" also refuses near-field addresses. Loopback is
   never refused. A blocked destination (`b`) is refused for every process.
   Airlock refuses the far field for the runtime and every process it
-  starts.
+  starts. A process with a rule can't create inet sockets other than TCP
+  and UDP (raw, ICMP "ping", SCTP, MPTCP), near field included, because
+  the packet programs can't tell their peer.
 - **How a service is matched.** farfieldd groups processes as farfield
   does (§5.1). The guard holds:
   - the process ids of every process whose service has a rule;
@@ -117,6 +119,14 @@ cgroup.
   new cgroups through inotify on `/sys/fs/cgroup`. It also reads `/proc`
   and cgroupfs again every second while a rule exists, and in full every
   10 s.
+
+  Leaving doesn't escape. A process that moves out of a silenced
+  service's cgroup keeps the rule. So does one that execs, if the rule is
+  on a unit, scope or sandboxed app. A rule on a program's path follows
+  that program, as on macOS: what it execs is grouped again. farfieldd
+  also remembers which services a process and its ancestors had. Airlock
+  and the check on who may change rules use that, so a double fork
+  doesn't shake them off.
 - **Open connections.** A silence takes effect at once. farfieldd then
   closes the silenced sockets with `SOCK_DESTROY`, as `ss -K` does, so
   programs notice at once instead of timing out. Kernels built without
@@ -127,14 +137,25 @@ cgroup.
   protocol) and reported in the next snapshot. That gives the
   "attempts blocked" count, the BLOCKED verdict and airlock's evidence.
   Dropped packets of an already open flow are not counted.
-- **Known gap.** A new process or cgroup is tagged once its event has been
-  read, which takes well under a second. Until then, a new process of a
-  silenced service that isn't in its unit's cgroup can open a flow; it is
-  cut once the process is tagged. Datagrams that arrive at a silenced
-  service's unconnected UDP socket are still delivered. A TCP connection to
-  a silenced listener completes its handshake but carries no data, and is
-  closed at the next sync. If events are lost, farfieldd reads everything
-  again and logs it.
+- **Known gaps.**
+  - A new process or cgroup is tagged once its event has been read, which
+    takes well under a second. Until then, a new process of a silenced
+    service that isn't in its unit's cgroup can open a flow. It is cut
+    once the process is tagged. If events are lost, farfieldd reads
+    everything again and logs it.
+  - A connection that a silenced program accepts can carry data until the
+    next sync, within a second. This applies to programs matched by path;
+    units are matched by cgroup where the kernel allows it.
+  - Datagrams that arrive at a silenced service's unconnected UDP socket
+    are still delivered.
+  - A raw or ICMP socket opened before the silence keeps working until it
+    is closed.
+- **Not a sandbox.** Silencing stops ordinary programs, including ones that
+  leave their cgroup, exec or double-fork. It doesn't stop root: a root
+  process with `CAP_NET_RAW` can send through packet sockets, and one with
+  `CAP_BPF` or `CAP_SYS_ADMIN` can detach the programs. On macOS the Shield
+  decides on every flow and is harder to get around. The platforms match on
+  what silencing means, not on how strictly it is enforced.
 - **Rules.** The rule set lives in `/var/lib/farfield/rules.json` (the
   Shield's format). farfieldd applies it before serving its first client,
   and exits rather than serve without it. Rules for "until restart" end at
@@ -142,7 +163,8 @@ cgroup.
   whole machine: any member can silence any service, including other
   users' services.
 - **Who may change rules.** A request from a silenced or airlocked service,
-  or from a process one of them started, can't change rules. If farfieldd
+  or from a process one of them started (even after a double fork, an exec
+  or a cgroup move), can't change rules. If farfieldd
   can't tell which process is asking, it may tighten rules but not loosen
   them.
 - **When farfieldd stops.** The programs are BPF links that aren't pinned,

@@ -634,6 +634,52 @@ pub fn accept_program(map_fd: i32, inserts_fd: i32) -> Vec<Insn> {
     a.finish()
 }
 
+// `struct bpf_sock` offset, in the socket-creation hook.
+const SK_PROTOCOL: i16 = 12;
+const IPPROTO_TCP: i32 = 6;
+const IPPROTO_UDP: i32 = 17;
+// Stack of the creation program.
+const C_TKEY: i16 = -8;
+const C_CKEY: i16 = -16;
+
+/// The socket-creation guard (`cgroup/sock_create`, IPv4 and IPv6): a
+/// process with a rule may create TCP and UDP sockets only. Their traffic
+/// is what the `connect`, `sendmsg` and packet programs decide on; a raw,
+/// ICMP ("ping"), SCTP or MPTCP socket would get past them, because the
+/// packet programs can't tell its peer. `socket()` then fails with EPERM.
+///
+/// ```text
+///  if protocol is TCP or UDP: allow
+///  if tgids[tgid] or cgroups[current cgroup]: refuse
+///  allow
+/// ```
+pub fn create_program(g: GuardFds, cgroup: bool) -> Vec<Insn> {
+    let mut a = Asm::new();
+    a.i(Insn::new(MOV64_REG, R6, R1, 0, 0))
+        .i(Insn::new(LDX_W, R1, R6, SK_PROTOCOL, 0))
+        .jump(JEQ_IMM, R1, IPPROTO_TCP, "allow")
+        .jump(JEQ_IMM, R1, IPPROTO_UDP, "allow")
+        .i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_PID_TGID))
+        .i(Insn::new(RSH64_IMM, R0, 0, 0, 32))
+        .i(Insn::new(STX_W, R10, R0, C_TKEY, 0))
+        .lookup(g.tgids, C_TKEY)
+        .jump(JEQ_IMM, R0, 0, "cg")
+        .i(Insn::new(LDX_W, R1, R0, 0, 0))
+        .jump(JNE_IMM, R1, 0, "deny")
+        .label("cg");
+    if cgroup {
+        a.i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_CGROUP_ID))
+            .i(Insn::new(STX_DW, R10, R0, C_CKEY, 0))
+            .lookup(g.cgroups, C_CKEY)
+            .jump(JEQ_IMM, R0, 0, "allow")
+            .i(Insn::new(LDX_W, R1, R0, 0, 0))
+            .jump(JNE_IMM, R1, 0, "deny");
+    }
+    a.label("allow").i(Insn::new(MOV64_IMM, R0, 0, 0, 1)).i(Insn::new(EXIT, 0, 0, 0, 0));
+    a.label("deny").i(Insn::new(MOV64_IMM, R0, 0, 0, 0)).i(Insn::new(EXIT, 0, 0, 0, 0));
+    a.finish()
+}
+
 /// One flow record, as a program wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowRecord {
@@ -709,8 +755,8 @@ mod sys {
     use anyhow::{bail, Context, Result};
 
     use super::{
-        accept_program, flow_program, skb_program, AttemptRecord, FlowHelpers, FlowKey, FlowRecord, GuardFds, Insn, ATTEMPT_KEY_SIZE, FLOW_KEY_SIZE, FLOW_SIZE,
-        LPM_KEY_SIZE, MAX_ATTEMPTS, MAX_DESTS, MAX_OWNERS, MAX_SOCKETS, VALUE_SIZE,
+        accept_program, create_program, flow_program, skb_program, AttemptRecord, FlowHelpers, FlowKey, FlowRecord, GuardFds, Insn, ATTEMPT_KEY_SIZE,
+        FLOW_KEY_SIZE, FLOW_SIZE, LPM_KEY_SIZE, MAX_ATTEMPTS, MAX_DESTS, MAX_OWNERS, MAX_SOCKETS, VALUE_SIZE,
     };
 
     const BPF_MAP_CREATE: libc::c_long = 0;
@@ -726,10 +772,12 @@ mod sys {
     const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
     const BPF_F_NO_PREALLOC: u32 = 1;
     const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
+    const BPF_PROG_TYPE_CGROUP_SOCK: u32 = 9;
     const BPF_PROG_TYPE_SOCK_OPS: u32 = 13;
     const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
     const BPF_CGROUP_INET_INGRESS: u32 = 0;
     const BPF_CGROUP_INET_EGRESS: u32 = 1;
+    const BPF_CGROUP_INET_SOCK_CREATE: u32 = 2;
     const BPF_CGROUP_SOCK_OPS: u32 = 3;
     const BPF_CGROUP_INET4_CONNECT: u32 = 10;
     const BPF_CGROUP_INET6_CONNECT: u32 = 11;
@@ -855,6 +903,9 @@ mod sys {
         /// connection of a silenced unit is cut before farfieldd has seen
         /// it.
         pub cgroup_at_packets: bool,
+        /// Why processes with a rule can still open raw, ICMP and other
+        /// non-TCP/UDP sockets, if they can (the creation hook didn't load).
+        pub create_problem: Option<String>,
     }
 
     impl Guard {
@@ -868,6 +919,7 @@ mod sys {
                 attempts: GuardMap::new(BPF_MAP_TYPE_LRU_HASH, ATTEMPT_KEY_SIZE, 8, MAX_ATTEMPTS)?,
                 cgroup_at_connect: false,
                 cgroup_at_packets: false,
+                create_problem: None,
             })
         }
 
@@ -964,6 +1016,12 @@ mod sys {
                 }
                 Err(e) => (None, Some(format!("{e:#}")), None),
             };
+            if flows.is_some() {
+                match attach_create(&cgroup, g) {
+                    Ok(l) => links.push(l),
+                    Err(e) => guard.create_problem = Some(format!("{e:#}")),
+                }
+            }
             let guard = flows.is_some().then_some(guard);
             Ok(Ebpf { counters, flows, guard, flows_problem, flows_degraded, _links: links })
         }
@@ -1058,6 +1116,25 @@ mod sys {
             }
         }
         Err(first.unwrap_or_else(|| anyhow::anyhow!("no flow program loaded")))
+    }
+
+    /// The socket-creation guard, with the caller's cgroup if the kernel
+    /// allows it there.
+    fn attach_create(cgroup: &OwnedFd, g: GuardFds) -> Result<OwnedFd> {
+        let mut first: Option<anyhow::Error> = None;
+        for with_cgroup in [true, false] {
+            let attempt = || -> Result<OwnedFd> {
+                let prog = load(&create_program(g, with_cgroup), BPF_PROG_TYPE_CGROUP_SOCK, BPF_CGROUP_INET_SOCK_CREATE, "farfield_sk")?;
+                link(&prog, cgroup, BPF_CGROUP_INET_SOCK_CREATE)
+            };
+            match attempt() {
+                Ok(l) => return Ok(l),
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        Err(first.unwrap_or_else(|| anyhow::anyhow!("no creation program loaded")))
     }
 
     fn load(program: &[Insn], prog_type: u32, attach: u32, name: &str) -> Result<OwnedFd> {

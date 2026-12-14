@@ -151,8 +151,13 @@ impl Enforce for LinuxEnforcer {
     }
 
     fn requester(&mut self, pid: Option<i32>) -> Requester {
-        let Some((_, mut cur)) = pid.and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0).and_then(read_proc) else { return Requester::Unknown };
-        let mut ids = vec![plan::service_of(&cur)];
+        let Some((start, first)) = pid.and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0).and_then(read_proc) else { return Requester::Unknown };
+        // What farfieldd remembers of it counts too: the services it
+        // left, and those of ancestors it has lost (a double fork).
+        let first = self.lock().remembered(start, first);
+        let mut ids = vec![plan::service_of(&first)];
+        ids.extend(first.held.iter().chain(&first.lineage).cloned());
+        let mut cur = first;
         for _ in 0..64 {
             if cur.ppid <= 1 || cur.ppid == cur.tgid {
                 break;
@@ -179,6 +184,9 @@ impl Enforce for LinuxEnforcer {
         }
         if let Destroy::Unsupported(why) = &g.destroy {
             caveats.push(format!("open connections are cut, but apps notice only when they time out ({why})"));
+        }
+        if let Some(why) = &g.guard.create_problem {
+            caveats.push(format!("silenced programs can still open raw and ICMP sockets ({why})"));
         }
         if caveats.is_empty() {
             "silencing (eBPF)".into()
@@ -250,16 +258,35 @@ impl Inner {
                 }
             }
             match read_proc(tgid) {
-                Some((start, p)) => {
-                    let service = plan::service_of(&p);
-                    self.known.insert(tgid, Known { start, proc_: p, service });
-                }
+                Some((start, p)) => self.observe(start, p),
                 None => {
                     self.known.remove(&tgid);
                 }
             }
         }
         self.known.retain(|t, _| seen.contains(t));
+    }
+
+    /// A process as just read, with what farfieldd remembers of it: from
+    /// its earlier self (same start time), else from its parent.
+    fn remembered(&self, start: u64, mut p: Proc) -> Proc {
+        let service = plan::service_of(&p);
+        match self.known.get(&p.tgid) {
+            Some(old) if old.start == start || old.start == 0 => plan::carry(&old.proc_, &old.service, &mut p, &service),
+            _ => {
+                if let Some(parent) = self.known.get(&p.ppid).filter(|_| p.ppid != p.tgid) {
+                    let child = plan::forked(&parent.proc_, &parent.service, p.tgid);
+                    plan::carry(&child, &parent.service, &mut p, &service);
+                }
+            }
+        }
+        p
+    }
+
+    fn observe(&mut self, start: u64, p: Proc) {
+        let p = self.remembered(start, p);
+        let service = plan::service_of(&p);
+        self.known.insert(p.tgid, Known { start, proc_: p, service });
     }
 
     /// Walks cgroupfs, and watches every directory for new cgroups.
@@ -358,7 +385,7 @@ impl Inner {
     }
 
     fn ancestors_of(&self, p: &Proc) -> Vec<ServiceId> {
-        let mut out = Vec::new();
+        let mut out = p.lineage.clone();
         let mut ppid = p.ppid;
         let mut cur = p.tgid;
         for _ in 0..64 {
@@ -382,11 +409,10 @@ impl Inner {
             // A new process runs its parent's program in its parent's
             // cgroup until it execs: same service, same rule.
             ProcEvent::Fork { parent_tgid, child_pid, child_tgid } if child_pid == child_tgid => {
-                if let Some(k) = self.known.get(&parent_tgid).cloned() {
-                    let mut c = k;
-                    c.proc_.tgid = child_tgid;
-                    c.proc_.ppid = parent_tgid;
-                    c.start = 0; // unknown: the next scan reads it
+                if let Some(k) = self.known.get(&parent_tgid) {
+                    let proc_ = plan::forked(&k.proc_, &k.service, child_tgid);
+                    // start 0: unknown, the next scan reads it.
+                    let c = Known { start: 0, proc_, service: k.service.clone() };
                     self.known.insert(child_tgid, c);
                 }
                 if let Some(&v) = self.written.tgids.get(&parent_tgid) {
@@ -395,10 +421,10 @@ impl Inner {
             }
             ProcEvent::Exec { pid, tgid } if pid == tgid => {
                 let Some((start, p)) = read_proc(tgid) else { return };
-                let service = plan::service_of(&p);
-                let anc = if self.rules.airlocked.is_empty() { Vec::new() } else { self.ancestors_of(&p) };
-                let v = plan::owner_value(&self.rules, &mut self.slots, &service, &anc, probe::now_ms());
-                self.known.insert(tgid, Known { start, proc_: p, service });
+                self.observe(start, p);
+                let Some(k) = self.known.get(&tgid).cloned() else { return };
+                let anc = if self.rules.airlocked.is_empty() { Vec::new() } else { self.ancestors_of(&k.proc_) };
+                let v = plan::owner_value(&self.rules, &mut self.slots, &k.service, &k.proc_.held, &anc, probe::now_ms());
                 self.set_tgid(tgid, v);
             }
             ProcEvent::Exit { pid, tgid } if pid == tgid => {
@@ -435,7 +461,7 @@ impl Inner {
             return;
         }
         if let Some(svc) = plan::cgroup_service(&rel) {
-            let v = plan::owner_value(&self.rules, &mut self.slots, &svc, &[], probe::now_ms());
+            let v = plan::owner_value(&self.rules, &mut self.slots, &svc, &[], &[], probe::now_ms());
             if v != 0 && self.guard.cgroups.set(&md.ino().to_ne_bytes(), &v.to_ne_bytes()).is_ok() {
                 self.written.cgroups.insert(md.ino(), v);
             }
@@ -486,7 +512,7 @@ fn read_proc(tgid: Pid) -> Option<(u64, Proc)> {
         Some(s) => PathBuf::from(s),
         None => p,
     });
-    Some((stat.start_ticks, Proc { tgid, ppid: stat.ppid, cgroup, exe, name: stat.comm }))
+    Some((stat.start_ticks, Proc { tgid, ppid: stat.ppid, cgroup, exe, name: stat.comm, ..Default::default() }))
 }
 
 /// A netlink socket subscribed to the proc connector's process events

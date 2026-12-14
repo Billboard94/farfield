@@ -469,6 +469,49 @@ fn accept_program_shape() {
     assert_eq!(calls(&p), want);
 }
 
+#[test]
+fn create_program_shape() {
+    for cgroup in [true, false] {
+        let p = create_program(G, cgroup);
+        well_formed(&p, &[G.tgids, G.cgroups]);
+        assert_eq!((exits(&p, 0), exits(&p, 1)), (1, 1));
+        stack_in_bounds(&p);
+        // The new socket's protocol, nothing else.
+        reads_only(&p, std::slice::from_ref(&(SK_PROTOCOL..SK_PROTOCOL + 1)));
+        let mut want = vec![FN_MAP_LOOKUP_ELEM, FN_GET_CURRENT_PID_TGID];
+        if cgroup {
+            want.push(FN_GET_CURRENT_CGROUP_ID);
+        }
+        want.sort();
+        assert_eq!(calls(&p), want);
+    }
+}
+
+#[test]
+fn sockets_other_than_tcp_and_udp_are_refused_to_owners() {
+    // TCP, UDP, ICMP (ping sockets), raw, ICMPv6, SCTP, MPTCP.
+    for proto in [6u32, 17, 1, 255, 58, 132, 262] {
+        for cgroup in [true, false] {
+            for owner in [Owner::None, Owner::Process, Owner::Cgroup] {
+                let p = create_program(G, cgroup);
+                let mut v = vm(32);
+                v.ctx[SK_PROTOCOL as usize..SK_PROTOCOL as usize + 4].copy_from_slice(&proto.to_ne_bytes());
+                match owner {
+                    Owner::Process => v.put(G.tgids, &v.tgid.to_ne_bytes(), &SLOT_A.to_ne_bytes()),
+                    Owner::Cgroup => v.put(G.cgroups, &v.cgroup.to_ne_bytes(), &(SLOT_A | LAN).to_ne_bytes()),
+                    _ => {}
+                }
+                let owned = owner == Owner::Process || (owner == Owner::Cgroup && cgroup);
+                let refused = owned && proto != 6 && proto != 17;
+                assert_eq!(v.run(&p), u64::from(!refused), "proto {proto} cgroup {cgroup} {owner:?}");
+                if proto == 6 || proto == 17 {
+                    assert!(v.calls.is_empty(), "TCP and UDP need no lookup");
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------- behaviour
 
 #[test]

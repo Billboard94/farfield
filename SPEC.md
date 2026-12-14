@@ -656,6 +656,10 @@ rule, and no process is moved to another cgroup.
     a far-field peer. This cuts flows that were open before the silence. It
     also stops inbound connections to a silenced listener, because their
     first packet is delivered to the listener's socket.
+  - `sock_create` refuses a process with a rule any inet socket other than
+    TCP and UDP (raw, ICMP "ping", SCTP, MPTCP), near field included. The
+    packet programs can't tell the peer of such a socket, so they could not
+    decide on it.
   - Only the decision is new. The programs still read packet lengths, socket
     cookies and the addresses of the call, never a byte of payload (P3).
 - **Matching the service (F-ACT-2).** The kernel knows cgroups, processes and
@@ -672,6 +676,12 @@ rule, and no process is moved to another cgroup.
   - A process that execs a different program is grouped again, as a new
     service. Silencing a service does not silence the programs it starts,
     unless they stay in its cgroup. Airlock covers spawned scopes (§9.6).
+  - Leaving does not escape. A process that moves out of a silenced
+    service's cgroup keeps that service's rule. A unit, scope or sandboxed
+    app's rule also survives exec. farfieldd also remembers each process's
+    lineage: the services it and its ancestors had while farfieldd watched.
+    Airlock and the check on who may change rules use it, so a process that
+    loses its parent (a double fork) is still known as started by it.
 - **Destinations.**
   - The near ranges live in an LPM-trie map, set by the `zones` op (§10.2)
     as for the Shield. With several `farfield` group members, the latest
@@ -707,6 +717,22 @@ can open a flow; that flow is cut as soon as the process is tagged. If events
 are lost (for example, the proc connector's buffer overruns), farfieldd
 rescans `/proc` and cgroupfs and logs the loss to the journal. The Shield
 asks about every flow, so macOS has no such gap.
+
+Smaller gaps, stated in `docs/farfieldd.md`:
+
+- A connection that a silenced program accepts can carry data until the next
+  sync, within a second. This applies to programs matched by path. Units are
+  matched in the packet programs by cgroup, where the kernel allows it.
+- Datagrams that arrive at an unconnected UDP socket are delivered.
+- A raw or ICMP socket opened before the silence keeps working until it is
+  closed.
+
+**Not a sandbox.** Silencing stops ordinary programs, including ones that
+try to leave their cgroup, exec or double-fork. It does not stop root:
+a root process with `CAP_NET_RAW` can send through packet sockets, and one
+with `CAP_BPF` or `CAP_SYS_ADMIN` can detach the programs. The Shield is
+harder to get around on macOS. The two platforms match on what `s`, `u`,
+`b`, airlock and the verdicts mean, not on how strictly they enforce.
 
 #### Rules, users and restarts
 

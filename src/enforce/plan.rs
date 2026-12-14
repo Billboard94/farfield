@@ -112,8 +112,9 @@ pub fn lookup(table: &[DestEntry], ip: IpAddr) -> u32 {
 
 // ------------------------------------------------------------------ owners
 
-/// A process, as farfieldd reads it from `/proc`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A process, as farfieldd reads it from `/proc`, with what farfieldd
+/// remembers of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Proc {
     pub tgid: Pid,
     pub ppid: Pid,
@@ -121,6 +122,52 @@ pub struct Proc {
     pub cgroup: String,
     pub exe: Option<PathBuf>,
     pub name: String,
+    /// Services this process belonged to and still answers for: leaving a
+    /// service's cgroup doesn't leave its rule. Kept across exec only for
+    /// cgroup identities (units, scopes, sandboxed apps); a path identity
+    /// is the program, so exec regroups it (§10.3).
+    pub held: Vec<ServiceId>,
+    /// Every service this process or its ancestors had while farfieldd
+    /// watched: for airlock and for who may change rules, so a process
+    /// that execs, moves or loses its parent is still known by them.
+    pub lineage: Vec<ServiceId>,
+}
+
+/// At most this many remembered services per process.
+const MEMORY: usize = 16;
+
+fn remember(list: &mut Vec<ServiceId>, id: &ServiceId) {
+    if !list.contains(id) && list.len() < MEMORY {
+        list.push(id.clone());
+    }
+}
+
+/// What a process carries when farfieldd sees it change service: by exec
+/// (`exe` differs) or by moving to another cgroup.
+pub fn carry(old: &Proc, old_service: &ServiceId, new: &mut Proc, new_service: &ServiceId) {
+    new.held = old.held.clone();
+    new.lineage = old.lineage.clone();
+    if old_service == new_service {
+        return;
+    }
+    let exec = old.exe != new.exe;
+    if exec {
+        new.held.retain(|s| s.scheme() != "path");
+    }
+    if !exec || old_service.scheme() != "path" {
+        remember(&mut new.held, old_service);
+    }
+    remember(&mut new.lineage, old_service);
+}
+
+/// A child at fork: its parent's program, cgroup and memory, and the
+/// parent in its lineage.
+pub fn forked(parent: &Proc, parent_service: &ServiceId, child_tgid: Pid) -> Proc {
+    let mut c = parent.clone();
+    c.tgid = child_tgid;
+    c.ppid = parent.tgid;
+    remember(&mut c.lineage, parent_service);
+    c
 }
 
 /// A process's service, exactly as farfield groups it (§5.1).
@@ -174,16 +221,16 @@ impl Slots {
     }
 }
 
-/// The guard's value for an owner: its own silence (with `lan`), else an
-/// airlock on itself or on an ancestor (far field only), else 0.
-pub fn owner_value(rules: &RuleSet, slots: &mut Slots, own: &ServiceId, ancestors: &[ServiceId], now: Millis) -> u32 {
-    if let Some(s) = rules.active_silence(own, now) {
-        return slots.slot(own) | if s.lan { LAN } else { 0 };
+/// The guard's value for an owner: its own silence (with `lan`), else the
+/// silence of a service it still holds, else an airlock on itself, a held
+/// service or an ancestor (far field only), else 0.
+pub fn owner_value(rules: &RuleSet, slots: &mut Slots, own: &ServiceId, held: &[ServiceId], ancestors: &[ServiceId], now: Millis) -> u32 {
+    for id in std::iter::once(own).chain(held) {
+        if let Some(s) = rules.active_silence(id, now) {
+            return slots.slot(id) | if s.lan { LAN } else { 0 };
+        }
     }
-    if rules.airlocked.contains(own) {
-        return slots.slot(own);
-    }
-    ancestors.iter().find(|a| rules.airlocked.contains(*a)).map_or(0, |a| slots.slot(a))
+    std::iter::once(own).chain(held).chain(ancestors).find(|a| rules.airlocked.contains(*a)).map_or(0, |a| slots.slot(a))
 }
 
 /// What the process and cgroup maps must hold.
@@ -193,9 +240,10 @@ pub struct Owners {
     pub cgroups: BTreeMap<u64, u32>,
 }
 
-/// The services of a process's ancestors, nearest first (at most 64).
+/// The services of a process's ancestors, nearest first (at most 64),
+/// then its remembered lineage.
 pub fn ancestors(by_tgid: &HashMap<Pid, &Proc>, services: &HashMap<Pid, ServiceId>, p: &Proc) -> Vec<ServiceId> {
-    let mut out = Vec::new();
+    let mut out = p.lineage.clone();
     let mut cur = p;
     for _ in 0..64 {
         match by_tgid.get(&cur.ppid) {
@@ -224,14 +272,14 @@ pub fn plan_owners(rules: &RuleSet, slots: &mut Slots, procs: &[Proc], cgroups: 
     let by_tgid: HashMap<Pid, &Proc> = procs.iter().map(|p| (p.tgid, p)).collect();
     for p in procs {
         let anc = if rules.airlocked.is_empty() { Vec::new() } else { ancestors(&by_tgid, &services, p) };
-        let v = owner_value(rules, slots, &services[&p.tgid], &anc, now);
+        let v = owner_value(rules, slots, &services[&p.tgid], &p.held, &anc, now);
         if v != 0 {
             o.tgids.insert(p.tgid, v);
         }
     }
     for (id, path) in cgroups {
         if let Some(svc) = cgroup_service(path) {
-            let v = owner_value(rules, slots, &svc, &[], now);
+            let v = owner_value(rules, slots, &svc, &[], &[], now);
             if v != 0 {
                 o.cgroups.insert(*id, v);
             }
@@ -394,7 +442,59 @@ mod tests {
     }
 
     fn proc(tgid: Pid, ppid: Pid, cgroup: &str, exe: &str) -> Proc {
-        Proc { tgid, ppid, cgroup: cgroup.into(), exe: Some(exe.into()), name: exe.rsplit('/').next().unwrap().into() }
+        Proc { tgid, ppid, cgroup: cgroup.into(), exe: Some(exe.into()), name: exe.rsplit('/').next().unwrap().into(), ..Default::default() }
+    }
+
+    /// The escapes the security review found: leaving a silenced unit's
+    /// cgroup, exec after that, and losing an airlocked parent.
+    #[test]
+    fn escapes_keep_their_rules() {
+        let mut r = RuleSet::default();
+        r.apply(&Op::Silence { id: id("unit:evil.service"), until: None, lan: false, until_restart: false }).unwrap();
+        r.apply(&Op::Silence { id: id("path:/usr/bin/curl"), until: None, lan: false, until_restart: false }).unwrap();
+        r.apply(&Op::Airlock { id: id("path:/usr/bin/ollama"), on: true }).unwrap();
+        let mut slots = Slots::default();
+        let value = |p: &Proc, slots: &mut Slots| plan_owners(&r, slots, std::slice::from_ref(p), &[], 0).0.tgids.get(&p.tgid).copied().unwrap_or(0);
+
+        // A unit's process moves itself into a session scope: still silenced.
+        let a = proc(10, 1, "/system.slice/evil.service", "/usr/bin/evil");
+        let mut moved = Proc { cgroup: "/user.slice/user-0.slice/session-1.scope".into(), ..a.clone() };
+        let to = service_of(&moved);
+        carry(&a, &service_of(&a), &mut moved, &to);
+        let evil = slots.slot(&id("unit:evil.service"));
+        assert_eq!(value(&moved, &mut slots), evil);
+        // ... and then execs curl's neighbour: a unit identity survives exec.
+        let mut execd = Proc { exe: Some("/usr/bin/wget".into()), name: "wget".into(), ..moved.clone() };
+        let to = service_of(&execd);
+        carry(&moved, &service_of(&moved), &mut execd, &to);
+        assert_eq!(value(&execd, &mut slots), evil);
+        assert!(r.restricts(&execd.lineage, 0), "and it may not change rules");
+
+        // A silenced program that moves into an app scope: still silenced.
+        let c = proc(20, 1, "/user.slice/user-1000.slice/session-2.scope", "/usr/bin/curl");
+        let mut scoped = Proc { cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-x-9.scope".into(), ..c.clone() };
+        let to = service_of(&scoped);
+        carry(&c, &service_of(&c), &mut scoped, &to);
+        assert_ne!(service_of(&scoped), id("path:/usr/bin/curl"));
+        assert_eq!(value(&scoped, &mut slots), slots.slot(&id("path:/usr/bin/curl")));
+        // A path identity is the program: after exec it is grouped again
+        // (as on macOS), but it is still known as started by curl.
+        let mut after = Proc { exe: Some("/usr/bin/git".into()), name: "git".into(), cgroup: c.cgroup.clone(), ..c.clone() };
+        let to = service_of(&after);
+        carry(&c, &service_of(&c), &mut after, &to);
+        assert_eq!(value(&after, &mut slots), 0);
+        assert!(r.restricts(&after.lineage, 0));
+
+        // An airlocked runtime's grandchild whose parent exited (reparented
+        // to init) is still airlocked.
+        let o = proc(30, 1, "/user.slice/user-1000.slice/session-2.scope", "/usr/bin/ollama");
+        let child = forked(&o, &service_of(&o), 31);
+        let mut grandchild = forked(&child, &service_of(&child), 32);
+        grandchild.ppid = 1;
+        let mut tool = Proc { exe: Some("/usr/bin/python3".into()), name: "python3".into(), ..grandchild.clone() };
+        let to = service_of(&tool);
+        carry(&grandchild, &service_of(&grandchild), &mut tool, &to);
+        assert_eq!(value(&tool, &mut slots), slots.slot(&id("path:/usr/bin/ollama")));
     }
 
     #[test]

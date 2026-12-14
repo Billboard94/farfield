@@ -327,16 +327,22 @@ for _ in range(50):
     except OSError as e:
         out.write(f"other {e!r}\n")
     time.sleep(0.2)
+# An ICMP ("ping") socket would get past the packet programs: refused (EPERM).
+try:
+    socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP).close(); out.write("icmp ok\n")
+except OSError as e:
+    out.write(f"icmp errno {e.errno}\n")
 time.sleep(60)
 PY
   sudo systemd-run --quiet --unit ff-test-silenced --property=Type=simple python3 "$dir/unit.py" "$far" "$eport" "$dir/unit.log"
   for _ in $(seq 50); do grep -q connected "$dir/unit.log" 2>/dev/null && break; sleep 0.1; done
   grep -q connected "$dir/unit.log" || { sudo journalctl -u ff-test-silenced --no-pager; exit 1; }
   ack '{"v":1,"op":"silence","id":"unit:ff-test-silenced.service","until":null}'
-  for _ in $(seq 100); do grep -q refused "$dir/unit.log" && break; sleep 0.1; done
+  for _ in $(seq 100); do grep -q '^icmp' "$dir/unit.log" && break; sleep 0.1; done
   cat "$dir/unit.log"
   grep -q '^cut ' "$dir/unit.log" && grep -q refused "$dir/unit.log" || { echo "the silenced unit was not cut and refused"; exit 1; }
   ! grep -q "connect ok" "$dir/unit.log" || { echo "the silenced unit connected"; exit 1; }
+  grep -q '^icmp errno 1$' "$dir/unit.log" || { echo "the silenced unit could open an ICMP socket"; sudo journalctl -u farfieldd --no-pager -o cat | tail -5; exit 1; }
   sudo journalctl -u farfieldd --no-pager -o cat | grep -E "uid [0-9]+: |silencing|close sockets" || true
   echo "silence (unit): open flow cut ($(grep '^cut' "$dir/unit.log")), new connections refused"
   sudo systemctl stop ff-test-silenced.service
