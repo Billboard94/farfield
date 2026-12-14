@@ -748,3 +748,36 @@ mod props {
         }
     }
 }
+
+/// Apple Intelligence runs as several daemons, each its own service: they
+/// are one runtime, not one row per daemon.
+#[test]
+fn catalogue_runtime_spanning_services_is_one_runtime() {
+    let apple = |pid: Pid, exe: &str| {
+        let ident = format!("com.apple.{}", exe.rsplit('/').next().unwrap());
+        cli(pid, exe, CodeIdentity::Signed { team: None, ident, platform: true })
+    };
+    let daemons =
+        || vec![apple(60, "/usr/libexec/modelmanagerd"), apple(61, "/usr/libexec/privatecloudcomputed"), apple(62, "/usr/libexec/intelligenceplatformd")];
+    let mut w = World::new();
+    w.tick(daemons(), vec![]);
+    assert_eq!(w.state.ai.runtimes.len(), 1, "{:?}", w.state.ai.runtimes.keys().collect::<Vec<_>>());
+    let rt = w.state.ai.runtimes.values().next().unwrap();
+    assert_eq!(rt.name, "Apple Intelligence");
+    assert_eq!(rt.services.len(), 3);
+    assert!(rt.services.contains(&rt.service));
+    let key = rt.service.clone();
+    for s in &rt.services {
+        assert!(w.state.services[s].is_ai, "{s}");
+    }
+    // A member leaving keeps the runtime, and its key, as long as the key
+    // service runs.
+    let others: Vec<ProcessRecord> = daemons().into_iter().filter(|p| w.state.services.get(&key).is_some_and(|s| s.pids.contains(&p.pid))).collect();
+    let mut keep = others.clone();
+    keep.extend(daemons().into_iter().filter(|p| !others.iter().any(|o| o.pid == p.pid)).take(1));
+    w.tick(keep, vec![]);
+    let rt = w.state.ai.runtimes.values().next().unwrap();
+    assert_eq!(w.state.ai.runtimes.len(), 1);
+    assert_eq!(rt.service, key);
+    assert_eq!(rt.services.len(), 2);
+}

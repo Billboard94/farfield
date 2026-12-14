@@ -569,11 +569,21 @@ impl Tui {
     }
 
     /// The service the action keys act on, from whichever panel is active.
-    fn target(&self) -> Option<(ServiceId, String)> {
+    fn target(&mut self) -> Option<(ServiceId, String)> {
         let from = if self.focus == Focus::Context { self.ctx_from } else { self.focus };
         match from {
             Focus::Services | Focus::Context => self.selected_service().map(|s| (s.id.clone(), s.display_name.clone())),
-            Focus::Ai => self.selected_runtime().map(|r| (r.service.clone(), r.name.clone())),
+            Focus::Ai => {
+                let r = self.selected_runtime()?;
+                let (id, name, n) = (r.service.clone(), r.name.clone(), r.members().count());
+                if n > 1 {
+                    // Acting on one of its services would silence or trust
+                    // only part of the runtime.
+                    self.toast(format!("{name} runs as {n} services: act on them one by one in Services. `A` airlocks all of them."), Tone::Info);
+                    return None;
+                }
+                Some((id, name))
+            }
             Focus::Rules => match self.rule_items().get(self.rule_sel)? {
                 RuleItem::Silence { id, name, .. } | RuleItem::Trust { id, name, .. } => Some((id.clone(), name.clone())),
                 RuleItem::Block { .. } => None,

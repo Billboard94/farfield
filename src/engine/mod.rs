@@ -575,8 +575,9 @@ pub fn evaluate(mut prev: State, snap: &Snapshot, ctx: &Ctx<'_>) -> State {
         cfg,
         catalogue: ctx.catalogue,
     });
+    let ai_services: HashSet<&ServiceId> = ai_state.runtimes.values().flat_map(|r| r.members()).collect();
     for svc in services.values_mut() {
-        svc.is_ai = ai_state.runtimes.contains_key(&svc.id);
+        svc.is_ai = ai_services.contains(&svc.id);
     }
     for r in ai_reasons {
         if let Some(svc) = services.get_mut(&r.service) {

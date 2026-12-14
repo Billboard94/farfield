@@ -62,9 +62,9 @@ pub const SHIELD_RULES_FILE: &str = "/Library/Application Support/Farfield Shiel
 /// Deletes the Shield's rules file when the bridge can't be reached,
 /// through the standard macOS administrator prompt. The command is fixed:
 /// no part of it comes from input. Returns false when there is nothing to
-/// clear (no Shield installed, or not macOS).
-pub fn clear_shield_rules_file() -> Result<bool> {
-    if !cfg!(target_os = "macos") || std::fs::symlink_metadata(SHIELD_RULES_FILE).is_err() {
+/// clear (no Shield installed, not macOS, or paths under a test root).
+pub fn clear_shield_rules_file(paths: &Paths) -> Result<bool> {
+    if !cfg!(target_os = "macos") || !paths.system_shield || std::fs::symlink_metadata(SHIELD_RULES_FILE).is_err() {
         return Ok(false);
     }
     let script = format!("do shell script \"/bin/rm -f '{SHIELD_RULES_FILE}'\" with administrator privileges with prompt \"farfield wants to release every rule Farfield Shield enforces.\"");
@@ -399,7 +399,7 @@ impl App {
         match helper_result {
             Ok(Ok(())) => Ok(format!("Released everything ({n} rules). Nothing is silenced or blocked.")),
             Ok(Err(e)) => Err(e),
-            Err(_) => match clear_shield_rules_file() {
+            Err(_) => match clear_shield_rules_file(&self.paths) {
                 // §10.4: the bridge is gone but the extension still enforces
                 // its own rules file. Deleting it releases everything.
                 Ok(true) => Ok(format!("Released everything ({n} rules). Farfield Shield's rules file was cleared; it stops enforcing within a second.")),
@@ -450,7 +450,7 @@ impl App {
                 Some(crate::config::AirlockMode::Session) => rt.session.as_ref().is_some_and(|s| s.active),
                 None => false,
             })
-            .map(|rt| rt.service.clone())
+            .flat_map(|rt| rt.members().cloned())
             .collect()
     }
 
@@ -516,7 +516,7 @@ impl App {
                 Some(AirlockMode::Always) => false,
                 Some(AirlockMode::Session) => exiting || !rt.session.as_ref().is_some_and(|s| s.active),
             })
-            .map(|rt| rt.service.clone())
+            .flat_map(|rt| rt.members().cloned())
             .collect()
     }
 
@@ -589,6 +589,8 @@ mod tests {
         assert!(app.store.load_rules().unwrap().silence.is_empty());
         assert!(app.release(&id, "Spotify").is_err());
         assert!(app.release_all().unwrap().contains("No helper"));
+        // Never the machine's real Shield, even when one is installed.
+        assert!(!clear_shield_rules_file(&app.paths).unwrap());
     }
 
     /// A fake Shield that records airlock calls and starts out holding two

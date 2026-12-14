@@ -11,6 +11,10 @@ pub struct Paths {
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
+    /// Whether `release --all` may clear the system-wide Shield rules file
+    /// (§10.4) when the bridge is gone. Off for test roots: a test must
+    /// never touch the machine's real Shield.
+    pub system_shield: bool,
 }
 
 impl Paths {
@@ -24,11 +28,11 @@ impl Paths {
         let config_dir = env::var_os("FARFIELD_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("farfield"));
         let state_dir = env::var_os("FARFIELD_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| xdg("XDG_STATE_HOME", ".local/state").join("farfield"));
         let runtime_dir = env::var_os("FARFIELD_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| default_runtime_dir(&state_dir));
-        Paths { home, config_dir, state_dir, runtime_dir }
+        Paths { home, config_dir, state_dir, runtime_dir, system_shield: true }
     }
 
     pub fn for_root(root: &Path) -> Self {
-        Paths { home: root.to_path_buf(), config_dir: root.join("config"), state_dir: root.join("state"), runtime_dir: root.join("run") }
+        Paths { home: root.to_path_buf(), config_dir: root.join("config"), state_dir: root.join("state"), runtime_dir: root.join("run"), system_shield: false }
     }
 
     pub fn config_file(&self) -> PathBuf {

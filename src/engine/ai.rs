@@ -84,6 +84,15 @@ pub struct InferenceSession {
     spawned_pids: HashSet<Pid>,
 }
 
+impl Runtime {
+    /// The runtime's services; its key alone for one saved before runtimes
+    /// were grouped.
+    pub fn members(&self) -> impl Iterator<Item = &ServiceId> {
+        let alone = self.services.is_empty().then_some(&self.service);
+        self.services.iter().chain(alone)
+    }
+}
+
 impl InferenceSession {
     pub fn duration_ms(&self, now: Millis) -> u64 {
         self.ended.unwrap_or(now).saturating_sub(self.started)
@@ -92,7 +101,13 @@ impl InferenceSession {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Runtime {
+    /// The runtime's key: one of `services`, kept while it stays running.
     pub service: ServiceId,
+    /// Every service the runtime is made of. A catalogue entry can match
+    /// several (Apple Intelligence runs as four daemons): they are one
+    /// runtime, with one row, one session and one airlock.
+    #[serde(default)]
+    pub services: Vec<ServiceId>,
     pub name: String,
     pub state: RuntimeState,
     pub models: Vec<String>,
@@ -208,16 +223,34 @@ impl AiState {
         let at = inp.at;
 
         // 1. Which services are runtimes right now?
-        let mut found: BTreeMap<ServiceId, Option<&Entry>> = BTreeMap::new();
+        let mut by_service: BTreeMap<ServiceId, Option<&Entry>> = BTreeMap::new();
         for p in inp.procs.values() {
             if let Some(entry) = classify(p, inp.catalogue) {
                 if let Some(svc) = inp.pid_service.get(&p.pid) {
-                    let slot = found.entry(svc.clone()).or_insert(None);
+                    let slot = by_service.entry(svc.clone()).or_insert(None);
                     if slot.is_none() {
                         *slot = entry;
                     }
                 }
             }
+        }
+        // Services matching the same catalogue entry are one runtime; one
+        // found only by a generic signal is a runtime of its own.
+        type Group<'c> = (Option<&'c Entry>, BTreeSet<ServiceId>);
+        let mut groups: BTreeMap<(bool, String), Group> = BTreeMap::new();
+        for (svc, entry) in by_service {
+            let key = match entry {
+                Some(e) => (true, e.name.clone()),
+                None => (false, svc.value().to_string()),
+            };
+            groups.entry(key).or_insert((entry, BTreeSet::new())).1.insert(svc);
+        }
+        // Keyed by a member service: the one already keying the runtime, so
+        // its session survives members coming and going.
+        let mut found: BTreeMap<ServiceId, Group> = BTreeMap::new();
+        for (entry, services) in groups.into_values() {
+            let key = services.iter().find(|s| self.runtimes.contains_key(*s)).or_else(|| services.first()).expect("a group has a service").clone();
+            found.insert(key, (entry, services));
         }
 
         // 2. Runtimes that disappeared: close their session.
@@ -233,11 +266,12 @@ impl AiState {
         }
 
         let mut reasons = Vec::new();
-        for (id, entry) in found {
+        for (id, (entry, services)) in found {
             let display = inp.service_names.get(&id).cloned().unwrap_or_else(|| id.value().to_string());
             let name = entry.map(|e| e.name.clone()).unwrap_or(display);
             let rt = self.runtimes.entry(id.clone()).or_insert_with(|| Runtime {
                 service: id.clone(),
+                services: Vec::new(),
                 name: name.clone(),
                 state: RuntimeState::Loaded,
                 models: Vec::new(),
@@ -257,14 +291,15 @@ impl AiState {
                 download_window: VecDeque::new(),
             });
             rt.name = name.clone();
+            rt.services = services.iter().cloned().collect();
             rt.hybrid = entry.is_some_and(|e| e.hybrid);
             rt.hybrid_label = entry.and_then(|e| e.hybrid_label.clone());
             rt.shared = entry.is_some_and(|e| e.shared);
             rt.expect_remote = inp.cfg.expects_remote(&name);
             rt.airlock = inp.cfg.airlock_for(&name);
 
-            // Runtime scope: the service's processes and all their descendants.
-            let roots: HashSet<Pid> = inp.service_pids.get(&id).map(|s| s.iter().copied().collect()).unwrap_or_default();
+            // Runtime scope: its services' processes and all their descendants.
+            let roots: HashSet<Pid> = services.iter().filter_map(|s| inp.service_pids.get(s)).flatten().copied().collect();
             // Descendants in another service that started during the
             // session are the *spawned* scope (an agent's `curl`), not the
             // runtime itself.
@@ -274,7 +309,7 @@ impl AiState {
                 .procs
                 .values()
                 .filter(|p| super::grouping::descends_from(inp.parent, p.pid, &roots))
-                .filter(|p| roots.contains(&p.pid) || inp.pid_service.get(&p.pid) == Some(&id) || p.start + preroll_ms < sess_start)
+                .filter(|p| roots.contains(&p.pid) || inp.pid_service.get(&p.pid).is_some_and(|s| services.contains(s)) || p.start + preroll_ms < sess_start)
                 .map(|p| p.pid)
                 .chain(roots.iter().copied())
                 .collect();
@@ -364,7 +399,7 @@ impl AiState {
                     }
                 }
             }
-            tick.attempts = inp.blocked.get(&id).copied().unwrap_or(0);
+            tick.attempts = services.iter().filter_map(|s| inp.blocked.get(s)).sum();
             let keep_ms = (cfg.preroll_s.max(cfg.merge_gap_s) + cfg.grace_s + 2) * 1000;
             rt.ring.push_back(tick.clone());
             while rt.ring.front().is_some_and(|t| t.at + keep_ms < at) {
@@ -503,7 +538,8 @@ impl AiState {
                     }
                 }
                 s.download = s.far_down >= cfg.download_bytes && s.far_down as f64 >= cfg.download_ratio * s.far_up.max(1) as f64;
-                s.verdict = verdict(s, rt.shared, rt.hybrid || rt.expect_remote, sending, rt.airlock.is_some() || inp.silenced.contains(&id));
+                s.verdict =
+                    verdict(s, rt.shared, rt.hybrid || rt.expect_remote, sending, rt.airlock.is_some() || services.iter().any(|s| inp.silenced.contains(s)));
             } else {
                 rt.state = RuntimeState::Loaded;
                 // Model downloads outside a session are labelled, not counted.

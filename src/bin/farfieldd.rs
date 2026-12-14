@@ -32,6 +32,7 @@ fn run() -> anyhow::Result<()> {
         config_dir: PathBuf::from("/etc/farfield"),
         state_dir: PathBuf::from("/var/lib/farfield"),
         runtime_dir: opts.socket.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/run/farfield")),
+        system_shield: false,
     };
     let catalogue = Catalogue::load(&paths.user_catalogue())?;
     let mut collector = LinuxCollector::new(Depth::Full, 1000, &paths, &catalogue)?;
