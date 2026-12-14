@@ -146,6 +146,7 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("127.0.0.1", 0))
 for _ in range(64):
     s.sendto(b"x" * 1000, ("127.0.0.1", 9))
+s.sendto(b"z", ("127.0.0.1", 13))
 open(sys.argv[1], "w").write(str(s.getsockname()[1]))
 time.sleep(6)
 PY
@@ -159,11 +160,13 @@ caps = d["capabilities"]
 for k in ("all_users", "tcp_bytes", "udp_bytes", "short_flows", "passive_dns"):
     assert caps[k], (k, caps, d.get("collector"), d.get("warnings"))
 assert d.get("every_flow"), ("every_flow", d.get("warnings"))
-mine = [s for s in d["sockets"] if s["local"].endswith(":" + port) and s["proto"] in ("udp", "quic")]
-assert mine, ("no UDP socket on port", port)
-# 64 datagrams of 1000 B payload + 8 B UDP + 20 B IPv4 header.
-assert mine[0]["bytes_out"] == 64 * 1028, mine[0]
-print(f"unit: {d['collector']}; UDP socket :{port} sent exactly {mine[0]['bytes_out']} B (64 x 1028 B IP packets)")
+mine = sorted((s for s in d["sockets"] if s["local"].endswith(":" + port) and s["proto"] in ("udp", "quic")), key=lambda s: s["remote"])
+# An open unconnected socket shows the peers it sent to: its bytes on the
+# first (the carrier), the others as flows of their own.
+assert [s["remote"] for s in mine] == ["127.0.0.1:13", "127.0.0.1:9"], mine
+# 64 datagrams of 1000 B payload, and one of 1 B, + 8 B UDP + 20 B IPv4.
+assert mine[1]["bytes_out"] == 64 * 1028 + 29 and mine[0]["bytes_out"] == 0, mine
+print(f"unit: {d['collector']}; UDP socket :{port} sent exactly {mine[1]['bytes_out']} B, to 2 peers")
 PY
   wait "$sender" || true
 
@@ -237,13 +240,12 @@ print(f"accepted flow: owned by the listener, pid {lpid}, {f['remote']} → :{lp
 def udp(d): return sorted((s for s in d["sockets"] if s["pid"] == upid and s["state_text"] == "closed"), key=lambda s: s["remote"])
 got = udp(after)
 assert [s["remote"] for s in got] == ["127.0.0.1:10", "127.0.0.1:9"], got
-# Neither peer is global, so the socket's bytes go to its first peer:
+# Neither peer is public, so the socket's bytes go to its first peer:
 # 3000 + 500 B of payload, + 28 B of headers each.
-assert sum(s["bytes_out"] for s in got) == 3528 + 528, got
-assert got[1]["bytes_out"] == 3528 + 528 and got[0]["bytes_out"] == 0, got
+assert got[1]["bytes_out"] == 3028 + 528 and got[0]["bytes_out"] == 0, got
 assert exited_name(name(after, upid) or "", upid), (name(after, upid), upid)
 assert not udp(later), ("reported twice", udp(later))
-print(f"short UDP: pid {upid} ({name(after, upid)}, exited) → 2 peers, {3528 + 528} B out, reported once")
+print(f"short UDP: pid {upid} ({name(after, upid)}, exited) → 2 peers, {got[1]['bytes_out']} B out, reported once")
 PY
   sudo systemctl stop farfieldd
   echo "unit with eBPF: ok"

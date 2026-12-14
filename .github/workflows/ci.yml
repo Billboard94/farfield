@@ -62,6 +62,11 @@ jobs:
           mkdir -p target/asn && printf 'placeholder' > target/asn/asn.bin
           cargo deb --no-build --no-strip
           cargo generate-rpm
+          # The names seal.yml expects.
+          v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "farfield") | .version')
+          ls target/debian target/generate-rpm
+          test -f "target/debian/farfield_${v}-1_amd64.deb"
+          test -f "target/generate-rpm/farfield-${v}-1.x86_64.rpm"
           contents=$(dpkg-deb --contents target/debian/*.deb)
           echo "$contents"
           dpkg-deb --info target/debian/*.deb | grep -E "Package|Depends"

@@ -51,11 +51,12 @@ pub struct LinuxCollector {
     /// Cookies of recorded flows that sock_diag listed in the last sample:
     /// when they close, their bytes were already counted while sampled.
     seen_alive: HashSet<u64>,
-    /// Flow-record keys seen in the last sample, and how many distinct
-    /// records were ever seen: set against the programs' insert count,
-    /// they show records lost to eviction.
-    observed: HashSet<super::ebpf::FlowKey>,
+    /// How many flow records samples have read: set against the programs'
+    /// insert count, it shows records lost to eviction.
     observed_total: u64,
+    /// The peers flow records named for each open UDP socket (by cookie),
+    /// carrier candidates first seen first; at most MAX_PEERS each.
+    udp_peers: HashMap<u64, Vec<SocketAddr>>,
     /// Cgroup v2 id → path, for flows whose process exited.
     cgroup_paths: HashMap<u64, String>,
     cgroup_scan: Option<Instant>,
@@ -105,8 +106,8 @@ impl LinuxCollector {
             prev_gpu: HashMap::new(),
             ebpf: None,
             seen_alive: HashSet::new(),
-            observed: HashSet::new(),
             observed_total: 0,
+            udp_peers: HashMap::new(),
             cgroup_paths: HashMap::new(),
             cgroup_scan: None,
             udp_diag_ok: None,
@@ -356,6 +357,40 @@ impl Collector for LinuxCollector {
         let tracked = self.ebpf.as_ref().map(|e| e.flows()).unwrap_or_default();
         let tcp = self.tcp(&mut warnings);
         let udp = self.udp(&mut warnings);
+        let open: HashSet<u64> = tcp
+            .iter()
+            .map(|(d, _)| (d.inode, d.cookie))
+            .chain(udp.iter().map(|(p, c)| (p.inode, *c)))
+            .filter(|&(inode, cookie)| inode != 0 && cookie != 0)
+            .map(|(_, c)| c)
+            .collect();
+        // Every record is consumed once read, so the map holds about one
+        // interval's flows. Records lost to its eviction show as inserts
+        // the programs counted (read before the records) that no sample
+        // read.
+        let mut records: HashMap<u64, Vec<super::ebpf::FlowRecord>> = HashMap::new();
+        let mut lost_records = false;
+        if let Some(e) = &self.ebpf {
+            for (k, _) in &tracked {
+                e.forget(k);
+            }
+            self.observed_total += tracked.len() as u64;
+            if inserts_before > self.observed_total {
+                lost_records = true;
+                warnings.push(format!(
+                    "{} eBPF flow records were lost (too many new flows at once); this sample may miss flows",
+                    inserts_before - self.observed_total
+                ));
+                self.observed_total = inserts_before;
+            }
+        }
+        for (k, r) in tracked {
+            records.entry(super::ebpf::key_cookie(&k)).or_default().push(r);
+        }
+        for rs in records.values_mut() {
+            rs.sort_by_key(|r| r.opened_ns);
+        }
+        self.udp_peers.retain(|c, _| open.contains(c));
 
         let pids: Vec<Pid> = std::fs::read_dir("/proc")?.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<Pid>().ok())).collect();
 
@@ -390,11 +425,29 @@ impl Collector for LinuxCollector {
                 Some(c) if *cookie != 0 => Some(c.get(*cookie).unwrap_or((0, 0))),
                 _ => None,
             };
-            let remote: Option<SocketAddr> = (!e.remote.ip().is_unspecified() && e.remote.port() != 0).then_some(e.remote);
-            let proto = if remote.is_some_and(|r| r.port() == 443) { Proto::Quic } else { Proto::Udp };
+            let connected: Option<SocketAddr> = (!e.remote.ip().is_unspecified() && e.remote.port() != 0).then_some(e.remote);
+            // The peers flow records name for this socket. An unconnected
+            // socket's bytes go to its carrier: its first peer with a public
+            // address, else its first peer. The carrier stays put (moving it
+            // would count the bytes again), except once, from a near peer to
+            // the first public one, so far traffic can't hide behind it.
+            let mut remote = connected;
+            let mut extra: Vec<SocketAddr> = Vec::new();
+            if *cookie != 0 && (records.contains_key(cookie) || self.udp_peers.contains_key(cookie)) {
+                let peers = self.udp_peers.entry(*cookie).or_default();
+                for r in records.get(cookie).into_iter().flatten() {
+                    if !peers.contains(&r.remote) && peers.len() < MAX_PEERS {
+                        peers.push(r.remote);
+                    }
+                }
+                let carrier = connected.or_else(|| peers.iter().copied().find(|p| looks_global(p.ip())).or_else(|| peers.first().copied()));
+                remote = carrier;
+                extra = peers.iter().copied().filter(|p| Some(*p) != carrier).collect();
+            }
+            let proto_of = |r: Option<SocketAddr>| if r.is_some_and(|r| r.port() == 443) { Proto::Quic } else { Proto::Udp };
             sockets.push(SocketRecord {
                 pid,
-                proto,
+                proto: proto_of(remote),
                 local: e.local,
                 remote,
                 state: SockState::Stateless,
@@ -403,6 +456,19 @@ impl Collector for LinuxCollector {
                 bytes_out: bytes.map(|b| b.1),
                 key: Some(e.inode),
             });
+            for peer in extra {
+                sockets.push(SocketRecord {
+                    pid,
+                    proto: proto_of(Some(peer)),
+                    local: e.local,
+                    remote: Some(peer),
+                    state: SockState::Stateless,
+                    state_text: String::new(),
+                    bytes_in: bytes.map(|_| 0),
+                    bytes_out: bytes.map(|_| 0),
+                    key: Some(short_flow_key(*cookie)),
+                });
+            }
         }
 
         let mut stats: HashMap<Pid, (lp::Stat, Option<u32>)> = HashMap::new();
@@ -413,32 +479,13 @@ impl Collector for LinuxCollector {
             stats.insert(pid, (st, uid));
         }
 
-        // Flows that opened and closed between two samples (F-OBS-5),
-        // reported once, one row per peer, with the socket's eBPF byte
-        // counts. TIME_WAIT and orphaned sockets (inode 0) count as closed.
+        // Flows of sockets that closed since the last sample (F-OBS-5),
+        // reported once, one row per peer. A socket no sample saw open
+        // brings its eBPF byte counts (on its carrier, as above); one seen
+        // open already reported its bytes, and only adds peers it reached
+        // since. TIME_WAIT and orphaned sockets (inode 0) count as closed.
         let mut short: Vec<ShortOwner> = Vec::new();
-        let mut lost_records = false;
         if let Some(e) = self.ebpf.as_ref().filter(|e| e.tracks_flows()) {
-            let open: HashSet<u64> = tcp
-                .iter()
-                .map(|(d, _)| (d.inode, d.cookie))
-                .chain(udp.iter().map(|(p, c)| (p.inode, *c)))
-                .filter(|&(inode, cookie)| inode != 0 && cookie != 0)
-                .map(|(_, c)| c)
-                .collect();
-            // Records lost to eviction: inserts the programs counted (read
-            // before the records) that never showed up in a sample.
-            self.observed_total += tracked.iter().filter(|(k, _)| !self.observed.contains(k)).count() as u64;
-            if inserts_before > self.observed_total {
-                lost_records = true;
-                warnings.push(format!(
-                    "{} eBPF flow records were lost (too many sockets at once); this sample may miss flows",
-                    inserts_before - self.observed_total
-                ));
-                self.observed_total = inserts_before;
-            }
-            self.observed = tracked.iter().map(|(k, _)| *k).collect();
-
             // Who listens where, for connections a local server accepted;
             // a port with several listening processes has no single owner.
             let mut listeners: HashMap<u16, Option<Pid>> = HashMap::new();
@@ -449,25 +496,9 @@ impl Collector for LinuxCollector {
                 }
             }
             let mono_now = monotonic_ns();
-            let mut by_socket: HashMap<u64, Vec<(super::ebpf::FlowKey, super::ebpf::FlowRecord)>> = HashMap::new();
-            for (k, r) in tracked {
-                by_socket.entry(super::ebpf::key_cookie(&k)).or_default().push((k, r));
-            }
-            let mut seen = HashSet::new();
-            for (cookie, mut records) in by_socket {
-                if open.contains(&cookie) {
-                    seen.insert(cookie);
-                    continue;
-                }
-                for (k, _) in &records {
-                    e.forget(k);
-                    self.observed.remove(k);
-                }
-                if self.seen_alive.contains(&cookie) {
-                    continue;
-                }
-                records.sort_by_key(|(_, r)| r.opened_ns);
-                let first = records[0].1.clone();
+            for (cookie, records) in records.iter().filter(|(c, _)| !open.contains(c)) {
+                let was_open = self.seen_alive.contains(cookie);
+                let first = &records[0];
                 let opened = at.saturating_sub(mono_now.saturating_sub(first.opened_ns) / 1_000_000);
                 // The owner: the recorded process if that pid still names it
                 // (same uid, started before the flow), the listener for an
@@ -490,14 +521,17 @@ impl Collector for LinuxCollector {
                 let pid = owner.unwrap_or(if !first.inbound && recorded != 0 && !stats.contains_key(&recorded) {
                     recorded
                 } else {
-                    STANDIN_PID | (cookie as Pid & (STANDIN_PID - 1))
+                    STANDIN_PID | (*cookie as Pid & (STANDIN_PID - 1))
                 });
-                // A socket's bytes aren't split by peer: they go to its first
-                // peer with a global address (else its first), so far traffic
-                // can't hide behind a near first peer.
-                let (bytes_in, bytes_out) = e.get(cookie).unwrap_or((0, 0));
-                let carrier = records.iter().position(|(_, r)| looks_global(r.remote.ip())).unwrap_or(0);
-                for (i, (_, r)) in records.iter().enumerate() {
+                let mut peers: Vec<&super::ebpf::FlowRecord> = Vec::new();
+                for r in records {
+                    if !peers.iter().any(|p| p.remote == r.remote) && peers.len() < MAX_PEERS {
+                        peers.push(r);
+                    }
+                }
+                let (bytes_in, bytes_out) = if was_open { (0, 0) } else { e.get(*cookie).unwrap_or((0, 0)) };
+                let carrier = peers.iter().position(|r| looks_global(r.remote.ip())).unwrap_or(0);
+                for (i, r) in peers.iter().enumerate() {
                     let proto = match r.protocol {
                         lp::IPPROTO_TCP => Proto::Tcp,
                         _ if r.remote.port() == 443 => Proto::Quic,
@@ -515,15 +549,15 @@ impl Collector for LinuxCollector {
                         state_text: "closed".into(),
                         bytes_in: Some(bin),
                         bytes_out: Some(bout),
-                        key: Some(short_flow_key(cookie, i)),
+                        key: Some(short_flow_key(*cookie)),
                     });
                 }
                 if owner.is_none() {
-                    short.push(ShortOwner { pid, record: first, opened });
+                    short.push(ShortOwner { pid, record: first.clone(), opened });
                 }
             }
-            self.seen_alive = seen;
         }
+        self.seen_alive = open;
 
         let with_sockets: HashSet<Pid> = sockets.iter().map(|s| s.pid).collect();
         let wanted: HashSet<Pid> = if full {
@@ -681,11 +715,15 @@ impl Collector for LinuxCollector {
 /// merger's synthetic keys, bit 63).
 const SHORT_FLOW_KEY: u64 = 1 << 62;
 
-/// One short flow's socket key: the cookie's low 40 bits and the peer's
-/// index under the marker bit.
-fn short_flow_key(cookie: u64, peer: usize) -> u64 {
-    SHORT_FLOW_KEY | ((cookie & 0xff_ffff_ffff) << 8) | (peer as u64 & 0xff)
+/// The socket key of rows built from flow records. Rows of one socket
+/// differ by peer, which flow keys include.
+fn short_flow_key(cookie: u64) -> u64 {
+    SHORT_FLOW_KEY | (cookie & (SHORT_FLOW_KEY - 1))
 }
+
+/// Peers kept per socket: a socket's traffic beyond them still counts, on
+/// its carrier.
+const MAX_PEERS: usize = 64;
 
 /// Stand-in owners of short flows get pids from here up: Linux pids stay
 /// below 2^22.
@@ -892,4 +930,43 @@ fn rpm_owned(exe: &Path) -> bool {
         .env_clear()
         .status()
         .is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carrier_prefers_public_addresses() {
+        for near in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.178.1",
+            "172.16.0.9",
+            "169.254.1.1",
+            "100.64.0.1",
+            "224.0.0.251",
+            "255.255.255.255",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "ff02::fb",
+            "::",
+        ] {
+            assert!(!looks_global(near.parse().unwrap()), "{near}");
+        }
+        for far in ["8.8.8.8", "100.128.0.1", "172.32.0.1", "2a00:1450:4001::200e", "2606:4700::1111"] {
+            assert!(looks_global(far.parse().unwrap()), "{far}");
+        }
+    }
+
+    #[test]
+    fn short_flow_keys_stay_apart_from_inodes_and_synthetic_keys() {
+        let k = short_flow_key(u64::MAX);
+        assert_eq!(k & SHORT_FLOW_KEY, SHORT_FLOW_KEY);
+        assert_eq!(k >> 63, 0, "bit 63 is the event merger's");
+        assert_eq!(short_flow_key(42), SHORT_FLOW_KEY | 42);
+        const { assert!(STANDIN_PID > 1 << 22) } // above the kernel's pid_max ceiling
+    }
 }

@@ -8,10 +8,12 @@
 //!   flows their bytes.
 //! - **Flow records** note, per socket cookie *and peer*, who (pid, uid,
 //!   command name, cgroup), which peer (address, port, protocol) and when:
-//!   cgroup sock_addr hooks on `connect` (IPv4, IPv6) and on UDP `sendmsg`
-//!   and `recvmsg`, so an unconnected UDP socket gets a record for every
-//!   peer; and a sock_ops program for TCP connections a local server
-//!   accepts (owned by the listener on that port). A flow that opens and
+//!   cgroup sock_addr hooks on `connect` (IPv4, IPv6) and UDP `sendmsg`,
+//!   so an unconnected UDP socket gets a record for every peer it sends to;
+//!   and a sock_ops program for TCP connections a local server accepts
+//!   (owned by the listener on that port). Datagrams a UDP server only
+//!   receives are not recorded: remote senders could otherwise fill the
+//!   map. A flow that opens and
 //!   closes between two samples is then still reported, once, with its
 //!   bytes. The programs count their inserts, so records lost to the map's
 //!   eviction are noticed rather than silently missing.
@@ -307,10 +309,10 @@ fn record_epilogue(a: &mut Asm, map_fd: i32, inserts_fd: i32) {
         .i(Insn::new(EXIT, 0, 0, 0, 0));
 }
 
-/// The record program for a cgroup sock_addr hook (`connect`, UDP
-/// `sendmsg` or `recvmsg`) of one family: who (pid, uid, cgroup, command
-/// name), the address of the call (destination, or source for `recvmsg`)
-/// and when, once per socket and address. Always allows the call.
+/// The record program for a cgroup sock_addr hook (`connect` or UDP
+/// `sendmsg`) of one family: who (pid, uid, cgroup, command name), the
+/// destination and when, once per socket and destination (until a sample
+/// consumes the record). Always allows the call.
 pub fn flow_program(map_fd: i32, inserts_fd: i32, v6: bool, h: FlowHelpers) -> Vec<Insn> {
     let mut a = Asm::new();
     a.i(Insn::new(MOV64_REG, R6, R1, 0, 0));
@@ -403,7 +405,7 @@ pub struct FlowRecord {
     pub uid: u32,
     /// IPPROTO_TCP or IPPROTO_UDP.
     pub protocol: u8,
-    /// The peer: destination, or source for `recvmsg` and accepted ones.
+    /// The peer: the destination, or the client of an accepted connection.
     pub remote: std::net::SocketAddr,
     /// Accepted connections: the local (listening) port.
     pub local_port: u16,
@@ -489,8 +491,6 @@ mod sys {
     const BPF_CGROUP_INET6_CONNECT: u32 = 11;
     const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
     const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
-    const BPF_CGROUP_UDP4_RECVMSG: u32 = 19;
-    const BPF_CGROUP_UDP6_RECVMSG: u32 = 20;
     const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
     /// A zeroed `union bpf_attr`, filled by offset. The kernel accepts a
@@ -630,7 +630,7 @@ mod sys {
             out
         }
 
-        /// Drops a record once it has been reported (or seen alive).
+        /// Drops a record once a sample has read it.
         pub fn forget(&self, key: &FlowKey) {
             if let Some(f) = &self.flows {
                 let mut a = Attr::new().u32(0, f.map.as_raw_fd() as u32).u64(8, key.as_ptr() as u64);
@@ -651,8 +651,6 @@ mod sys {
             (true, BPF_CGROUP_INET6_CONNECT, "farfield_c6"),
             (false, BPF_CGROUP_UDP4_SENDMSG, "farfield_s4"),
             (true, BPF_CGROUP_UDP6_SENDMSG, "farfield_s6"),
-            (false, BPF_CGROUP_UDP4_RECVMSG, "farfield_r4"),
-            (true, BPF_CGROUP_UDP6_RECVMSG, "farfield_r6"),
         ];
         let mut first: Option<anyhow::Error> = None;
         for h in FlowHelpers::FALLBACKS {

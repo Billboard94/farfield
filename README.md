@@ -106,10 +106,12 @@ A release is a draft until a person checks and publishes it. Three steps:
    builds the universal macOS binary, signs it with the Developer ID,
    notarises it and adds it to the draft. The signing key never leaves
    that keychain.
-3. `gh workflow run seal.yml --ref vX.Y.Z` writes `SHA256SUMS` over every
-   asset, signs it keyless with Sigstore (SEC-6), and adds the Homebrew
-   formula (`contrib/homebrew/farfield.rb`) and the release notes, which
-   give the `cosign verify-blob` command.
+3. `gh workflow run seal.yml --ref vX.Y.Z` first checks the draft: exactly
+   the expected assets, build provenance from `release.yml` for every
+   Linux one, and a notarised macOS binary signed by the Developer ID team.
+   Then it writes `SHA256SUMS`, signs it keyless with Sigstore (SEC-6), and
+   adds the Homebrew formula (`contrib/homebrew/farfield.rb`) and the
+   release notes, which give the `cosign verify-blob` command.
 
 ### Organisation labels (optional)
 

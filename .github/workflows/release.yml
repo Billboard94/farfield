@@ -50,6 +50,10 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # build provenance
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -80,6 +84,10 @@ jobs:
           mkdir -p dist
           tar -czf "dist/$root.tar.gz" "$root"
           cp target/debian/*.deb target/generate-rpm/*.rpm dist/
+      # seal.yml signs checksums only for assets with this provenance.
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
