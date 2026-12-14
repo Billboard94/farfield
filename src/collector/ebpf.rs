@@ -6,11 +6,15 @@
 //!   a per-socket counter keyed by the kernel's socket cookie. They give UDP
 //!   and QUIC sockets the byte counts Linux doesn't keep, and short-lived
 //!   flows their bytes.
-//! - **Flow records** (cgroup sock_addr: `connect` for IPv4 and IPv6,
-//!   `sendmsg` for unconnected UDP) note, per socket cookie, who opened the
-//!   flow (pid, uid, command name, cgroup), where to (address, port,
-//!   protocol) and when. A flow that opens and closes between two samples
-//!   is then still reported, once, with its bytes.
+//! - **Flow records** note, per socket cookie *and peer*, who (pid, uid,
+//!   command name, cgroup), which peer (address, port, protocol) and when:
+//!   cgroup sock_addr hooks on `connect` (IPv4, IPv6) and on UDP `sendmsg`
+//!   and `recvmsg`, so an unconnected UDP socket gets a record for every
+//!   peer; and a sock_ops program for TCP connections a local server
+//!   accepts (owned by the listener on that port). A flow that opens and
+//!   closes between two samples is then still reported, once, with its
+//!   bytes. The programs count their inserts, so records lost to the map's
+//!   eviction are noticed rather than silently missing.
 //!
 //! The collector matches both maps to sock_diag, which reports the same
 //! cookie. The programs read the packet length, the cookie and the call's
@@ -23,8 +27,7 @@
 //! Needs Linux 5.7 or newer (5.11 or newer for map memory without
 //! RLIMIT_MEMLOCK), cgroup v2, and CAP_BPF with CAP_NET_ADMIN; farfieldd's
 //! `--ebpf` turns it on. Counted bytes are IP packet lengths, headers
-//! included, since attachment. Inbound connections accepted by a listener
-//! don't pass a `connect` hook, so short inbound flows are not recorded.
+//! included, since attachment; a socket's bytes aren't split by peer.
 
 /// Sockets kept in each map; least recently used ones are evicted first.
 pub const MAX_SOCKETS: u32 = 65_536;
@@ -167,24 +170,83 @@ pub fn counter_program(map_fd: i32, egress: bool) -> Vec<Insn> {
     p
 }
 
+// ------------------------------------------------------------ flow records
+
+const ST_W: u8 = 0x62;
+const JNE_IMM: u8 = 0x55;
+const FN_MAP_LOOKUP: i32 = FN_MAP_LOOKUP_ELEM;
+
+/// A tiny assembler with forward labels, for the flow programs.
+struct Asm {
+    p: Vec<Insn>,
+    /// (instruction index, label)
+    fixups: Vec<(usize, &'static str)>,
+    labels: Vec<(&'static str, usize)>,
+}
+
+impl Asm {
+    fn new() -> Self {
+        Asm { p: Vec::new(), fixups: Vec::new(), labels: Vec::new() }
+    }
+    fn i(&mut self, i: Insn) -> &mut Self {
+        self.p.push(i);
+        self
+    }
+    fn jump(&mut self, code: u8, dst: u8, imm: i32, label: &'static str) -> &mut Self {
+        self.fixups.push((self.p.len(), label));
+        self.i(Insn::new(code, dst, 0, 0, imm))
+    }
+    fn label(&mut self, l: &'static str) -> &mut Self {
+        self.labels.push((l, self.p.len()));
+        self
+    }
+    fn finish(mut self) -> Vec<Insn> {
+        for (at, l) in &self.fixups {
+            let to = self.labels.iter().find(|(n, _)| n == l).map(|(_, i)| *i).expect("label defined");
+            self.p[*at].off = (to - at - 1) as i16;
+        }
+        self.p
+    }
+}
+
+// Stack: the record value at V (64 bytes), its key at K (32 bytes), and the
+// insert counter's array key at Z.
+const V: i16 = -64;
+const K: i16 = -96;
+const Z: i16 = -100;
+// Value fields (FlowRecord::parse reads the same offsets).
+const V_TGID: i16 = V;
+const V_UID: i16 = V + 4;
+const V_FAMILY: i16 = V + 8;
+const V_PROTO: i16 = V + 9;
+const V_PORT: i16 = V + 10;
+const V_LOCAL_PORT: i16 = V + 12;
+const V_INBOUND: i16 = V + 14;
+const V_ADDR: i16 = V + 16;
+const V_CGROUP: i16 = V + 32;
+const V_OPENED: i16 = V + 40;
+const V_COMM: i16 = V + 48;
+// Key fields: socket cookie, then the destination.
+const K_COOKIE: i16 = K;
+const K_FAMILY: i16 = K + 8;
+const K_PROTO: i16 = K + 9;
+const K_PORT: i16 = K + 10;
+const K_ADDR: i16 = K + 16;
+pub const FLOW_KEY_SIZE: u32 = 32;
+
 // `struct bpf_sock_addr` offsets.
 const SA_USER_IP4: i16 = 4;
 const SA_USER_IP6: i16 = 8;
 const SA_USER_PORT: i16 = 24;
 const SA_PROTOCOL: i16 = 36;
-
-// Flow record layout on the program's stack (value at FR, key at FR_KEY).
-const FR: i16 = -64;
-const FR_KEY: i16 = -72;
-const FR_TGID: i16 = FR;
-const FR_UID: i16 = FR + 4;
-const FR_FAMILY: i16 = FR + 8;
-const FR_PROTO: i16 = FR + 9;
-const FR_PORT: i16 = FR + 10;
-const FR_ADDR: i16 = FR + 16;
-const FR_CGROUP: i16 = FR + 32;
-const FR_OPENED: i16 = FR + 40;
-const FR_COMM: i16 = FR + 48;
+// `struct bpf_sock_ops` offsets.
+const SO_OP: i16 = 0;
+const SO_FAMILY: i16 = 20;
+const SO_REMOTE_IP4: i16 = 24;
+const SO_REMOTE_IP6: i16 = 32;
+const SO_REMOTE_PORT: i16 = 64;
+const SO_LOCAL_PORT: i16 = 68;
+const BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB: i32 = 5;
 
 /// Which optional helpers a flow program uses: kernels differ in what
 /// cgroup sock_addr programs may call, so loading falls back to less.
@@ -204,95 +266,148 @@ impl FlowHelpers {
     ];
 }
 
-/// The flow-record program for a `connect` or `sendmsg` hook of one
-/// family. It records the first destination a socket uses, once
-/// (BPF_NOEXIST), and always allows the call.
-///
-/// ```text
-///     r6 = r1                              ctx
-///     call get_socket_cookie; if r0 == 0 goto out
-///     key = r0; value = 0
-///     value.tgid = pid_tgid >> 32; value.uid = uid_gid (low half)
-///     value.family, .proto = ctx->protocol, .port = ctx->user_port
-///     value.addr = ctx->user_ip4 | ctx->user_ip6[0..4]
-///     value.cgroup = cgroup id               (if available)
-///     value.opened = ktime_get_ns
-///     value.comm = current comm              (if available)
-///     map_update_elem(map, &key, &value, BPF_NOEXIST)
-/// out:
-///     r0 = 1; exit                           always allow
-/// ```
-pub fn flow_program(map_fd: i32, v6: bool, h: FlowHelpers) -> Vec<Insn> {
-    let mut p = vec![
-        Insn::new(MOV64_REG, R6, R1, 0, 0),
-        Insn::new(CALL, 0, 0, 0, FN_GET_SOCKET_COOKIE),
-        // patched to jump to `out`
-        Insn::new(JEQ_IMM, R0, 0, 0, 0),
-        Insn::new(STX_DW, R10, R0, FR_KEY, 0),
-    ];
-    let to_out = 2;
+/// Opening shared by both record programs: the cookie (or out), and a
+/// zeroed key and value.
+fn record_prologue(a: &mut Asm) {
+    a.i(Insn::new(MOV64_REG, R1, R6, 0, 0)).i(Insn::new(CALL, 0, 0, 0, FN_GET_SOCKET_COOKIE)).jump(JEQ_IMM, R0, 0, "out");
+    for i in 0..4 {
+        a.i(Insn::new(ST_DW, R10, 0, K + 8 * i, 0));
+    }
     for i in 0..8 {
-        p.push(Insn::new(ST_DW, R10, 0, FR + 8 * i, 0));
+        a.i(Insn::new(ST_DW, R10, 0, V + 8 * i, 0));
     }
-    p.extend([
-        Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_PID_TGID),
-        Insn::new(RSH64_IMM, R0, 0, 0, 32),
-        Insn::new(STX_W, R10, R0, FR_TGID, 0),
-        Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_UID_GID),
-        Insn::new(STX_W, R10, R0, FR_UID, 0),
-        Insn::new(MOV64_IMM, R1, 0, 0, if v6 { 10 } else { 2 }),
-        Insn::new(STX_B, R10, R1, FR_FAMILY, 0),
-        Insn::new(LDX_W, R1, R6, SA_PROTOCOL, 0),
-        Insn::new(STX_B, R10, R1, FR_PROTO, 0),
-        Insn::new(LDX_W, R1, R6, SA_USER_PORT, 0),
-        Insn::new(STX_H, R10, R1, FR_PORT, 0),
-    ]);
-    if v6 {
-        for i in 0..4 {
-            p.push(Insn::new(LDX_W, R1, R6, SA_USER_IP6 + 4 * i, 0));
-            p.push(Insn::new(STX_W, R10, R1, FR_ADDR + 4 * i, 0));
-        }
-    } else {
-        p.push(Insn::new(LDX_W, R1, R6, SA_USER_IP4, 0));
-        p.push(Insn::new(STX_W, R10, R1, FR_ADDR, 0));
-    }
-    if h.cgroup {
-        p.push(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_CGROUP_ID));
-        p.push(Insn::new(STX_DW, R10, R0, FR_CGROUP, 0));
-    }
-    p.push(Insn::new(CALL, 0, 0, 0, FN_KTIME_GET_NS));
-    p.push(Insn::new(STX_DW, R10, R0, FR_OPENED, 0));
-    if h.comm {
-        p.extend([
-            Insn::new(MOV64_REG, R1, R10, 0, 0),
-            Insn::new(ADD64_IMM, R1, 0, 0, FR_COMM as i32),
-            Insn::new(MOV64_IMM, R2, 0, 0, 16),
-            Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_COMM),
-        ]);
-    }
-    p.extend(load_map(R1, map_fd));
-    p.extend([
-        Insn::new(MOV64_REG, R2, R10, 0, 0),
-        Insn::new(ADD64_IMM, R2, 0, 0, FR_KEY as i32),
-        Insn::new(MOV64_REG, R3, R10, 0, 0),
-        Insn::new(ADD64_IMM, R3, 0, 0, FR as i32),
-        Insn::new(MOV64_IMM, R4, 0, 0, BPF_NOEXIST),
-        Insn::new(CALL, 0, 0, 0, FN_MAP_UPDATE_ELEM),
-    ]);
-    let out = p.len();
-    p[to_out].off = (out - to_out - 1) as i16;
-    p.extend([Insn::new(MOV64_IMM, R0, 0, 0, 1), Insn::new(EXIT, 0, 0, 0, 0)]);
-    p
+    a.i(Insn::new(STX_DW, R10, R0, K_COOKIE, 0));
 }
 
-/// One entry of the flow map, as the program wrote it.
+/// Closing shared by both: insert once per (socket, destination), count
+/// the insert, always allow.
+fn record_epilogue(a: &mut Asm, map_fd: i32, inserts_fd: i32) {
+    a.i(Insn::new(CALL, 0, 0, 0, FN_KTIME_GET_NS)).i(Insn::new(STX_DW, R10, R0, V_OPENED, 0));
+    let [l0, l1] = load_map(R1, map_fd);
+    a.i(l0).i(l1);
+    a.i(Insn::new(MOV64_REG, R2, R10, 0, 0))
+        .i(Insn::new(ADD64_IMM, R2, 0, 0, K as i32))
+        .i(Insn::new(MOV64_REG, R3, R10, 0, 0))
+        .i(Insn::new(ADD64_IMM, R3, 0, 0, V as i32))
+        .i(Insn::new(MOV64_IMM, R4, 0, 0, BPF_NOEXIST))
+        .i(Insn::new(CALL, 0, 0, 0, FN_MAP_UPDATE_ELEM))
+        // Already recorded (or the map refused): nothing new to count.
+        .jump(JNE_IMM, R0, 0, "out")
+        .i(Insn::new(ST_W, R10, 0, Z, 0));
+    let [c0, c1] = load_map(R1, inserts_fd);
+    a.i(c0).i(c1);
+    a.i(Insn::new(MOV64_REG, R2, R10, 0, 0))
+        .i(Insn::new(ADD64_IMM, R2, 0, 0, Z as i32))
+        .i(Insn::new(CALL, 0, 0, 0, FN_MAP_LOOKUP))
+        .jump(JEQ_IMM, R0, 0, "out")
+        .i(Insn::new(MOV64_IMM, R1, 0, 0, 1))
+        .i(Insn::new(ATOMIC_ADD_DW, R0, R1, 0, 0))
+        .label("out")
+        .i(Insn::new(MOV64_IMM, R0, 0, 0, 1))
+        .i(Insn::new(EXIT, 0, 0, 0, 0));
+}
+
+/// The record program for a cgroup sock_addr hook (`connect`, UDP
+/// `sendmsg` or `recvmsg`) of one family: who (pid, uid, cgroup, command
+/// name), the address of the call (destination, or source for `recvmsg`)
+/// and when, once per socket and address. Always allows the call.
+pub fn flow_program(map_fd: i32, inserts_fd: i32, v6: bool, h: FlowHelpers) -> Vec<Insn> {
+    let mut a = Asm::new();
+    a.i(Insn::new(MOV64_REG, R6, R1, 0, 0));
+    record_prologue(&mut a);
+    a.i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_PID_TGID))
+        .i(Insn::new(RSH64_IMM, R0, 0, 0, 32))
+        .i(Insn::new(STX_W, R10, R0, V_TGID, 0))
+        .i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_UID_GID))
+        .i(Insn::new(STX_W, R10, R0, V_UID, 0))
+        .i(Insn::new(MOV64_IMM, R1, 0, 0, if v6 { 10 } else { 2 }))
+        .i(Insn::new(STX_B, R10, R1, V_FAMILY, 0))
+        .i(Insn::new(STX_B, R10, R1, K_FAMILY, 0))
+        .i(Insn::new(LDX_W, R1, R6, SA_PROTOCOL, 0))
+        .i(Insn::new(STX_B, R10, R1, V_PROTO, 0))
+        .i(Insn::new(STX_B, R10, R1, K_PROTO, 0))
+        .i(Insn::new(LDX_W, R1, R6, SA_USER_PORT, 0))
+        .i(Insn::new(STX_H, R10, R1, V_PORT, 0))
+        .i(Insn::new(STX_H, R10, R1, K_PORT, 0));
+    let words: &[i16] = if v6 { &[0, 4, 8, 12] } else { &[0] };
+    for &w in words {
+        a.i(Insn::new(LDX_W, R1, R6, if v6 { SA_USER_IP6 + w } else { SA_USER_IP4 }, 0)).i(Insn::new(STX_W, R10, R1, V_ADDR + w, 0)).i(Insn::new(
+            STX_W,
+            R10,
+            R1,
+            K_ADDR + w,
+            0,
+        ));
+    }
+    if h.cgroup {
+        a.i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_CGROUP_ID)).i(Insn::new(STX_DW, R10, R0, V_CGROUP, 0));
+    }
+    if h.comm {
+        a.i(Insn::new(MOV64_REG, R1, R10, 0, 0)).i(Insn::new(ADD64_IMM, R1, 0, 0, V_COMM as i32)).i(Insn::new(MOV64_IMM, R2, 0, 0, 16)).i(Insn::new(
+            CALL,
+            0,
+            0,
+            0,
+            FN_GET_CURRENT_COMM,
+        ));
+    }
+    record_epilogue(&mut a, map_fd, inserts_fd);
+    a.finish()
+}
+
+/// The record program for accepted TCP connections (sock_ops, passive
+/// establish): the peer and the local port, marked inbound. It runs
+/// outside the owner's context, so the owner is the listener on that port.
+pub fn accept_program(map_fd: i32, inserts_fd: i32) -> Vec<Insn> {
+    let mut a = Asm::new();
+    a.i(Insn::new(MOV64_REG, R6, R1, 0, 0)).i(Insn::new(LDX_W, R1, R6, SO_OP, 0)).jump(JNE_IMM, R1, BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB, "out");
+    record_prologue(&mut a);
+    a.i(Insn::new(LDX_W, R1, R6, SO_FAMILY, 0))
+        .i(Insn::new(STX_B, R10, R1, V_FAMILY, 0))
+        .i(Insn::new(STX_B, R10, R1, K_FAMILY, 0))
+        .i(Insn::new(MOV64_IMM, R1, 0, 0, 6))
+        .i(Insn::new(STX_B, R10, R1, V_PROTO, 0))
+        .i(Insn::new(STX_B, R10, R1, K_PROTO, 0))
+        .i(Insn::new(LDX_W, R1, R6, SO_REMOTE_PORT, 0));
+    // The kernel shifts the big-endian port into the upper half on
+    // little-endian hosts.
+    if cfg!(target_endian = "little") {
+        a.i(Insn::new(RSH64_IMM, R1, 0, 0, 16));
+    }
+    a.i(Insn::new(STX_H, R10, R1, V_PORT, 0))
+        .i(Insn::new(STX_H, R10, R1, K_PORT, 0))
+        .i(Insn::new(LDX_W, R1, R6, SO_LOCAL_PORT, 0))
+        .i(Insn::new(STX_H, R10, R1, V_LOCAL_PORT, 0))
+        .i(Insn::new(MOV64_IMM, R1, 0, 0, 1))
+        .i(Insn::new(STX_B, R10, R1, V_INBOUND, 0))
+        .i(Insn::new(LDX_W, R2, R6, SO_FAMILY, 0))
+        .jump(JNE_IMM, R2, 10, "v4");
+    for w in [0, 4, 8, 12] {
+        a.i(Insn::new(LDX_W, R1, R6, SO_REMOTE_IP6 + w, 0)).i(Insn::new(STX_W, R10, R1, V_ADDR + w, 0)).i(Insn::new(STX_W, R10, R1, K_ADDR + w, 0));
+    }
+    a.jump(JA, 0, 0, "addr_done")
+        .label("v4")
+        .i(Insn::new(LDX_W, R1, R6, SO_REMOTE_IP4, 0))
+        .i(Insn::new(STX_W, R10, R1, V_ADDR, 0))
+        .i(Insn::new(STX_W, R10, R1, K_ADDR, 0))
+        .label("addr_done");
+    record_epilogue(&mut a, map_fd, inserts_fd);
+    a.finish()
+}
+
+/// One flow record, as a program wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowRecord {
+    /// The opening process; 0 for accepted connections (see `local_port`).
     pub tgid: u32,
     pub uid: u32,
     /// IPPROTO_TCP or IPPROTO_UDP.
     pub protocol: u8,
+    /// The peer: destination, or source for `recvmsg` and accepted ones.
     pub remote: std::net::SocketAddr,
+    /// Accepted connections: the local (listening) port.
+    pub local_port: u16,
+    pub inbound: bool,
     /// Cgroup v2 id (the cgroup directory's inode), if the kernel let the
     /// program read it.
     pub cgroup: Option<u64>,
@@ -327,11 +442,21 @@ impl FlowRecord {
             uid: u32_at(4),
             protocol: v[9],
             remote: SocketAddr::new(ip, port),
+            local_port: u16::from_ne_bytes([v[12], v[13]]),
+            inbound: v[14] != 0,
             cgroup: (cgroup != 0).then_some(cgroup),
             opened_ns: u64_at(40),
             comm,
         })
     }
+}
+
+/// A flow-map key: socket cookie, then the peer.
+pub type FlowKey = [u8; FLOW_KEY_SIZE as usize];
+
+/// The socket cookie of a flow-map key.
+pub fn key_cookie(key: &FlowKey) -> u64 {
+    u64::from_ne_bytes(key[..8].try_into().unwrap_or([0; 8]))
 }
 
 #[cfg(target_os = "linux")]
@@ -344,7 +469,7 @@ mod sys {
 
     use anyhow::{bail, Context, Result};
 
-    use super::{counter_program, flow_program, FlowHelpers, FlowRecord, Insn, FLOW_SIZE, MAX_SOCKETS, VALUE_SIZE};
+    use super::{accept_program, counter_program, flow_program, FlowHelpers, FlowKey, FlowRecord, Insn, FLOW_KEY_SIZE, FLOW_SIZE, MAX_SOCKETS, VALUE_SIZE};
 
     const BPF_MAP_CREATE: libc::c_long = 0;
     const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
@@ -352,15 +477,20 @@ mod sys {
     const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
     const BPF_PROG_LOAD: libc::c_long = 5;
     const BPF_LINK_CREATE: libc::c_long = 28;
+    const BPF_MAP_TYPE_ARRAY: u32 = 2;
     const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
     const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
+    const BPF_PROG_TYPE_SOCK_OPS: u32 = 13;
     const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
     const BPF_CGROUP_INET_INGRESS: u32 = 0;
     const BPF_CGROUP_INET_EGRESS: u32 = 1;
+    const BPF_CGROUP_SOCK_OPS: u32 = 3;
     const BPF_CGROUP_INET4_CONNECT: u32 = 10;
     const BPF_CGROUP_INET6_CONNECT: u32 = 11;
     const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
     const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
+    const BPF_CGROUP_UDP4_RECVMSG: u32 = 19;
+    const BPF_CGROUP_UDP6_RECVMSG: u32 = 20;
     const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
     /// A zeroed `union bpf_attr`, filled by offset. The kernel accepts a
@@ -397,8 +527,8 @@ mod sys {
         unsafe { OwnedFd::from_raw_fd(fd as i32) }
     }
 
-    fn create_map(value_size: u32) -> Result<OwnedFd> {
-        let mut a = Attr::new().u32(0, BPF_MAP_TYPE_LRU_HASH).u32(4, 8).u32(8, value_size).u32(12, MAX_SOCKETS);
+    fn create_map(map_type: u32, key_size: u32, value_size: u32, entries: u32) -> Result<OwnedFd> {
+        let mut a = Attr::new().u32(0, map_type).u32(4, key_size).u32(8, value_size).u32(12, entries);
         Ok(owned(bpf(BPF_MAP_CREATE, &mut a).context("creating a map (needs CAP_BPF; Linux 5.11+ or a higher RLIMIT_MEMLOCK)")?))
     }
 
@@ -407,13 +537,25 @@ mod sys {
         Ok(owned(bpf(BPF_LINK_CREATE, &mut a).context("attaching to the root cgroup (needs CAP_NET_ADMIN and Linux 5.7+)")?))
     }
 
+    fn lookup(map: &OwnedFd, key: &[u8], value: &mut [u8]) -> Option<()> {
+        let mut a = Attr::new().u32(0, map.as_raw_fd() as u32).u64(8, key.as_ptr() as u64).u64(16, value.as_mut_ptr() as u64);
+        bpf(BPF_MAP_LOOKUP_ELEM, &mut a).ok().map(|_| ())
+    }
+
+    /// The flow map and its insert counter.
+    struct Flows {
+        map: OwnedFd,
+        inserts: OwnedFd,
+    }
+
     /// The eBPF maps and their attachments, live while this value is.
     pub struct Ebpf {
         counters: OwnedFd,
-        /// The flow map, when the flow programs loaded.
-        flows: Option<OwnedFd>,
-        /// Why there is no flow map.
+        flows: Option<Flows>,
+        /// Why there are no flow records.
         pub flows_problem: Option<String>,
+        /// What the flow records leave out on this kernel, and why.
+        pub flows_degraded: Option<String>,
         /// The links; dropping them detaches the programs.
         _links: Vec<OwnedFd>,
     }
@@ -421,7 +563,7 @@ mod sys {
     impl Ebpf {
         pub fn attach() -> Result<Self> {
             let cgroup = cgroup2_root()?;
-            let counters = create_map(super::VALUE_SIZE)?;
+            let counters = create_map(BPF_MAP_TYPE_LRU_HASH, 8, VALUE_SIZE, MAX_SOCKETS)?;
             let mut links = Vec::new();
             for (egress, attach) in [(false, BPF_CGROUP_INET_INGRESS), (true, BPF_CGROUP_INET_EGRESS)] {
                 let prog = load(
@@ -432,14 +574,14 @@ mod sys {
                 )?;
                 links.push(link(&prog, &cgroup, attach)?);
             }
-            let (flows, flows_problem) = match attach_flows(&cgroup) {
-                Ok((map, l)) => {
+            let (flows, flows_problem, flows_degraded) = match attach_flows(&cgroup) {
+                Ok((f, l, degraded)) => {
                     links.extend(l);
-                    (Some(map), None)
+                    (Some(f), None, degraded)
                 }
-                Err(e) => (None, Some(format!("{e:#}"))),
+                Err(e) => (None, Some(format!("{e:#}")), None),
             };
-            Ok(Ebpf { counters, flows, flows_problem, _links: links })
+            Ok(Ebpf { counters, flows, flows_problem, flows_degraded, _links: links })
         }
 
         pub fn tracks_flows(&self) -> bool {
@@ -453,75 +595,90 @@ mod sys {
                 return None;
             }
             let mut value = [0u8; VALUE_SIZE as usize];
-            lookup(&self.counters, cookie, &mut value)?;
+            lookup(&self.counters, &cookie.to_ne_bytes(), &mut value)?;
             let half = |i: usize| u64::from_ne_bytes(value[i..i + 8].try_into().unwrap_or([0; 8]));
             Some((half(0), half(8)))
         }
 
-        /// Every recorded flow, by cookie.
-        pub fn flows(&self) -> Vec<(u64, FlowRecord)> {
-            let Some(map) = &self.flows else { return Vec::new() };
+        /// How many records the programs have inserted since attachment.
+        pub fn inserts(&self) -> u64 {
+            let Some(f) = &self.flows else { return 0 };
+            let mut v = [0u8; 8];
+            lookup(&f.inserts, &0u32.to_ne_bytes(), &mut v).map(|_| u64::from_ne_bytes(v)).unwrap_or(0)
+        }
+
+        /// Every flow record, by key (socket cookie and peer).
+        pub fn flows(&self) -> Vec<(FlowKey, FlowRecord)> {
+            let Some(f) = &self.flows else { return Vec::new() };
             let mut out = Vec::new();
-            let mut key: Option<u64> = None;
+            let mut cur: Option<FlowKey> = None;
             for _ in 0..MAX_SOCKETS {
-                let cur = key.map(u64::to_ne_bytes);
-                let mut next = [0u8; 8];
-                let mut a = Attr::new().u32(0, map.as_raw_fd() as u32).u64(8, cur.as_ref().map_or(0, |k| k.as_ptr() as u64)).u64(16, next.as_mut_ptr() as u64);
+                let mut next: FlowKey = [0; FLOW_KEY_SIZE as usize];
+                let mut a =
+                    Attr::new().u32(0, f.map.as_raw_fd() as u32).u64(8, cur.as_ref().map_or(0, |k| k.as_ptr() as u64)).u64(16, next.as_mut_ptr() as u64);
                 if bpf(BPF_MAP_GET_NEXT_KEY, &mut a).is_err() {
                     break;
                 }
-                let cookie = u64::from_ne_bytes(next);
-                key = Some(cookie);
+                cur = Some(next);
                 let mut value = [0u8; FLOW_SIZE as usize];
-                if lookup(map, cookie, &mut value).is_some() {
+                if lookup(&f.map, &next, &mut value).is_some() {
                     if let Some(r) = FlowRecord::parse(&value) {
-                        out.push((cookie, r));
+                        out.push((next, r));
                     }
                 }
             }
             out
         }
 
-        /// Drops a flow once it has been reported (or was seen alive).
-        pub fn forget(&self, cookie: u64) {
-            if let Some(map) = &self.flows {
-                let key = cookie.to_ne_bytes();
-                let mut a = Attr::new().u32(0, map.as_raw_fd() as u32).u64(8, key.as_ptr() as u64);
+        /// Drops a record once it has been reported (or seen alive).
+        pub fn forget(&self, key: &FlowKey) {
+            if let Some(f) = &self.flows {
+                let mut a = Attr::new().u32(0, f.map.as_raw_fd() as u32).u64(8, key.as_ptr() as u64);
                 let _ = bpf(BPF_MAP_DELETE_ELEM, &mut a);
             }
         }
     }
 
-    fn lookup(map: &OwnedFd, cookie: u64, value: &mut [u8]) -> Option<()> {
-        let key = cookie.to_ne_bytes();
-        let mut a = Attr::new().u32(0, map.as_raw_fd() as u32).u64(8, key.as_ptr() as u64).u64(16, value.as_mut_ptr() as u64);
-        bpf(BPF_MAP_LOOKUP_ELEM, &mut a).ok().map(|_| ())
-    }
-
-    /// The four flow-record programs, with the richest helper set this
-    /// kernel accepts.
-    fn attach_flows(cgroup: &OwnedFd) -> Result<(OwnedFd, Vec<OwnedFd>)> {
-        let map = create_map(FLOW_SIZE)?;
-        let fd = map.as_raw_fd();
-        let mut last = None;
+    /// The record programs on every hook, with the richest helper set this
+    /// kernel accepts. All or nothing: a partial set would let flows
+    /// through unseen while claiming to see them.
+    fn attach_flows(cgroup: &OwnedFd) -> Result<(Flows, Vec<OwnedFd>, Option<String>)> {
+        let map = create_map(BPF_MAP_TYPE_LRU_HASH, FLOW_KEY_SIZE, FLOW_SIZE, MAX_SOCKETS)?;
+        let inserts = create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 1)?;
+        let (fd, ifd) = (map.as_raw_fd(), inserts.as_raw_fd());
+        let hooks = [
+            (false, BPF_CGROUP_INET4_CONNECT, "farfield_c4"),
+            (true, BPF_CGROUP_INET6_CONNECT, "farfield_c6"),
+            (false, BPF_CGROUP_UDP4_SENDMSG, "farfield_s4"),
+            (true, BPF_CGROUP_UDP6_SENDMSG, "farfield_s6"),
+            (false, BPF_CGROUP_UDP4_RECVMSG, "farfield_r4"),
+            (true, BPF_CGROUP_UDP6_RECVMSG, "farfield_r6"),
+        ];
+        let mut first: Option<anyhow::Error> = None;
         for h in FlowHelpers::FALLBACKS {
-            match load(&flow_program(fd, false, h), BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_CONNECT, "farfield_c4") {
-                Ok(c4) => {
-                    let mut links = vec![link(&c4, cgroup, BPF_CGROUP_INET4_CONNECT)?];
-                    for (v6, attach, name) in [
-                        (true, BPF_CGROUP_INET6_CONNECT, "farfield_c6"),
-                        (false, BPF_CGROUP_UDP4_SENDMSG, "farfield_s4"),
-                        (true, BPF_CGROUP_UDP6_SENDMSG, "farfield_s6"),
-                    ] {
-                        let prog = load(&flow_program(fd, v6, h), BPF_PROG_TYPE_CGROUP_SOCK_ADDR, attach, name)?;
-                        links.push(link(&prog, cgroup, attach)?);
-                    }
-                    return Ok((map, links));
+            let attempt = || -> Result<Vec<OwnedFd>> {
+                let mut links = Vec::new();
+                for (v6, attach, name) in hooks {
+                    let prog = load(&flow_program(fd, ifd, v6, h), BPF_PROG_TYPE_CGROUP_SOCK_ADDR, attach, name)?;
+                    links.push(link(&prog, cgroup, attach)?);
                 }
-                Err(e) => last = Some(e),
+                let prog = load(&accept_program(fd, ifd), BPF_PROG_TYPE_SOCK_OPS, BPF_CGROUP_SOCK_OPS, "farfield_acc")?;
+                links.push(link(&prog, cgroup, BPF_CGROUP_SOCK_OPS)?);
+                Ok(links)
+            };
+            match attempt() {
+                Ok(links) => {
+                    let missing: Vec<&str> = [(!h.comm).then_some("command names"), (!h.cgroup).then_some("cgroups")].into_iter().flatten().collect();
+                    let degraded = (!missing.is_empty())
+                        .then(|| format!("without {} ({:#})", missing.join(" or "), first.as_ref().map_or_else(String::new, |e| format!("{e:#}"))));
+                    return Ok((Flows { map, inserts }, links, degraded));
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
             }
         }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no flow program loaded")))
+        Err(first.unwrap_or_else(|| anyhow::anyhow!("no flow program loaded")))
     }
 
     fn load(program: &[Insn], prog_type: u32, attach: u32, name: &str) -> Result<OwnedFd> {
@@ -581,20 +738,37 @@ mod tests {
     }
 
     /// Shared guarantees: one exit, right after `r0 = 1`; the map loads
-    /// carry the fd in two slots; no instruction reads anything but the
-    /// context fields it lists.
-    fn always_allows(p: &[Insn], map_fd: i32) {
+    /// carry their fds in two slots; every jump lands inside the program.
+    fn always_allows(p: &[Insn], map_fds: &[i32]) {
         assert_eq!(p.iter().filter(|i| i.code == EXIT).count(), 1);
         assert_eq!(p[p.len() - 1].code, EXIT);
         assert_eq!(p[p.len() - 2], Insn::new(MOV64_IMM, R0, 0, 0, 1));
         for (at, i) in p.iter().enumerate() {
             if i.code == LD_IMM64 {
-                assert_eq!((i.src, i.imm), (PSEUDO_MAP_FD, map_fd));
+                assert_eq!(i.src, PSEUDO_MAP_FD);
+                assert!(map_fds.contains(&i.imm), "{i:?}");
                 assert_eq!(p[at + 1], Insn::new(0, 0, 0, 0, 0));
             }
-            if i.code == JEQ_IMM || i.code == JA {
-                assert!(target(p, at) < p.len());
+            if matches!(i.code, JEQ_IMM | JNE_IMM | JA) {
+                assert!(target(p, at) > at && target(p, at) < p.len(), "{at}: {i:?}");
             }
+        }
+    }
+
+    /// Context reads (from r6) are only these offsets; other loads read
+    /// the program's own stack or map values.
+    fn reads_only(p: &[Insn], allowed: &[std::ops::Range<i16>]) {
+        for i in p.iter().filter(|i| i.code & 0x07 == 0x01) {
+            assert_eq!(i.code, LDX_W, "{i:?}");
+            assert_eq!(i.src, R6, "context reads only: {i:?}");
+            assert!(allowed.iter().any(|r| r.contains(&i.off)), "{i:?}");
+        }
+    }
+
+    /// Stack stores stay in the 100 bytes the programs use.
+    fn stack_in_bounds(p: &[Insn]) {
+        for i in p.iter().filter(|i| matches!(i.code, STX_DW | STX_W | STX_H | STX_B | ST_DW | ST_W) && i.dst == R10) {
+            assert!((Z..0).contains(&i.off), "{i:?}");
         }
     }
 
@@ -603,13 +777,13 @@ mod tests {
         for egress in [false, true] {
             let p = counter_program(42, egress);
             assert_eq!(p.len(), 27);
-            always_allows(&p, 42);
+            always_allows(&p, &[42]);
             assert_eq!(target(&p, 2), 25, "no socket → out");
             assert_eq!(target(&p, 9), 13, "not found → insert");
             assert_eq!(target(&p, 12), 25, "added → out");
             // P3: the only context read is skb->len, and the only helpers
             // are the cookie and the map, so no packet byte is ever read.
-            assert!(p.iter().filter(|i| i.code & 0x07 == 0x01).all(|i| i.code == LDX_W && i.src == R6 && i.off == SKB_LEN));
+            reads_only(&p, std::slice::from_ref(&(SKB_LEN..SKB_LEN + 1)));
             let calls: Vec<i32> = p.iter().filter(|i| i.code == CALL).map(|i| i.imm).collect();
             assert_eq!(calls, [FN_GET_SOCKET_COOKIE, FN_MAP_LOOKUP_ELEM, FN_MAP_UPDATE_ELEM]);
             let half = if egress { 8 } else { 0 };
@@ -622,33 +796,50 @@ mod tests {
     fn flow_program_shape() {
         for v6 in [false, true] {
             for h in FlowHelpers::FALLBACKS {
-                let p = flow_program(7, v6, h);
-                always_allows(&p, 7);
-                // No socket → straight to `r0 = 1`.
-                assert_eq!(target(&p, 2), p.len() - 2);
-                // P3: context reads are the protocol, port and destination
-                // address only (offsets 4..24 hold user_ip4 / user_ip6).
-                for i in p.iter().filter(|i| i.code & 0x07 == 0x01) {
-                    assert_eq!((i.code, i.src), (LDX_W, R6));
-                    assert!(i.off == SA_PROTOCOL || i.off == SA_USER_PORT || (SA_USER_IP4..SA_USER_PORT).contains(&i.off), "{i:?}");
-                }
+                let p = flow_program(7, 8, v6, h);
+                always_allows(&p, &[7, 8]);
+                stack_in_bounds(&p);
+                // P3: the protocol, port and address of the call only.
+                reads_only(&p, &[SA_PROTOCOL..SA_PROTOCOL + 1, SA_USER_PORT..SA_USER_PORT + 1, SA_USER_IP4..SA_USER_PORT]);
                 let calls: Vec<i32> = p.iter().filter(|i| i.code == CALL).map(|i| i.imm).collect();
                 let mut want = vec![FN_GET_SOCKET_COOKIE, FN_GET_CURRENT_PID_TGID, FN_GET_CURRENT_UID_GID];
                 if h.cgroup {
                     want.push(FN_GET_CURRENT_CGROUP_ID);
                 }
-                want.push(FN_KTIME_GET_NS);
                 if h.comm {
                     want.push(FN_GET_CURRENT_COMM);
                 }
-                want.push(FN_MAP_UPDATE_ELEM);
+                want.extend([FN_KTIME_GET_NS, FN_MAP_UPDATE_ELEM, FN_MAP_LOOKUP]);
                 assert_eq!(calls, want);
-                // Every stack store stays inside the 72 bytes it uses.
-                for i in p.iter().filter(|i| matches!(i.code, STX_DW | STX_W | STX_H | STX_B | ST_DW) && i.dst == R10) {
-                    assert!((FR_KEY..0).contains(&i.off), "{i:?}");
-                }
+                // Every destination word goes into the key as well as the
+                // value: one record per (socket, destination).
+                let words = if v6 { 4 } else { 1 };
+                assert_eq!(p.iter().filter(|i| i.code == STX_W && (K_ADDR..K_ADDR + 16).contains(&i.off)).count(), words);
             }
         }
+    }
+
+    #[test]
+    fn accept_program_shape() {
+        let p = accept_program(7, 8);
+        always_allows(&p, &[7, 8]);
+        stack_in_bounds(&p);
+        // Only passive establishment is recorded.
+        assert_eq!((p[1].code, p[1].off), (LDX_W, SO_OP));
+        assert_eq!((p[2].code, p[2].imm), (JNE_IMM, BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB));
+        assert_eq!(target(&p, 2), p.len() - 2);
+        reads_only(
+            &p,
+            &[
+                SO_OP..SO_OP + 1,
+                SO_FAMILY..SO_FAMILY + 1,
+                SO_REMOTE_IP4..SO_REMOTE_IP4 + 1,
+                SO_REMOTE_IP6..SO_REMOTE_IP6 + 16,
+                SO_REMOTE_PORT..SO_LOCAL_PORT + 1,
+            ],
+        );
+        let calls: Vec<i32> = p.iter().filter(|i| i.code == CALL).map(|i| i.imm).collect();
+        assert_eq!(calls, [FN_GET_SOCKET_COOKIE, FN_KTIME_GET_NS, FN_MAP_UPDATE_ELEM, FN_MAP_LOOKUP]);
     }
 
     #[test]
@@ -664,21 +855,27 @@ mod tests {
         v[40..48].copy_from_slice(&5_000_000u64.to_ne_bytes());
         v[48..52].copy_from_slice(b"curl");
         let r = FlowRecord::parse(&v).unwrap();
-        assert_eq!((r.tgid, r.uid, r.protocol, r.cgroup, r.opened_ns), (4242, 1000, 6, Some(77), 5_000_000));
+        assert_eq!((r.tgid, r.uid, r.protocol, r.cgroup, r.opened_ns, r.inbound), (4242, 1000, 6, Some(77), 5_000_000, false));
         assert_eq!(r.remote, "93.184.216.34:443".parse().unwrap());
         assert_eq!(r.comm.as_deref(), Some("curl"));
-        // IPv4-mapped IPv6 reads as IPv4; no cgroup or comm reads as None.
+        // An accepted connection: IPv4-mapped IPv6 reads as IPv4.
         let mut m = [0u8; FLOW_SIZE as usize];
         m[8] = 10;
-        m[9] = 17;
+        m[9] = 6;
+        m[10..12].copy_from_slice(&51000u16.to_be_bytes());
+        m[12..14].copy_from_slice(&8080u16.to_ne_bytes());
+        m[14] = 1;
         m[26..28].copy_from_slice(&[0xff, 0xff]);
         m[28..32].copy_from_slice(&[1, 2, 3, 4]);
         let r = FlowRecord::parse(&m).unwrap();
-        assert_eq!(r.remote.ip(), "1.2.3.4".parse::<std::net::IpAddr>().unwrap());
-        assert_eq!((r.cgroup, r.comm), (None, None));
+        assert_eq!(r.remote, "1.2.3.4:51000".parse().unwrap());
+        assert_eq!((r.inbound, r.local_port, r.cgroup, r.comm), (true, 8080, None, None));
         m[8] = 3;
         assert_eq!(FlowRecord::parse(&m), None, "unknown family");
         assert_eq!(FlowRecord::parse(&m[..10]), None, "short");
+        let mut key = [0u8; FLOW_KEY_SIZE as usize];
+        key[..8].copy_from_slice(&99u64.to_ne_bytes());
+        assert_eq!(key_cookie(&key), 99);
     }
 
     #[test]

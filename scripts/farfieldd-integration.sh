@@ -167,39 +167,83 @@ print(f"unit: {d['collector']}; UDP socket :{port} sent exactly {mine[0]['bytes_
 PY
   wait "$sender" || true
 
-  # Short flow: a process connects, sends 5000 B, closes and exits, all
-  # between two samples. It must still appear, once, with its owner.
-  python3 - "$dir/lport" <<'PY' &
-import socket, sys
+  # Short flows: between two samples, a process connects, sends 5000 B,
+  # closes and exits; the listener's side of that connection closes too
+  # (an accepted, inbound flow); and a process sends unconnected UDP to two
+  # peers and exits. Each must appear once, with its owner.
+  python3 - "$dir/lport" "$dir/done" <<'PY' &
+import os, socket, sys, time
 l = socket.socket(); l.bind(("127.0.0.1", 0)); l.listen(1)
 open(sys.argv[1], "w").write(str(l.getsockname()[1]))
 c, _ = l.accept()
 while c.recv(65536): pass
+c.close()
+# Stay alive (the listener owns the accepted flow) until the samples are in.
+for _ in range(200):
+    if os.path.exists(sys.argv[2]): break
+    time.sleep(0.1)
 PY
   listener=$!
   for _ in $(seq 50); do [ -s "$dir/lport" ] && break; sleep 0.1; done
   lport=$(cat "$dir/lport")
-  snap "$dir/s2.json"   # a sample before the flow
+  snap "$dir/s2.json"   # a sample before the flows
   python3 -c "import socket; s = socket.create_connection(('127.0.0.1', $lport)); s.sendall(b'y' * 5000); s.close()" &
   short=$!
+  python3 -c "
+import socket
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.sendto(b'a' * 3000, ('127.0.0.1', 9))
+u.sendto(b'b' * 500, ('127.0.0.1', 10))
+u.close()" &
+  udpshort=$!
   wait "$short"
-  wait "$listener" || true
+  wait "$udpshort"
+  sleep 0.3
   snap "$dir/s3.json"
   snap "$dir/s4.json"
-  python3 - "$dir/s2.json" "$dir/s3.json" "$dir/s4.json" "$lport" "$short" <<'PY'
-import json, sys
-before, after, later = (json.load(open(p)) for p in sys.argv[1:4]); lport, pid = sys.argv[4], int(sys.argv[5])
-def flows(d): return [s for s in d["sockets"] if (s.get("remote") or "").endswith(":" + lport) and s["pid"] == pid]
-assert not flows(before), flows(before)
-got = flows(after)
+  touch "$dir/done"
+  wait "$listener" || true
+  sudo journalctl -u farfieldd --no-pager -o cat | grep "eBPF" || true
+  sudo journalctl -u farfieldd --no-pager -o cat | grep -q "without command names" && touch "$dir/nocomm"
+  python3 - "$dir/s2.json" "$dir/s3.json" "$dir/s4.json" "$lport" "$short" "$listener" "$udpshort" "$dir/nocomm" <<'PY'
+import json, os, sys
+before, after, later = (json.load(open(p)) for p in sys.argv[1:4])
+# Kernels that refuse bpf_get_current_comm in connect hooks: an exited
+# owner is named by its pid.
+comm = not os.path.exists(sys.argv[8])
+def exited_name(n, p): return n.startswith("python") if comm else n == f"pid {p}"
+lport = sys.argv[4]; pid, lpid, upid = (int(x) for x in sys.argv[5:8])
+def name(d, p): return next((x["name"] for x in d["processes"] if x["pid"] == p), None)
+
+def outbound(d): return [s for s in d["sockets"] if (s.get("remote") or "").endswith(":" + lport) and s["pid"] == pid]
+assert not outbound(before), outbound(before)
+got = outbound(after)
 assert len(got) == 1, got
 f = got[0]
 assert f["state_text"] == "closed" and f["proto"] == "tcp", f
 assert f["bytes_out"] >= 5000, f
-owner = [p for p in after["processes"] if p["pid"] == pid]
-assert owner and owner[0]["name"].startswith("python"), (owner, pid)
-assert not flows(later), ("reported twice", flows(later))
-print(f"short flow: pid {pid} ({owner[0]['name']}, exited) → 127.0.0.1:{lport}, {f['bytes_out']} B out, reported once")
+assert exited_name(name(after, pid) or "", pid), (name(after, pid), pid)
+assert not outbound(later), ("reported twice", outbound(later))
+print(f"short flow: pid {pid} ({name(after, pid)}, exited) → 127.0.0.1:{lport}, {f['bytes_out']} B out, reported once")
+
+def inbound(d): return [s for s in d["sockets"] if s["pid"] == lpid and s["local"].endswith(":" + lport) and s["state_text"] == "closed"]
+got = inbound(after)
+assert len(got) == 1, (got, [s for s in after["sockets"] if s["pid"] == lpid])
+f = got[0]
+assert f["bytes_in"] >= 5000, f
+assert not inbound(later), ("reported twice", inbound(later))
+print(f"accepted flow: owned by the listener, pid {lpid}, {f['remote']} → :{lport}, {f['bytes_in']} B in")
+
+def udp(d): return sorted((s for s in d["sockets"] if s["pid"] == upid and s["state_text"] == "closed"), key=lambda s: s["remote"])
+got = udp(after)
+assert [s["remote"] for s in got] == ["127.0.0.1:10", "127.0.0.1:9"], got
+# Neither peer is global, so the socket's bytes go to its first peer:
+# 3000 + 500 B of payload, + 28 B of headers each.
+assert sum(s["bytes_out"] for s in got) == 3528 + 528, got
+assert got[1]["bytes_out"] == 3528 + 528 and got[0]["bytes_out"] == 0, got
+assert exited_name(name(after, upid) or "", upid), (name(after, upid), upid)
+assert not udp(later), ("reported twice", udp(later))
+print(f"short UDP: pid {upid} ({name(after, upid)}, exited) → 2 peers, {3528 + 528} B out, reported once")
 PY
   sudo systemctl stop farfieldd
   echo "unit with eBPF: ok"

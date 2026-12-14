@@ -55,20 +55,29 @@ farfield doctor                         # mode: watch+farfieldd
   small eBPF programs to the root cgroup, as BPF links that go away when
   farfieldd stops, even if it crashes:
   - cgroup-skb counters add each packet's length to a counter per socket;
-  - `connect` (IPv4, IPv6) and UDP `sendmsg` hooks record, per socket, who
-    opened it (pid, uid, command name, cgroup), where to, and when.
+  - `connect` (IPv4, IPv6) and UDP `sendmsg`/`recvmsg` hooks record, per
+    socket and peer, who opened it (pid, uid, command name, cgroup), the
+    peer, and when; a sock_ops hook records TCP connections a local server
+    accepts, owned by the process listening on that port.
 
   Each sample reads the records before the socket tables, so a socket in
   the records but not in the tables closed in between. It is reported
-  once, with its bytes and owner, even if the process has already exited.
-  The programs read packet lengths, socket cookies and the destination of
+  once, one row per peer, with its bytes and owner, even if the process
+  has already exited. If its pid now names another process, the flow gets
+  a stand-in owner built from the record instead. Bytes aren't split by
+  peer: they go to the socket's first peer with a public address, so far
+  traffic can't hide behind a near first peer. The programs count their
+  inserts; if the record map overflowed and records were lost, that
+  sample says so and its verdicts get their `*` back.
+
+  The programs read packet lengths, socket cookies and the addresses of
   the call, never a byte of a packet (P3). Unit tests pin the context
-  fields and helpers they may use. They always allow the packet or call.
-  Counts are IP packet sizes since attachment. With it, Linux capture is
-  event-based and verdicts need no `*`. Two limits remain: an unconnected
-  UDP socket is attributed to its first destination, and connections
-  *accepted* by a local server pass no `connect` hook. Needs Linux 5.7 or
-  newer, cgroup v2, and CAP_BPF plus CAP_NET_ADMIN, which only the drop-in
+  fields and helpers each one may use. They always allow the packet or
+  call. Counts are IP packet sizes since attachment. With it, Linux
+  capture is event-based and verdicts need no `*`. Some kernels refuse
+  command names in these hooks; farfieldd logs that at start, and an
+  exited owner is then shown by pid and cgroup. Needs Linux 5.7 or newer,
+  cgroup v2, and CAP_BPF plus CAP_NET_ADMIN, which only the drop-in
   grants.
 - farfieldd keeps nothing: no history, no logs beyond refusals and errors in
   the journal.

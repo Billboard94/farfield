@@ -1,0 +1,64 @@
+# Release, step 3 of 3 (see release.yml). Dispatch it on the tag, once the
+# draft has the Linux packages and the signed macOS binary:
+#   gh workflow run seal.yml --ref v0.1.0
+# It checksums every asset, signs the checksums keyless with Sigstore
+# (SEC-6), fills in the Homebrew formula and writes the release notes. The
+# certificate names this workflow at the tag, which the notes' verify
+# command checks exactly.
+name: seal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  seal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the draft release
+      id-token: write # Sigstore keyless signing
+    steps:
+      - name: Dispatched on a version tag
+        run: |
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "dispatch with --ref vX.Y.Z, not $GITHUB_REF"; exit 1; }
+      - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@v3
+      - name: Checksums, signature, formula, notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          mkdir dist && cd dist
+          gh release download "$GITHUB_REF_NAME" --pattern 'farfield*'
+          rm -f SHA256SUMS* farfield.rb
+          ls -1
+          for want in "farfield-$v-macos-universal.tar.gz" "farfield-$v-linux-x86_64.tar.gz" "farfield-$v-linux-aarch64.tar.gz"; do
+            [ -f "$want" ] || { echo "missing $want"; exit 1; }
+          done
+          sha256sum farfield* > SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          mac_sha=$(grep "macos-universal.tar.gz" SHA256SUMS | cut -d' ' -f1)
+          sed -e "s/version \"[^\"]*\"/version \"$v\"/" -e "s/REPLACED_BY_RELEASE_WORKFLOW/$mac_sha/" ../contrib/homebrew/farfield.rb > farfield.rb
+          cat > ../notes.md <<EOF
+          farfield ${GITHUB_REF_NAME}
+
+          - **macOS**: universal binary, signed with Developer ID and notarised. Farfield Shield (silencing) ships separately.
+          - **Linux**: tarball, .deb, .rpm (x86_64, aarch64). Watch-only. farfieldd is installed but not enabled; see farfieldd.md.
+
+          Verify the downloads:
+
+          \`\`\`sh
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json \\
+            --certificate-identity 'https://github.com/${GITHUB_REPOSITORY}/.github/workflows/seal.yml@refs/tags/${GITHUB_REF_NAME}' \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+          \`\`\`
+
+          farfield makes no network connections itself. Observed, not guaranteed: see \`farfield doctor\`.
+          EOF
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS SHA256SUMS.sigstore.json farfield.rb --clobber
+          gh release edit "$GITHUB_REF_NAME" --notes-file ../notes.md

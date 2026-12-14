@@ -51,6 +51,11 @@ pub struct LinuxCollector {
     /// Cookies of recorded flows that sock_diag listed in the last sample:
     /// when they close, their bytes were already counted while sampled.
     seen_alive: HashSet<u64>,
+    /// Flow-record keys seen in the last sample, and how many distinct
+    /// records were ever seen: set against the programs' insert count,
+    /// they show records lost to eviction.
+    observed: HashSet<super::ebpf::FlowKey>,
+    observed_total: u64,
     /// Cgroup v2 id → path, for flows whose process exited.
     cgroup_paths: HashMap<u64, String>,
     cgroup_scan: Option<Instant>,
@@ -100,6 +105,8 @@ impl LinuxCollector {
             prev_gpu: HashMap::new(),
             ebpf: None,
             seen_alive: HashSet::new(),
+            observed: HashSet::new(),
+            observed_total: 0,
             cgroup_paths: HashMap::new(),
             cgroup_scan: None,
             udp_diag_ok: None,
@@ -107,13 +114,20 @@ impl LinuxCollector {
     }
 
     /// Attaches the eBPF counters and flow records (farfieldd `--ebpf`).
-    /// Returns why flows aren't recorded, when only the counters loaded.
-    pub fn enable_ebpf(&mut self) -> Result<Option<String>> {
+    /// Returns what is missing: no flow records (only the counters
+    /// loaded), or records without some fields on this kernel.
+    pub fn enable_ebpf(&mut self) -> Result<Vec<String>> {
         anyhow::ensure!(self.diag.is_some(), "sock_diag is unavailable, so sockets can't be matched to eBPF records");
         let e = super::ebpf::Ebpf::attach()?;
-        let problem = e.flows_problem.clone();
+        let mut notes = Vec::new();
+        if let Some(why) = &e.flows_problem {
+            notes.push(format!("eBPF counters on, but no flow records (short flows are missed): {why}"));
+        }
+        if let Some(what) = &e.flows_degraded {
+            notes.push(format!("eBPF flow records {what}"));
+        }
         self.ebpf = Some(e);
-        Ok(problem)
+        Ok(notes)
     }
 
     /// The cgroup path (as in `/proc/<pid>/cgroup`) of a cgroup v2 id: the
@@ -338,6 +352,7 @@ impl Collector for LinuxCollector {
         let full = self.depth == Depth::Full;
         // Flow records first, then the socket tables: a recorded socket
         // missing from the tables closed before they were read, not after.
+        let inserts_before = self.ebpf.as_ref().map_or(0, |e| e.inserts());
         let tracked = self.ebpf.as_ref().map(|e| e.flows()).unwrap_or_default();
         let tcp = self.tcp(&mut warnings);
         let udp = self.udp(&mut warnings);
@@ -390,10 +405,19 @@ impl Collector for LinuxCollector {
             });
         }
 
+        let mut stats: HashMap<Pid, (lp::Stat, Option<u32>)> = HashMap::new();
+        for &pid in &pids {
+            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+            let Some(st) = lp::parse_stat(&text) else { continue };
+            let uid = std::fs::read_to_string(format!("/proc/{pid}/status")).ok().and_then(|s| lp::parse_status_uid(&s));
+            stats.insert(pid, (st, uid));
+        }
+
         // Flows that opened and closed between two samples (F-OBS-5),
-        // reported once with their eBPF byte counts. TIME_WAIT and orphaned
-        // sockets (inode 0) count as closed.
-        let mut short: Vec<(Pid, super::ebpf::FlowRecord, Millis)> = Vec::new();
+        // reported once, one row per peer, with the socket's eBPF byte
+        // counts. TIME_WAIT and orphaned sockets (inode 0) count as closed.
+        let mut short: Vec<ShortOwner> = Vec::new();
+        let mut lost_records = false;
         if let Some(e) = self.ebpf.as_ref().filter(|e| e.tracks_flows()) {
             let open: HashSet<u64> = tcp
                 .iter()
@@ -402,50 +426,105 @@ impl Collector for LinuxCollector {
                 .filter(|&(inode, cookie)| inode != 0 && cookie != 0)
                 .map(|(_, c)| c)
                 .collect();
+            // Records lost to eviction: inserts the programs counted (read
+            // before the records) that never showed up in a sample.
+            self.observed_total += tracked.iter().filter(|(k, _)| !self.observed.contains(k)).count() as u64;
+            if inserts_before > self.observed_total {
+                lost_records = true;
+                warnings.push(format!(
+                    "{} eBPF flow records were lost (too many sockets at once); this sample may miss flows",
+                    inserts_before - self.observed_total
+                ));
+                self.observed_total = inserts_before;
+            }
+            self.observed = tracked.iter().map(|(k, _)| *k).collect();
+
+            // Who listens where, for connections a local server accepted;
+            // a port with several listening processes has no single owner.
+            let mut listeners: HashMap<u16, Option<Pid>> = HashMap::new();
+            for s in sockets.iter().filter(|s| s.state == SockState::Listen && s.proto == Proto::Tcp) {
+                let slot = listeners.entry(s.local.port()).or_insert(Some(s.pid));
+                if *slot != Some(s.pid) {
+                    *slot = None;
+                }
+            }
             let mono_now = monotonic_ns();
+            let mut by_socket: HashMap<u64, Vec<(super::ebpf::FlowKey, super::ebpf::FlowRecord)>> = HashMap::new();
+            for (k, r) in tracked {
+                by_socket.entry(super::ebpf::key_cookie(&k)).or_default().push((k, r));
+            }
             let mut seen = HashSet::new();
-            for (cookie, r) in tracked {
+            for (cookie, mut records) in by_socket {
                 if open.contains(&cookie) {
                     seen.insert(cookie);
                     continue;
                 }
-                e.forget(cookie);
+                for (k, _) in &records {
+                    e.forget(k);
+                    self.observed.remove(k);
+                }
                 if self.seen_alive.contains(&cookie) {
                     continue;
                 }
-                let (bytes_in, bytes_out) = e.get(cookie).unwrap_or((0, 0));
-                let proto = match r.protocol {
-                    lp::IPPROTO_TCP => Proto::Tcp,
-                    _ if r.remote.port() == 443 => Proto::Quic,
-                    _ => Proto::Udp,
+                records.sort_by_key(|(_, r)| r.opened_ns);
+                let first = records[0].1.clone();
+                let opened = at.saturating_sub(mono_now.saturating_sub(first.opened_ns) / 1_000_000);
+                // The owner: the recorded process if that pid still names it
+                // (same uid, started before the flow), the listener for an
+                // accepted connection, else a stand-in built from the record.
+                let same = |pid: Pid, check_uid: bool| -> bool {
+                    stats.get(&pid).is_some_and(|(st, uid)| {
+                        let start = self.boot_ms + st.start_ticks * 1000 / self.clk_tck;
+                        // The boot time has 1 s resolution: allow 2 s.
+                        start <= opened + 2_000 && (!check_uid || uid.is_none_or(|u| u == first.uid))
+                    })
                 };
-                let unspecified: std::net::IpAddr =
-                    if r.remote.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
-                let pid = r.tgid as Pid;
-                sockets.push(SocketRecord {
-                    pid,
-                    proto,
-                    local: SocketAddr::new(unspecified, 0),
-                    remote: Some(r.remote),
-                    state: SockState::Other,
-                    state_text: "closed".into(),
-                    bytes_in: Some(bytes_in),
-                    bytes_out: Some(bytes_out),
-                    key: Some(SHORT_FLOW_KEY | (cookie & (SHORT_FLOW_KEY - 1))),
+                let owner = if first.inbound {
+                    listeners.get(&first.local_port).copied().flatten().filter(|&p| same(p, false))
+                } else {
+                    Some(first.tgid as Pid).filter(|&p| p != 0 && same(p, true))
+                };
+                // A stand-in keeps the recorded pid when no live process has
+                // it, and gets one outside the kernel's range when it was reused.
+                let recorded = first.tgid as Pid;
+                let pid = owner.unwrap_or(if !first.inbound && recorded != 0 && !stats.contains_key(&recorded) {
+                    recorded
+                } else {
+                    STANDIN_PID | (cookie as Pid & (STANDIN_PID - 1))
                 });
-                let opened = at.saturating_sub(mono_now.saturating_sub(r.opened_ns) / 1_000_000);
-                short.push((pid, r, opened));
+                // A socket's bytes aren't split by peer: they go to its first
+                // peer with a global address (else its first), so far traffic
+                // can't hide behind a near first peer.
+                let (bytes_in, bytes_out) = e.get(cookie).unwrap_or((0, 0));
+                let carrier = records.iter().position(|(_, r)| looks_global(r.remote.ip())).unwrap_or(0);
+                for (i, (_, r)) in records.iter().enumerate() {
+                    let proto = match r.protocol {
+                        lp::IPPROTO_TCP => Proto::Tcp,
+                        _ if r.remote.port() == 443 => Proto::Quic,
+                        _ => Proto::Udp,
+                    };
+                    let unspecified: std::net::IpAddr =
+                        if r.remote.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+                    let (bin, bout) = if i == carrier { (bytes_in, bytes_out) } else { (0, 0) };
+                    sockets.push(SocketRecord {
+                        pid,
+                        proto,
+                        local: SocketAddr::new(unspecified, if r.inbound { r.local_port } else { 0 }),
+                        remote: Some(r.remote),
+                        state: SockState::Other,
+                        state_text: "closed".into(),
+                        bytes_in: Some(bin),
+                        bytes_out: Some(bout),
+                        key: Some(short_flow_key(cookie, i)),
+                    });
+                }
+                if owner.is_none() {
+                    short.push(ShortOwner { pid, record: first, opened });
+                }
             }
             self.seen_alive = seen;
         }
 
-        let mut stats: HashMap<Pid, (lp::Stat, Option<u32>)> = HashMap::new();
-        for &pid in &pids {
-            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-            let Some(st) = lp::parse_stat(&text) else { continue };
-            let uid = std::fs::read_to_string(format!("/proc/{pid}/status")).ok().and_then(|s| lp::parse_status_uid(&s));
-            stats.insert(pid, (st, uid));
-        }
         let with_sockets: HashSet<Pid> = sockets.iter().map(|s| s.pid).collect();
         let wanted: HashSet<Pid> = if full {
             stats.keys().copied().collect()
@@ -522,11 +601,12 @@ impl Collector for LinuxCollector {
             });
         }
 
-        // The owners of short flows that exited before this sample: what the
-        // flow record knows (command name, uid, cgroup) stands in.
+        // Short flows whose owner exited, or whose pid now names another
+        // process: what the flow record knows (command name, uid, cgroup)
+        // stands in.
         let mut added = HashSet::new();
-        for (pid, r, opened) in short {
-            if stats.contains_key(&pid) || !added.insert(pid) {
+        for ShortOwner { pid, record: r, opened } in short {
+            if !added.insert(pid) {
                 continue;
             }
             let cg = r.cgroup.and_then(|id| self.cgroup_path(id)).unwrap_or_default();
@@ -534,9 +614,9 @@ impl Collector for LinuxCollector {
             processes.push(ProcessRecord {
                 pid,
                 ppid: 0,
-                name: r.comm.clone().unwrap_or_else(|| format!("pid {pid}")),
+                name: r.comm.clone().unwrap_or_else(|| if r.inbound { format!("inbound :{}", r.local_port) } else { format!("pid {}", r.tgid) }),
                 exe: None,
-                uid: Some(r.uid),
+                uid: (!r.inbound).then_some(r.uid),
                 start: opened,
                 cpu_ns: None,
                 group: GroupHint { sandbox_app, unit, system_unit, ..Default::default() },
@@ -563,7 +643,7 @@ impl Collector for LinuxCollector {
             blocked: Vec::new(),
             ane_busy: None,
             hostnames: Vec::new(),
-            every_flow: self.every_flow(),
+            every_flow: self.every_flow() && !lost_records,
             warnings,
         })
     }
@@ -600,6 +680,43 @@ impl Collector for LinuxCollector {
 /// Short-flow socket keys live apart from inodes (and from the event
 /// merger's synthetic keys, bit 63).
 const SHORT_FLOW_KEY: u64 = 1 << 62;
+
+/// One short flow's socket key: the cookie's low 40 bits and the peer's
+/// index under the marker bit.
+fn short_flow_key(cookie: u64, peer: usize) -> u64 {
+    SHORT_FLOW_KEY | ((cookie & 0xff_ffff_ffff) << 8) | (peer as u64 & 0xff)
+}
+
+/// Stand-in owners of short flows get pids from here up: Linux pids stay
+/// below 2^22.
+const STANDIN_PID: Pid = 1 << 30;
+
+struct ShortOwner {
+    pid: Pid,
+    record: super::ebpf::FlowRecord,
+    opened: Millis,
+}
+
+/// A globally routed address (not loopback, private, link-local, CGNAT,
+/// ULA, multicast, broadcast or unspecified).
+fn looks_global(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_multicast()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || (o[0] == 100 && (64..128).contains(&o[1])))
+        }
+        std::net::IpAddr::V6(v) => {
+            let s = v.segments();
+            !(v.is_loopback() || v.is_multicast() || v.is_unspecified() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
 
 fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };

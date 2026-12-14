@@ -1,5 +1,5 @@
 # Homebrew formula for a nearfield tap (`brew tap nearfield-hq/tap`).
-# The release workflow fills in `version`, `url` and `sha256` for each tag.
+# seal.yml fills in `version` and `sha256` for each tag.
 class Farfield < Formula
   desc "Shows which services talk to the internet, and lets you silence them"
   homepage "https://nearfield-hq.de/farfield"

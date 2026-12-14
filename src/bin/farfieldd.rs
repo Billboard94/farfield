@@ -38,8 +38,7 @@ fn run() -> anyhow::Result<()> {
     if opts.ebpf {
         // Optional: without it farfieldd still serves everything else.
         match collector.enable_ebpf() {
-            Ok(None) => {}
-            Ok(Some(why)) => eprintln!("farfieldd: eBPF counters on, but no flow records (short flows are missed): {why}"),
+            Ok(notes) => notes.iter().for_each(|n| eprintln!("farfieldd: {n}")),
             Err(e) => eprintln!("farfieldd: no eBPF (UDP bytes and short flows are missed): {e:#}"),
         }
     }
