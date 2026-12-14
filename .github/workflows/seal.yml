@@ -1,19 +1,23 @@
-# Release, step 3 of 3 (see release.yml). Dispatch it on the tag, once the
-# draft has the Linux packages and the signed macOS tarball:
-#   gh workflow run seal.yml --ref v0.1.0
+# Release, step 3 of 3 (see release.yml). Dispatch it from main, naming
+# the tag, once the draft has the Linux packages and the macOS tarball:
+#   gh workflow run seal.yml -f tag=v0.1.0
 # Before it signs anything it checks that the release is still a draft,
 # that it holds exactly the expected assets, that every Linux asset was
 # built by release.yml at this tag (build provenance), and that the macOS
 # binary is signed by the expected Developer ID team and notarised. Then it
 # checksums the assets, signs the checksums keyless with Sigstore (SEC-6),
 # fills in the Homebrew formula and writes the release notes. The
-# certificate names this workflow at the tag, which the notes' verify
-# command checks exactly. The `release` environment can require a
+# certificate names this workflow on main, which the notes' verify command
+# checks exactly. The `release` environment can require a
 # reviewer (repository settings > Environments).
 name: seal
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: The release tag to seal (vX.Y.Z)
+        required: true
 
 permissions:
   contents: read
@@ -31,16 +35,20 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TEAM_ID: 2363CD2MP7
+      TAG: ${{ inputs.tag }}
     steps:
-      - name: Dispatched on a version tag, for a draft
+      - name: Dispatched from main, for a draft version tag
         run: |
-          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "dispatch with --ref vX.Y.Z, not $GITHUB_REF"; exit 1; }
-          [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ] || { echo "$GITHUB_REF_NAME is not a draft release"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "dispatch from main (the signing identity names it), not $GITHUB_REF"; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not a version tag: $TAG"; exit 1; }
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ] || { echo "$TAG is not a draft release"; exit 1; }
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
       - uses: sigstore/cosign-installer@v3
       - name: Fetch exactly the expected assets
         run: |
-          v="${GITHUB_REF_NAME#v}"
+          v="${TAG#v}"
           linux=(
             "farfield-$v-linux-x86_64.tar.gz" "farfield-$v-linux-aarch64.tar.gz"
             "farfield_${v}-1_amd64.deb" "farfield_${v}-1_arm64.deb"
@@ -48,11 +56,11 @@ jobs:
           )
           mac="farfield-$v-macos-universal.tar.gz"
           # Earlier seal outputs are replaced; anything else is refused.
-          have=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -vxE 'SHA256SUMS|SHA256SUMS\.sigstore\.json|farfield\.rb' | sort)
+          have=$(gh release view "$TAG" --json assets --jq '.assets[].name' | grep -vxE 'SHA256SUMS|SHA256SUMS\.sigstore\.json|farfield\.rb' | sort)
           want=$(printf '%s\n' "${linux[@]}" "$mac" | sort)
           [ "$have" = "$want" ] || { echo "assets differ from the expected set:"; diff <(echo "$want") <(echo "$have"); exit 1; }
           mkdir dist
-          for f in "${linux[@]}" "$mac"; do gh release download "$GITHUB_REF_NAME" --pattern "$f" --dir dist; done
+          for f in "${linux[@]}" "$mac"; do gh release download "$TAG" --pattern "$f" --dir dist; done
           printf '%s\n' "${linux[@]}" > linux.txt
           echo "$mac" > mac.txt
       - name: Linux assets were built by release.yml at this tag
@@ -60,7 +68,7 @@ jobs:
           while read -r f; do
             gh attestation verify "dist/$f" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-ref "$GITHUB_REF" >/dev/null
+              --source-ref "refs/tags/$TAG" >/dev/null
             echo "provenance ok: $f"
           done < linux.txt
       - name: The macOS binary is signed by the team and notarised
@@ -71,12 +79,13 @@ jobs:
           codesign --verify --strict --verbose=2 "$bin"
           codesign -dv "$bin" 2>&1 | grep -qx "TeamIdentifier=$TEAM_ID" || { codesign -dv "$bin"; echo "not signed by team $TEAM_ID"; exit 1; }
           codesign -dv "$bin" 2>&1 | grep -q "Runtime Version" || { echo "no hardened runtime"; exit 1; }
-          spctl --assess --type execute -vv "$bin" 2>&1 | tee spctl.txt
+          # A bare executable is assessed as a file, not as an app.
+          spctl --assess --type open --context context:primary-signature -vv "$bin" 2>&1 | tee spctl.txt
           grep -q "source=Notarized Developer ID" spctl.txt || { echo "not notarised"; exit 1; }
-          "$bin" --version | grep -qx "farfield ${GITHUB_REF_NAME#v}" || { echo "wrong version"; exit 1; }
+          "$bin" --version | grep -qx "farfield ${TAG#v}" || { echo "wrong version"; exit 1; }
       - name: Checksums, signature, formula, notes
         run: |
-          v="${GITHUB_REF_NAME#v}"
+          v="${TAG#v}"
           cd dist
           shasum -a 256 $(cat ../linux.txt ../mac.txt) > SHA256SUMS
           cat SHA256SUMS
@@ -85,7 +94,7 @@ jobs:
           sed -e "s/version \"[^\"]*\"/version \"$v\"/" -e "s/REPLACED_BY_RELEASE_WORKFLOW/$mac_sha/" ../contrib/homebrew/farfield.rb > farfield.rb
           grep -q "$mac_sha" farfield.rb
           cat > ../notes.md <<NOTES
-          farfield ${GITHUB_REF_NAME}
+          farfield ${TAG}
 
           - **macOS**: universal binary, signed with Developer ID and notarised. Farfield Shield (silencing) ships separately.
           - **Linux**: tarball, .deb, .rpm (x86_64, aarch64). Watch-only. farfieldd is installed but not enabled; see farfieldd.md.
@@ -94,7 +103,7 @@ jobs:
 
           \`\`\`sh
           cosign verify-blob --bundle SHA256SUMS.sigstore.json \\
-            --certificate-identity 'https://github.com/${GITHUB_REPOSITORY}/.github/workflows/seal.yml@refs/tags/${GITHUB_REF_NAME}' \\
+            --certificate-identity 'https://github.com/${GITHUB_REPOSITORY}/.github/workflows/seal.yml@refs/heads/main' \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
           sha256sum -c --ignore-missing SHA256SUMS
           \`\`\`
@@ -103,5 +112,5 @@ jobs:
 
           farfield makes no network connections itself. Observed, not guaranteed: see \`farfield doctor\`.
           NOTES
-          gh release upload "$GITHUB_REF_NAME" SHA256SUMS SHA256SUMS.sigstore.json farfield.rb --clobber
-          gh release edit "$GITHUB_REF_NAME" --notes-file ../notes.md
+          gh release upload "$TAG" SHA256SUMS SHA256SUMS.sigstore.json farfield.rb --clobber
+          gh release edit "$TAG" --notes-file ../notes.md

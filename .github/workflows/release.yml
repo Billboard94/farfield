@@ -4,7 +4,7 @@
 #   2. scripts/release-macos.sh, on the maintainer's Mac: the universal macOS
 #      binary, signed with the Developer ID and notarised, added to the draft.
 #      (Like Meditor: the signing key never leaves that Mac's keychain.)
-#   3. seal.yml, dispatched on the tag: checksums of every asset, signed
+#   3. seal.yml, dispatched from main for the tag: checksums of every asset, signed
 #      keyless with Sigstore (SEC-6), and the Homebrew formula.
 # A person then checks the draft and publishes it.
 name: release

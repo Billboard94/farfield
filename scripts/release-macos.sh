@@ -63,4 +63,4 @@ tar -czf "$work/$root.tar.gz" -C "$work" "$root"
 "$work/$root/bin/farfield" --version
 
 gh release upload "$tag" -R "$repo" "$work/$root.tar.gz" --clobber
-echo "Added $root.tar.gz to the $tag draft. Next: gh workflow run seal.yml -R $repo --ref $tag"
+echo "Added $root.tar.gz to the $tag draft. Next: gh workflow run seal.yml -R $repo -f tag=$tag"

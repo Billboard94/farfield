@@ -106,7 +106,7 @@ A release is a draft until a person checks and publishes it. Three steps:
    builds the universal macOS binary, signs it with the Developer ID,
    notarises it and adds it to the draft. The signing key never leaves
    that keychain.
-3. `gh workflow run seal.yml --ref vX.Y.Z` first checks the draft: exactly
+3. `gh workflow run seal.yml -f tag=vX.Y.Z` first checks the draft: exactly
    the expected assets, build provenance from `release.yml` for every
    Linux one, and a notarised macOS binary signed by the Developer ID team.
    Then it writes `SHA256SUMS`, signs it keyless with Sigstore (SEC-6), and
