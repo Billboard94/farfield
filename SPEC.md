@@ -240,7 +240,7 @@ trait Collector {
 
 | Platform | v1 collector | Privilege | Notes |
 |---|---|---|---|
-| macOS | `libproc` (`proc_listpids`, `proc_pidinfo` with `PROC_PIDFDSOCKETINFO`) for socket → PID; `nettop -P -L 0 -s 1 -x -J bytes_in,bytes_out` streamed as CSV for per-process bytes | none for own processes; the helper sees root-owned ones | `nettop` output parsing is a known brittleness. It is isolated in one module and covered by fixtures. Once the Shield extension (§10.4) is installed it also reports per-flow events, which fills the short-flow gap. |
+| macOS | `libproc` (`proc_listpids`, `proc_pidinfo` with `PROC_PIDFDSOCKETINFO`) for socket → PID; `nettop -L 1 -x -n -J state,bytes_in,bytes_out` run once per interval, as CSV, for per-flow bytes (a long-running `nettop -L 0` spins at ~140 % CPU on macOS 26; one sample costs ~10 ms) | none for own processes; the helper sees root-owned ones | `nettop` output parsing is a known brittleness. It is isolated in one module and covered by fixtures. Once the Shield extension (§10.4) is installed it also reports per-flow events, which fills the short-flow gap. |
 | Linux | netlink `sock_diag` (`INET_DIAG` with `tcp_info` → `bytes_acked`, `bytes_received`) for TCP; `/proc/net/udp{,6}` for UDP; `/proc/<pid>/fd` inode mapping for attribution | unprivileged: own processes only; `farfieldd` (§10.3) for all | UDP has no per-socket byte counters in v1: UDP rows show flows without rates. M4 adds an optional eBPF backend (cgroup skb counters) for exact UDP and QUIC bytes. |
 
 ### 6.3 Code identity
