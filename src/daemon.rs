@@ -176,7 +176,11 @@ impl Daemon {
         {
             let mut r = self.rules.lock().unwrap_or_else(|e| e.into_inner());
             *r = Rules { set, enforcer: Some(enforcer), file, boot, sync_logged: None };
-            r.save()?;
+            // As in `change`: an unwritable state dir must not stop the
+            // enforcing (a crash loop would silence nothing).
+            if let Err(e) = r.save() {
+                log(&format!("the rules are enforced but not saved: {e:#}"));
+            }
         }
         Ok(self)
     }
@@ -675,6 +679,15 @@ mod tests {
         let broken = Fake::default();
         broken.fail.store(true, Ordering::SeqCst);
         assert!(Daemon::new(Box::new(FixtureCollector::new(vec![frame(1)])), Auth::Uid(me())).with_enforcer(Box::new(broken), Some(file), "b".into()).is_err());
+        // One that can't save them still enforces them, as a change at
+        // runtime does: a crash loop would enforce nothing.
+        let unwritable = state.path().join("missing/rules.json");
+        let d = Daemon::new(Box::new(FixtureCollector::new(vec![frame(1)])), Auth::Uid(me())).with_enforcer(
+            Box::new(Fake::default()),
+            Some(unwritable),
+            "b".into(),
+        );
+        assert!(d.unwrap().silencing());
     }
 
     #[test]

@@ -59,6 +59,9 @@ enum Destroy {
     Unsupported(String),
 }
 
+/// The most sockets one sync closes (see [`Inner::destroy_all`]).
+const MAX_DESTROY_PER_SYNC: usize = 256;
+
 struct Inner {
     guard: Guard,
     rules: RuleSet,
@@ -72,6 +75,9 @@ struct Inner {
     written: Written,
     diag: Option<Diag>,
     destroy: Destroy,
+    /// Where the next sync starts closing sockets, so a capped batch
+    /// rotates instead of retrying the same ones.
+    destroy_from: usize,
     /// Why there are no process events, if there aren't.
     no_events: Option<String>,
     last_rescan: Option<Instant>,
@@ -110,6 +116,7 @@ impl LinuxEnforcer {
             written: Written::default(),
             diag: Diag::open().ok(),
             destroy: Destroy::Untried,
+            destroy_from: 0,
             no_events,
             last_rescan: None,
             lost: false,
@@ -368,7 +375,13 @@ impl Inner {
             return;
         }
         let Some(diag) = self.diag.as_mut() else { return };
-        for s in socks {
+        // Each close is a blocking netlink round-trip under the rules lock:
+        // close at most a batch per sync, rotating, and let the next sync's
+        // rescan take the rest (the guard drops their packets meanwhile).
+        let n = socks.len().min(MAX_DESTROY_PER_SYNC);
+        let from = if socks.is_empty() { 0 } else { self.destroy_from % socks.len() };
+        self.destroy_from = from + n;
+        for s in socks.iter().cycle().skip(from).take(n) {
             match diag.destroy(s.protocol, s.local, s.remote, s.cookie) {
                 Ok(()) => self.destroy = Destroy::Works,
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP) | Some(libc::EPROTONOSUPPORT)) => {
