@@ -35,10 +35,12 @@ fn run() -> anyhow::Result<()> {
     };
     let catalogue = Catalogue::load(&paths.user_catalogue())?;
     let mut collector = LinuxCollector::new(Depth::Full, 1000, &paths, &catalogue)?;
-    if opts.udp_bytes {
+    if opts.ebpf {
         // Optional: without it farfieldd still serves everything else.
-        if let Err(e) = collector.count_udp_bytes() {
-            eprintln!("farfieldd: no UDP byte counters: {e:#}");
+        match collector.enable_ebpf() {
+            Ok(None) => {}
+            Ok(Some(why)) => eprintln!("farfieldd: eBPF counters on, but no flow records (short flows are missed): {why}"),
+            Err(e) => eprintln!("farfieldd: no eBPF (UDP bytes and short flows are missed): {e:#}"),
         }
     }
     let monitor = resolved::ResolvedMonitor::start(resolved::MONITOR_SOCKET.into());

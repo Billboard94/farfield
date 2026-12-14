@@ -242,6 +242,11 @@ impl App {
             }
         }
         self.session_silences.retain(|_, u| u.is_none_or(|u| u > snap.at));
+        // Event-based when the Shield streams events, or the sample itself
+        // says it holds every flow (farfieldd with eBPF). Per sample, so a
+        // fallback to sampling shows at once.
+        let events = self.helper.as_ref().is_some_and(|h| h.can(&Cap::Events));
+        self.capture = if events || snap.every_flow { CaptureMode::EventBased } else { CaptureMode::Sampled { interval_ms: self.cfg.interval_ms } };
         let ctx = Ctx {
             cfg: &self.cfg,
             policy: &self.policy,
@@ -637,6 +642,19 @@ mod tests {
             "session": session, "last_signal": null, "last_verdict": null, "last_download": null
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn capture_follows_each_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::load_opts(Paths::for_root(dir.path()), false).unwrap();
+        app.helper = None;
+        let at = crate::collector::probe::now_ms();
+        app.ingest(&Snapshot { at, every_flow: true, ..Snapshot::default() });
+        assert_eq!(app.capture, CaptureMode::EventBased, "farfieldd with eBPF");
+        // farfieldd went away: the local collector samples again.
+        app.ingest(&Snapshot { at: at + 1000, ..Snapshot::default() });
+        assert!(matches!(app.capture, CaptureMode::Sampled { .. }));
     }
 
     #[test]

@@ -112,15 +112,15 @@ else
   echo "passive DNS: skipped (no systemd-resolved)"
 fi
 
-# The packaged unit itself, with the udp-bytes drop-in, under systemd: the
-# sandbox must still allow sock_diag (modules), the resolver monitor, eBPF
-# counters and the group-gated socket.
+# The packaged unit itself, with the eBPF drop-in, under systemd: the
+# sandbox must still allow sock_diag (modules), the resolver monitor, the
+# eBPF programs and the group-gated socket.
 if [ -d /run/systemd/system ]; then
   sudo pkill -f "farfieldd --socket $sock" || true
   real=$(realpath "$bin/farfieldd")
   sudo install -d /run/systemd/system/farfieldd.service.d
   sed "s|/usr/bin/farfieldd|$real|" contrib/systemd/farfieldd.service | sudo tee /run/systemd/system/farfieldd.service >/dev/null
-  sed "s|/usr/bin/farfieldd|$real|" contrib/systemd/farfieldd-udp-bytes.conf | sudo tee /run/systemd/system/farfieldd.service.d/udp-bytes.conf >/dev/null
+  sed "s|/usr/bin/farfieldd|$real|" contrib/systemd/farfieldd-ebpf.conf | sudo tee /run/systemd/system/farfieldd.service.d/ebpf.conf >/dev/null
   sudo systemctl daemon-reload
   sudo systemctl start farfieldd
   usock=/run/farfield/farfieldd.sock
@@ -128,11 +128,20 @@ if [ -d /run/systemd/system ]; then
   sudo journalctl -u farfieldd --no-pager -o cat | tail -5
   [ -S "$usock" ] || { echo "the unit did not start"; exit 1; }
 
-  # 64 datagrams of 1000 B to the discard port on loopback, from a member.
+  # A member's view: one snapshot, as JSON, into a file.
+  cat >"$dir/snap.py" <<'PY'
+import json, socket, sys
+c = socket.socket(socket.AF_UNIX); c.connect(sys.argv[1]); c.settimeout(10)
+c.sendall(b'{"v":1,"op":"snapshot"}\n')
+open(sys.argv[2], "w").write(c.makefile("rb").readline().decode())
+PY
+  snap() { sleep 1.2; sg farfield -c "python3 '$dir/snap.py' '$usock' '$1'"; }
+
+  # UDP bytes: 64 datagrams of 1000 B to the discard port on loopback.
+  # Unconnected: on a connected socket the discard port's ICMP "port
+  # unreachable" fails every other send() before it transmits.
   python3 - "$dir/udp" <<'PY' &
 import socket, sys, time
-# Unconnected: on a connected socket the ICMP "port unreachable" from the
-# discard port fails every other send() before it transmits.
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("127.0.0.1", 0))
 for _ in range(64):
@@ -142,27 +151,58 @@ time.sleep(6)
 PY
   sender=$!
   for _ in $(seq 50); do [ -s "$dir/udp" ] && break; sleep 0.1; done
-  port=$(cat "$dir/udp")
-  sleep 1.5
-  sg farfield -c "python3 - '$usock' '$port'" <<'PY'
-import json, socket, sys
-sock, port = sys.argv[1], sys.argv[2]
-c = socket.socket(socket.AF_UNIX); c.connect(sock); c.settimeout(10)
-c.sendall(b'{"v":1,"op":"snapshot"}\n')
-d = json.loads(c.makefile("rb").readline())
+  snap "$dir/s1.json"
+  python3 - "$dir/s1.json" "$(cat "$dir/udp")" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); port = sys.argv[2]
 caps = d["capabilities"]
-for k in ("all_users", "tcp_bytes", "udp_bytes", "passive_dns"):
+for k in ("all_users", "tcp_bytes", "udp_bytes", "short_flows", "passive_dns"):
     assert caps[k], (k, caps, d.get("collector"), d.get("warnings"))
+assert d.get("every_flow"), ("every_flow", d.get("warnings"))
 mine = [s for s in d["sockets"] if s["local"].endswith(":" + port) and s["proto"] in ("udp", "quic")]
 assert mine, ("no UDP socket on port", port)
-out = mine[0]["bytes_out"]
 # 64 datagrams of 1000 B payload + 8 B UDP + 20 B IPv4 header.
-assert out == 64 * 1028, mine[0]
-print(f"unit: {d['collector']}; UDP socket :{port} sent exactly {out} B (64 x 1028 B IP packets)")
+assert mine[0]["bytes_out"] == 64 * 1028, mine[0]
+print(f"unit: {d['collector']}; UDP socket :{port} sent exactly {mine[0]['bytes_out']} B (64 x 1028 B IP packets)")
 PY
   wait "$sender" || true
+
+  # Short flow: a process connects, sends 5000 B, closes and exits, all
+  # between two samples. It must still appear, once, with its owner.
+  python3 - "$dir/lport" <<'PY' &
+import socket, sys
+l = socket.socket(); l.bind(("127.0.0.1", 0)); l.listen(1)
+open(sys.argv[1], "w").write(str(l.getsockname()[1]))
+c, _ = l.accept()
+while c.recv(65536): pass
+PY
+  listener=$!
+  for _ in $(seq 50); do [ -s "$dir/lport" ] && break; sleep 0.1; done
+  lport=$(cat "$dir/lport")
+  snap "$dir/s2.json"   # a sample before the flow
+  python3 -c "import socket; s = socket.create_connection(('127.0.0.1', $lport)); s.sendall(b'y' * 5000); s.close()" &
+  short=$!
+  wait "$short"
+  wait "$listener" || true
+  snap "$dir/s3.json"
+  snap "$dir/s4.json"
+  python3 - "$dir/s2.json" "$dir/s3.json" "$dir/s4.json" "$lport" "$short" <<'PY'
+import json, sys
+before, after, later = (json.load(open(p)) for p in sys.argv[1:4]); lport, pid = sys.argv[4], int(sys.argv[5])
+def flows(d): return [s for s in d["sockets"] if (s.get("remote") or "").endswith(":" + lport) and s["pid"] == pid]
+assert not flows(before), flows(before)
+got = flows(after)
+assert len(got) == 1, got
+f = got[0]
+assert f["state_text"] == "closed" and f["proto"] == "tcp", f
+assert f["bytes_out"] >= 5000, f
+owner = [p for p in after["processes"] if p["pid"] == pid]
+assert owner and owner[0]["name"].startswith("python"), (owner, pid)
+assert not flows(later), ("reported twice", flows(later))
+print(f"short flow: pid {pid} ({owner[0]['name']}, exited) → 127.0.0.1:{lport}, {f['bytes_out']} B out, reported once")
+PY
   sudo systemctl stop farfieldd
-  echo "unit with udp-bytes: ok"
+  echo "unit with eBPF: ok"
 else
   echo "unit run: skipped (no systemd)"
 fi

@@ -10,7 +10,9 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Shows which services on your computer talk to the internet, and lets you silence them. keep it near."
-repository = "https://github.com/nearfield-hq/farfield"
+repository = "https://github.com/Billboard94/farfield"
+homepage = "https://nearfield-hq.de/farfield"
+authors = ["Valmir Ganiu <v.ganiu@gmail.com>"]
 readme = "README.md"
 keywords = ["network", "privacy", "tui", "firewall", "monitor"]
 categories = ["command-line-utilities", "network-programming"]
@@ -57,8 +59,7 @@ panic = "abort"
 
 # `cargo deb` (cargo-deb). The release workflow builds asn.bin first.
 [package.metadata.deb]
-# TODO before the first release: a real contact address.
-maintainer = "Nearfield"
+maintainer = "Valmir Ganiu <v.ganiu@gmail.com>"
 section = "net"
 priority = "optional"
 depends = "$auto"
@@ -74,7 +75,7 @@ assets = [
     ["target/asn/asn.bin", "usr/share/farfield/asn.bin", "644"],
     ["contrib/systemd/farfieldd.service", "usr/lib/systemd/system/farfieldd.service", "644"],
     ["contrib/systemd/farfield.sysusers", "usr/lib/sysusers.d/farfield.conf", "644"],
-    ["contrib/systemd/farfieldd-udp-bytes.conf", "usr/share/doc/farfield/farfieldd-udp-bytes.conf", "644"],
+    ["contrib/systemd/farfieldd-ebpf.conf", "usr/share/doc/farfield/farfieldd-ebpf.conf", "644"],
     ["README.md", "usr/share/doc/farfield/README.md", "644"],
     ["docs/farfieldd.md", "usr/share/doc/farfield/farfieldd.md", "644"],
 ]
@@ -91,7 +92,7 @@ assets = [
     { source = "target/asn/asn.bin", dest = "/usr/share/farfield/asn.bin", mode = "644" },
     { source = "contrib/systemd/farfieldd.service", dest = "/usr/lib/systemd/system/farfieldd.service", mode = "644" },
     { source = "contrib/systemd/farfield.sysusers", dest = "/usr/lib/sysusers.d/farfield.conf", mode = "644" },
-    { source = "contrib/systemd/farfieldd-udp-bytes.conf", dest = "/usr/share/doc/farfield/farfieldd-udp-bytes.conf", mode = "644", doc = true },
+    { source = "contrib/systemd/farfieldd-ebpf.conf", dest = "/usr/share/doc/farfield/farfieldd-ebpf.conf", mode = "644", doc = true },
     { source = "README.md", dest = "/usr/share/doc/farfield/README.md", mode = "644", doc = true },
     { source = "docs/farfieldd.md", dest = "/usr/share/doc/farfield/farfieldd.md", mode = "644", doc = true },
 ]

@@ -221,7 +221,7 @@ sockets only; see `farfield doctor`.</div>
   <h2>One Rust binary. Two platforms.</h2>
   <div class="platforms">
     <div class="platform"><h3>macOS</h3><p>Watching needs no root. To silence services, install Farfield Shield, a Network Extension. farfield tells you when it's missing.</p></div>
-    <div class="platform"><h3>Linux</h3><p>Watch-only in v1.0. The optional <code>farfieldd</code> helper adds every user's processes, passive hostnames, and exact UDP and QUIC bytes.</p></div>
+    <div class="platform"><h3>Linux</h3><p>Watch-only in v1.0. The optional <code>farfieldd</code> helper adds every user's processes and passive hostnames, and with eBPF, exact UDP and QUIC bytes and every short-lived connection.</p></div>
   </div>
   <pre class="install"><span class="s"># the first release is on its way; until then, from source (Rust 1.88+)</span>
 cargo build --release

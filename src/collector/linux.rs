@@ -46,8 +46,14 @@ pub struct LinuxCollector {
     fd_scan: Option<Instant>,
     prev_cpu: HashMap<(Pid, Millis), (u64, Instant)>,
     prev_gpu: HashMap<Pid, u64>,
-    /// eBPF per-socket counters, when farfieldd runs with `--udp-bytes`.
-    udp_counters: Option<super::ebpf::UdpCounters>,
+    /// eBPF counters and flow records, when farfieldd runs with `--ebpf`.
+    ebpf: Option<super::ebpf::Ebpf>,
+    /// Cookies of recorded flows that sock_diag listed in the last sample:
+    /// when they close, their bytes were already counted while sampled.
+    seen_alive: HashSet<u64>,
+    /// Cgroup v2 id → path, for flows whose process exited.
+    cgroup_paths: HashMap<u64, String>,
+    cgroup_scan: Option<Instant>,
     /// Whether UDP sockets came with cookies (sock_diag) in the last
     /// sample; `None` before the first try.
     udp_diag_ok: Option<bool>,
@@ -92,16 +98,53 @@ impl LinuxCollector {
             fd_scan: None,
             prev_cpu: HashMap::new(),
             prev_gpu: HashMap::new(),
-            udp_counters: None,
+            ebpf: None,
+            seen_alive: HashSet::new(),
+            cgroup_paths: HashMap::new(),
+            cgroup_scan: None,
             udp_diag_ok: None,
         })
     }
 
-    /// Attaches the eBPF UDP byte counters (farfieldd `--udp-bytes`).
-    pub fn count_udp_bytes(&mut self) -> Result<()> {
-        anyhow::ensure!(self.diag.is_some(), "sock_diag is unavailable, so sockets can't be matched to counters");
-        self.udp_counters = Some(super::ebpf::UdpCounters::attach()?);
-        Ok(())
+    /// Attaches the eBPF counters and flow records (farfieldd `--ebpf`).
+    /// Returns why flows aren't recorded, when only the counters loaded.
+    pub fn enable_ebpf(&mut self) -> Result<Option<String>> {
+        anyhow::ensure!(self.diag.is_some(), "sock_diag is unavailable, so sockets can't be matched to eBPF records");
+        let e = super::ebpf::Ebpf::attach()?;
+        let problem = e.flows_problem.clone();
+        self.ebpf = Some(e);
+        Ok(problem)
+    }
+
+    /// The cgroup path (as in `/proc/<pid>/cgroup`) of a cgroup v2 id: the
+    /// id is the directory's inode. The tree is walked again at most every
+    /// 10 s, when an id is unknown.
+    fn cgroup_path(&mut self, id: u64) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(p) = self.cgroup_paths.get(&id) {
+            return Some(p.clone());
+        }
+        if self.cgroup_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return None;
+        }
+        self.cgroup_scan = Some(Instant::now());
+        self.cgroup_paths.clear();
+        let root = Path::new("/sys/fs/cgroup");
+        let mut stack = vec![(root.to_path_buf(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            if self.cgroup_paths.len() >= 50_000 {
+                break;
+            }
+            let Ok(md) = std::fs::metadata(&dir) else { continue };
+            let rel = dir.strip_prefix(root).map(|r| format!("/{}", r.to_string_lossy())).unwrap_or_else(|_| "/".into());
+            self.cgroup_paths.insert(md.ino(), rel);
+            if depth < 12 {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    stack.extend(rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| (e.path(), depth + 1)));
+                }
+            }
+        }
+        self.cgroup_paths.get(&id).cloned()
     }
 
     fn tcp(&mut self, warnings: &mut Vec<String>) -> Vec<(DiagEntry, bool)> {
@@ -152,7 +195,7 @@ impl LinuxCollector {
     /// counters, from sock_diag, which reports cookies; otherwise, or if
     /// that fails, from /proc/net/udp{,6}.
     fn udp(&mut self, warnings: &mut Vec<String>) -> Vec<(lp::ProcNetEntry, u64)> {
-        if let (Some(d), Some(_)) = (self.diag.as_mut(), &self.udp_counters) {
+        if let (Some(d), Some(_)) = (self.diag.as_mut(), &self.ebpf) {
             let mut all = Vec::new();
             let mut failed = None;
             for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
@@ -293,6 +336,9 @@ impl Collector for LinuxCollector {
         let mut warnings = Vec::new();
         let at = probe::now_ms();
         let full = self.depth == Depth::Full;
+        // Flow records first, then the socket tables: a recorded socket
+        // missing from the tables closed before they were read, not after.
+        let tracked = self.ebpf.as_ref().map(|e| e.flows()).unwrap_or_default();
         let tcp = self.tcp(&mut warnings);
         let udp = self.udp(&mut warnings);
 
@@ -325,7 +371,7 @@ impl Collector for LinuxCollector {
             let Some(&pid) = self.inodes.get(&e.inode) else { continue };
             // With counters, a socket that moved nothing since they were
             // attached has no entry: that is 0 bytes, not unknown.
-            let bytes = match &self.udp_counters {
+            let bytes = match &self.ebpf {
                 Some(c) if *cookie != 0 => Some(c.get(*cookie).unwrap_or((0, 0))),
                 _ => None,
             };
@@ -342,6 +388,55 @@ impl Collector for LinuxCollector {
                 bytes_out: bytes.map(|b| b.1),
                 key: Some(e.inode),
             });
+        }
+
+        // Flows that opened and closed between two samples (F-OBS-5),
+        // reported once with their eBPF byte counts. TIME_WAIT and orphaned
+        // sockets (inode 0) count as closed.
+        let mut short: Vec<(Pid, super::ebpf::FlowRecord, Millis)> = Vec::new();
+        if let Some(e) = self.ebpf.as_ref().filter(|e| e.tracks_flows()) {
+            let open: HashSet<u64> = tcp
+                .iter()
+                .map(|(d, _)| (d.inode, d.cookie))
+                .chain(udp.iter().map(|(p, c)| (p.inode, *c)))
+                .filter(|&(inode, cookie)| inode != 0 && cookie != 0)
+                .map(|(_, c)| c)
+                .collect();
+            let mono_now = monotonic_ns();
+            let mut seen = HashSet::new();
+            for (cookie, r) in tracked {
+                if open.contains(&cookie) {
+                    seen.insert(cookie);
+                    continue;
+                }
+                e.forget(cookie);
+                if self.seen_alive.contains(&cookie) {
+                    continue;
+                }
+                let (bytes_in, bytes_out) = e.get(cookie).unwrap_or((0, 0));
+                let proto = match r.protocol {
+                    lp::IPPROTO_TCP => Proto::Tcp,
+                    _ if r.remote.port() == 443 => Proto::Quic,
+                    _ => Proto::Udp,
+                };
+                let unspecified: std::net::IpAddr =
+                    if r.remote.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+                let pid = r.tgid as Pid;
+                sockets.push(SocketRecord {
+                    pid,
+                    proto,
+                    local: SocketAddr::new(unspecified, 0),
+                    remote: Some(r.remote),
+                    state: SockState::Other,
+                    state_text: "closed".into(),
+                    bytes_in: Some(bytes_in),
+                    bytes_out: Some(bytes_out),
+                    key: Some(SHORT_FLOW_KEY | (cookie & (SHORT_FLOW_KEY - 1))),
+                });
+                let opened = at.saturating_sub(mono_now.saturating_sub(r.opened_ns) / 1_000_000);
+                short.push((pid, r, opened));
+            }
+            self.seen_alive = seen;
         }
 
         let mut stats: HashMap<Pid, (lp::Stat, Option<u32>)> = HashMap::new();
@@ -427,13 +522,50 @@ impl Collector for LinuxCollector {
             });
         }
 
+        // The owners of short flows that exited before this sample: what the
+        // flow record knows (command name, uid, cgroup) stands in.
+        let mut added = HashSet::new();
+        for (pid, r, opened) in short {
+            if stats.contains_key(&pid) || !added.insert(pid) {
+                continue;
+            }
+            let cg = r.cgroup.and_then(|id| self.cgroup_path(id)).unwrap_or_default();
+            let (sandbox_app, unit, system_unit) = crate::engine::grouping::normalize_cgroup(&cg);
+            processes.push(ProcessRecord {
+                pid,
+                ppid: 0,
+                name: r.comm.clone().unwrap_or_else(|| format!("pid {pid}")),
+                exe: None,
+                uid: Some(r.uid),
+                start: opened,
+                cpu_ns: None,
+                group: GroupHint { sandbox_app, unit, system_unit, ..Default::default() },
+                identity: CodeIdentity::Unknown,
+                fingerprint: None,
+                exe_replaced: false,
+                os_component: false,
+                ai: AiProbe::default(),
+                service_hint: None,
+            });
+        }
+
         self.known.retain(|k, _| alive.contains(k));
         self.prev_cpu.retain(|k, _| alive.contains(k));
         self.prev_gpu.retain(|p, _| stats.contains_key(p));
         self.accel_fds.retain(|p, _| stats.contains_key(p));
         self.prober.retain(&alive);
 
-        Ok(Snapshot { at, sockets, processes, process_count: pids.len(), blocked: Vec::new(), ane_busy: None, hostnames: Vec::new(), warnings })
+        Ok(Snapshot {
+            at,
+            sockets,
+            processes,
+            process_count: pids.len(),
+            blocked: Vec::new(),
+            ane_busy: None,
+            hostnames: Vec::new(),
+            every_flow: self.every_flow(),
+            warnings,
+        })
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -442,8 +574,8 @@ impl Collector for LinuxCollector {
         Capabilities {
             all_users: root,
             tcp_bytes: self.diag.is_some() && !self.diag_failed,
-            udp_bytes: self.udp_counters.is_some() && self.udp_diag_ok != Some(false),
-            short_flows: false,
+            udp_bytes: self.ebpf.is_some() && self.udp_diag_ok != Some(false),
+            short_flows: self.every_flow(),
             code_identity: false,
             gpu_time: true,
             passive_dns: false,
@@ -452,14 +584,35 @@ impl Collector for LinuxCollector {
 
     fn describe(&self) -> String {
         if self.diag.is_some() && !self.diag_failed {
-            if self.udp_counters.is_some() {
-                "sock_diag + /proc + eBPF UDP counters".into()
+            if self.ebpf.as_ref().is_some_and(|e| e.tracks_flows()) {
+                "sock_diag + /proc + eBPF flows and counters".into()
+            } else if self.ebpf.is_some() {
+                "sock_diag + /proc + eBPF counters".into()
             } else {
                 "sock_diag + /proc".into()
             }
         } else {
             "/proc".into()
         }
+    }
+}
+
+/// Short-flow socket keys live apart from inodes (and from the event
+/// merger's synthetic keys, bit 63).
+const SHORT_FLOW_KEY: u64 = 1 << 62;
+
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: valid out-pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+impl LinuxCollector {
+    /// Every flow since the previous sample is in this one: flow records
+    /// are on, and both socket tables came from sock_diag.
+    fn every_flow(&self) -> bool {
+        self.ebpf.as_ref().is_some_and(|e| e.tracks_flows()) && self.diag.is_some() && !self.diag_failed && self.udp_diag_ok == Some(true)
     }
 }
 

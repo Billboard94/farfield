@@ -22,9 +22,14 @@ pub struct Snapshot {
     /// System-wide Neural Engine power reading above idle (macOS), if known.
     #[serde(default)]
     pub ane_busy: Option<bool>,
-    /// Passive hostnames learned since the previous sample (§6.4).
+    /// Passive hostnames for this sample's remote addresses (§6.4).
     #[serde(default)]
     pub hostnames: Vec<(std::net::IpAddr, String)>,
+    /// Every flow since the previous sample is included, short-lived ones
+    /// too (event-based capture: farfieldd with eBPF), so a SILENT verdict
+    /// needs no `*` (§9.5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_flow: bool,
     /// Non-fatal collection problems, shown in `doctor` and the TUI.
     #[serde(default)]
     pub warnings: Vec<String>,

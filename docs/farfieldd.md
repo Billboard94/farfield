@@ -46,20 +46,30 @@ farfield doctor                         # mode: watch+farfieldd
   only.
   Without systemd-resolved, `farfield doctor` shows "passive hostnames" as
   unavailable and the journal says why.
-- **UDP and QUIC bytes (optional).** By default UDP rows show flows
-  without rates: Linux keeps no per-socket UDP byte counters. The drop-in
-  `farfieldd-udp-bytes.conf` (in `/usr/share/doc/farfield/` from the
-  packages, `contrib/systemd/` in the source) adds `--udp-bytes`. farfieldd
-  then attaches two small eBPF programs to the root cgroup's ingress and
-  egress hooks. They add each packet's length to a counter keyed by the
-  socket's cookie, and always let the packet through. They read the
-  length and the cookie, never a byte of the packet (P3; a unit test pins
-  the helpers they may call). The programs are attached as BPF links, so
-  they go away when farfieldd stops, even if it crashes. Counts are IP
-  packet sizes since attachment. It needs Linux 5.7 or newer, cgroup v2,
-  and CAP_BPF plus CAP_NET_ADMIN, which only the drop-in grants. Short
-  flows that open and close between samples are still missed (F-OBS-5),
-  so sessions stay `SILENT*`.
+- **eBPF (optional): UDP and QUIC bytes, and short flows.** Without it,
+  UDP rows show flows without rates (Linux keeps no per-socket UDP byte
+  counters), and a connection that opens and closes between two samples
+  is missed, so inference verdicts carry a `*`. The drop-in
+  `farfieldd-ebpf.conf` (in `/usr/share/doc/farfield/` from the packages,
+  `contrib/systemd/` in the source) adds `--ebpf`. farfieldd then attaches
+  small eBPF programs to the root cgroup, as BPF links that go away when
+  farfieldd stops, even if it crashes:
+  - cgroup-skb counters add each packet's length to a counter per socket;
+  - `connect` (IPv4, IPv6) and UDP `sendmsg` hooks record, per socket, who
+    opened it (pid, uid, command name, cgroup), where to, and when.
+
+  Each sample reads the records before the socket tables, so a socket in
+  the records but not in the tables closed in between. It is reported
+  once, with its bytes and owner, even if the process has already exited.
+  The programs read packet lengths, socket cookies and the destination of
+  the call, never a byte of a packet (P3). Unit tests pin the context
+  fields and helpers they may use. They always allow the packet or call.
+  Counts are IP packet sizes since attachment. With it, Linux capture is
+  event-based and verdicts need no `*`. Two limits remain: an unconnected
+  UDP socket is attributed to its first destination, and connections
+  *accepted* by a local server pass no `connect` hook. Needs Linux 5.7 or
+  newer, cgroup v2, and CAP_BPF plus CAP_NET_ADMIN, which only the drop-in
+  grants.
 - farfieldd keeps nothing: no history, no logs beyond refusals and errors in
   the journal.
 

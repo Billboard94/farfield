@@ -297,25 +297,26 @@ pub fn group_id(name: &str) -> Option<u32> {
 pub struct Options {
     pub socket: PathBuf,
     pub group: String,
-    /// Count UDP/QUIC bytes with eBPF (needs CAP_BPF and CAP_NET_ADMIN).
-    pub udp_bytes: bool,
+    /// eBPF counters and flow records: UDP/QUIC bytes and short flows
+    /// (needs CAP_BPF and CAP_NET_ADMIN).
+    pub ebpf: bool,
 }
 
 impl Options {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>> {
-        let mut o = Options { socket: PathBuf::from("/run/farfield/farfieldd.sock"), group: "farfield".into(), udp_bytes: false };
+        let mut o = Options { socket: PathBuf::from("/run/farfield/farfieldd.sock"), group: "farfield".into(), ebpf: false };
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--socket" => o.socket = it.next().map(PathBuf::from).context("--socket needs a path")?,
                 "--group" => o.group = it.next().context("--group needs a name")?,
-                "--udp-bytes" => o.udp_bytes = true,
+                "--ebpf" => o.ebpf = true,
                 "--version" | "-V" => {
                     println!("farfieldd {}", env!("CARGO_PKG_VERSION"));
                     return Ok(None);
                 }
                 "--help" | "-h" => {
-                    println!("farfieldd {}\n\nThe Linux helper for farfield: attributes every user's sockets, serves them to members of\nthe farfield group over {}. Watch-only: it never blocks traffic.\n\nOptions:\n  --socket PATH   socket to serve (default /run/farfield/farfieldd.sock)\n  --group NAME    group allowed to connect (default farfield)\n  --udp-bytes     count UDP and QUIC bytes with eBPF cgroup counters (CAP_BPF, CAP_NET_ADMIN)", env!("CARGO_PKG_VERSION"), o.socket.display());
+                    println!("farfieldd {}\n\nThe Linux helper for farfield: attributes every user's sockets, serves them to members of\nthe farfield group over {}. Watch-only: it never blocks traffic.\n\nOptions:\n  --socket PATH   socket to serve (default /run/farfield/farfieldd.sock)\n  --group NAME    group allowed to connect (default farfield)\n  --ebpf          eBPF on the root cgroup: UDP/QUIC bytes and short-lived flows (CAP_BPF, CAP_NET_ADMIN)", env!("CARGO_PKG_VERSION"), o.socket.display());
                     return Ok(None);
                 }
                 other => bail!("unknown option {other} (see --help)"),

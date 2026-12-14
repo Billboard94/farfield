@@ -339,7 +339,17 @@ impl Collector for MacCollector {
             warnings.push(format!("nettop: skipped {} unrecognised lines", net.skipped));
         }
 
-        Ok(Snapshot { at, sockets: net.sockets, processes, process_count: pids.len(), blocked: Vec::new(), ane_busy: None, hostnames: Vec::new(), warnings })
+        Ok(Snapshot {
+            at,
+            sockets: net.sockets,
+            processes,
+            process_count: pids.len(),
+            blocked: Vec::new(),
+            ane_busy: None,
+            hostnames: Vec::new(),
+            every_flow: false,
+            warnings,
+        })
     }
 
     fn capabilities(&self) -> Capabilities {
