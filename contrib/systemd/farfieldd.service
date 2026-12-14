@@ -9,6 +9,10 @@ After=systemd-sysusers.service
 
 [Service]
 Type=simple
+# sock_diag for TCP and UDP lives in modules on most distributions, and the
+# sandbox below forbids loading modules, so load them first ("+": outside the
+# sandbox; "-": not fatal when they are built in or unavailable).
+ExecStartPre=-+modprobe -qa tcp_diag udp_diag
 ExecStart=/usr/bin/farfieldd --socket /run/farfield/farfieldd.sock --group farfield
 Restart=on-failure
 RestartSec=2s

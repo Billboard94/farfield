@@ -74,6 +74,7 @@ assets = [
     ["target/asn/asn.bin", "usr/share/farfield/asn.bin", "644"],
     ["contrib/systemd/farfieldd.service", "usr/lib/systemd/system/farfieldd.service", "644"],
     ["contrib/systemd/farfield.sysusers", "usr/lib/sysusers.d/farfield.conf", "644"],
+    ["contrib/systemd/farfieldd-udp-bytes.conf", "usr/share/doc/farfield/farfieldd-udp-bytes.conf", "644"],
     ["README.md", "usr/share/doc/farfield/README.md", "644"],
     ["docs/farfieldd.md", "usr/share/doc/farfield/farfieldd.md", "644"],
 ]
@@ -90,6 +91,7 @@ assets = [
     { source = "target/asn/asn.bin", dest = "/usr/share/farfield/asn.bin", mode = "644" },
     { source = "contrib/systemd/farfieldd.service", dest = "/usr/lib/systemd/system/farfieldd.service", mode = "644" },
     { source = "contrib/systemd/farfield.sysusers", dest = "/usr/lib/sysusers.d/farfield.conf", mode = "644" },
+    { source = "contrib/systemd/farfieldd-udp-bytes.conf", dest = "/usr/share/doc/farfield/farfieldd-udp-bytes.conf", mode = "644", doc = true },
     { source = "README.md", dest = "/usr/share/doc/farfield/README.md", mode = "644", doc = true },
     { source = "docs/farfieldd.md", dest = "/usr/share/doc/farfield/farfieldd.md", mode = "644", doc = true },
 ]

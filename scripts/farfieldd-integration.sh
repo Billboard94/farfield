@@ -8,7 +8,15 @@ bin=${1:-target/release}
 dir=$(mktemp -d)
 sock="$dir/run/farfieldd.sock"
 log="$dir/farfieldd.log"
-cleanup() { sudo pkill -f "farfieldd --socket $sock" 2>/dev/null || true; sudo rm -rf "$dir"; }
+cleanup() {
+  sudo pkill -f "farfieldd --socket $sock" 2>/dev/null || true
+  if [ -f /run/systemd/system/farfieldd.service ]; then
+    sudo systemctl stop farfieldd 2>/dev/null || true
+    sudo rm -rf /run/systemd/system/farfieldd.service /run/systemd/system/farfieldd.service.d
+    sudo systemctl daemon-reload || true
+  fi
+  sudo rm -rf "$dir"
+}
 trap cleanup EXIT
 
 getent group farfield >/dev/null || sudo groupadd --system farfield
@@ -102,6 +110,59 @@ PY
   echo "--- end"
 else
   echo "passive DNS: skipped (no systemd-resolved)"
+fi
+
+# The packaged unit itself, with the udp-bytes drop-in, under systemd: the
+# sandbox must still allow sock_diag (modules), the resolver monitor, eBPF
+# counters and the group-gated socket.
+if [ -d /run/systemd/system ]; then
+  sudo pkill -f "farfieldd --socket $sock" || true
+  real=$(realpath "$bin/farfieldd")
+  sudo install -d /run/systemd/system/farfieldd.service.d
+  sed "s|/usr/bin/farfieldd|$real|" contrib/systemd/farfieldd.service | sudo tee /run/systemd/system/farfieldd.service >/dev/null
+  sed "s|/usr/bin/farfieldd|$real|" contrib/systemd/farfieldd-udp-bytes.conf | sudo tee /run/systemd/system/farfieldd.service.d/udp-bytes.conf >/dev/null
+  sudo systemctl daemon-reload
+  sudo systemctl start farfieldd
+  usock=/run/farfield/farfieldd.sock
+  for _ in $(seq 50); do [ -S "$usock" ] && break; sleep 0.1; done
+  sudo journalctl -u farfieldd --no-pager -o cat | tail -5
+  [ -S "$usock" ] || { echo "the unit did not start"; exit 1; }
+
+  # 64 datagrams of 1000 B to the discard port on loopback, from a member.
+  python3 - "$dir/udp" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect(("127.0.0.1", 9))
+for _ in range(64):
+    try: s.send(b"x" * 1000)
+    except OSError: pass  # port unreachable comes back as an error
+open(sys.argv[1], "w").write(str(s.getsockname()[1]))
+time.sleep(6)
+PY
+  sender=$!
+  for _ in $(seq 50); do [ -s "$dir/udp" ] && break; sleep 0.1; done
+  port=$(cat "$dir/udp")
+  sleep 1.5
+  sg farfield -c "python3 - '$usock' '$port'" <<'PY'
+import json, socket, sys
+sock, port = sys.argv[1], sys.argv[2]
+c = socket.socket(socket.AF_UNIX); c.connect(sock); c.settimeout(10)
+c.sendall(b'{"v":1,"op":"snapshot"}\n')
+d = json.loads(c.makefile("rb").readline())
+caps = d["capabilities"]
+for k in ("all_users", "tcp_bytes", "udp_bytes", "passive_dns"):
+    assert caps[k], (k, caps, d.get("collector"), d.get("warnings"))
+mine = [s for s in d["sockets"] if s["local"].endswith(":" + port) and s["proto"] in ("udp", "quic")]
+assert mine, ("no UDP socket on port", port)
+out = mine[0]["bytes_out"]
+assert out is not None and out >= 64 * 1000, mine[0]
+print(f"unit: {d['collector']}; UDP socket :{port} sent {out} B (64 000 B of payload, plus headers)")
+PY
+  wait "$sender" || true
+  sudo systemctl stop farfieldd
+  echo "unit with udp-bytes: ok"
+else
+  echo "unit run: skipped (no systemd)"
 fi
 
 echo "farfieldd integration: ok"

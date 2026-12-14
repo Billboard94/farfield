@@ -46,6 +46,11 @@ pub struct LinuxCollector {
     fd_scan: Option<Instant>,
     prev_cpu: HashMap<(Pid, Millis), (u64, Instant)>,
     prev_gpu: HashMap<Pid, u64>,
+    /// eBPF per-socket counters, when farfieldd runs with `--udp-bytes`.
+    udp_counters: Option<super::ebpf::UdpCounters>,
+    /// Whether UDP sockets came with cookies (sock_diag) in the last
+    /// sample; `None` before the first try.
+    udp_diag_ok: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -87,7 +92,16 @@ impl LinuxCollector {
             fd_scan: None,
             prev_cpu: HashMap::new(),
             prev_gpu: HashMap::new(),
+            udp_counters: None,
+            udp_diag_ok: None,
         })
+    }
+
+    /// Attaches the eBPF UDP byte counters (farfieldd `--udp-bytes`).
+    pub fn count_udp_bytes(&mut self) -> Result<()> {
+        anyhow::ensure!(self.diag.is_some(), "sock_diag is unavailable, so sockets can't be matched to counters");
+        self.udp_counters = Some(super::ebpf::UdpCounters::attach()?);
+        Ok(())
     }
 
     fn tcp(&mut self, warnings: &mut Vec<String>) -> Vec<(DiagEntry, bool)> {
@@ -95,7 +109,7 @@ impl LinuxCollector {
             let mut all = Vec::new();
             let mut ok = true;
             for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-                match d.dump(fam) {
+                match d.dump(fam, lp::IPPROTO_TCP) {
                     Ok(v) => all.extend(v.into_iter().map(|e| (e, true))),
                     Err(e) => {
                         ok = false;
@@ -116,7 +130,17 @@ impl LinuxCollector {
             let Ok(text) = std::fs::read_to_string(file) else { continue };
             for e in lp::parse_proc_net(&text) {
                 out.push((
-                    DiagEntry { family, state: e.state, local: e.local, remote: e.remote, uid: e.uid, inode: e.inode, bytes_acked: None, bytes_received: None },
+                    DiagEntry {
+                        family,
+                        state: e.state,
+                        local: e.local,
+                        remote: e.remote,
+                        uid: e.uid,
+                        inode: e.inode,
+                        cookie: 0,
+                        bytes_acked: None,
+                        bytes_received: None,
+                    },
                     false,
                 ));
             }
@@ -124,11 +148,39 @@ impl LinuxCollector {
         out
     }
 
-    fn udp(&self) -> Vec<lp::ProcNetEntry> {
+    /// UDP sockets with their cookies (0 when unknown). With the eBPF
+    /// counters, from sock_diag, which reports cookies; otherwise, or if
+    /// that fails, from /proc/net/udp{,6}.
+    fn udp(&mut self, warnings: &mut Vec<String>) -> Vec<(lp::ProcNetEntry, u64)> {
+        if let (Some(d), Some(_)) = (self.diag.as_mut(), &self.udp_counters) {
+            let mut all = Vec::new();
+            let mut failed = None;
+            for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+                match d.dump(fam, lp::IPPROTO_UDP) {
+                    Ok(v) => all.extend(
+                        v.into_iter().map(|e| (lp::ProcNetEntry { local: e.local, remote: e.remote, state: e.state, uid: e.uid, inode: e.inode }, e.cookie)),
+                    ),
+                    Err(e) => failed = Some(e),
+                }
+            }
+            match failed {
+                None => {
+                    self.udp_diag_ok = Some(true);
+                    return all;
+                }
+                Some(e) => {
+                    // Once, when it starts failing.
+                    if self.udp_diag_ok != Some(false) {
+                        warnings.push(format!("UDP sock_diag failed ({e}; is the udp_diag module loaded?): UDP rows have no bytes"));
+                    }
+                    self.udp_diag_ok = Some(false);
+                }
+            }
+        }
         let mut out = Vec::new();
         for file in ["/proc/net/udp", "/proc/net/udp6"] {
             if let Ok(text) = std::fs::read_to_string(file) {
-                out.extend(lp::parse_proc_net(&text));
+                out.extend(lp::parse_proc_net(&text).into_iter().map(|e| (e, 0)));
             }
         }
         out
@@ -242,11 +294,11 @@ impl Collector for LinuxCollector {
         let at = probe::now_ms();
         let full = self.depth == Depth::Full;
         let tcp = self.tcp(&mut warnings);
-        let udp = self.udp();
+        let udp = self.udp(&mut warnings);
 
         let pids: Vec<Pid> = std::fs::read_dir("/proc")?.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<Pid>().ok())).collect();
 
-        let wanted_inodes: HashSet<u64> = tcp.iter().map(|(e, _)| e.inode).chain(udp.iter().map(|e| e.inode)).filter(|&i| i != 0).collect();
+        let wanted_inodes: HashSet<u64> = tcp.iter().map(|(e, _)| e.inode).chain(udp.iter().map(|(e, _)| e.inode)).filter(|&i| i != 0).collect();
         self.scan_fds(&pids, &wanted_inodes);
 
         let mut sockets = Vec::new();
@@ -269,8 +321,14 @@ impl Collector for LinuxCollector {
                 key: Some(e.inode),
             });
         }
-        for e in &udp {
+        for (e, cookie) in &udp {
             let Some(&pid) = self.inodes.get(&e.inode) else { continue };
+            // With counters, a socket that moved nothing since they were
+            // attached has no entry: that is 0 bytes, not unknown.
+            let bytes = match &self.udp_counters {
+                Some(c) if *cookie != 0 => Some(c.get(*cookie).unwrap_or((0, 0))),
+                _ => None,
+            };
             let remote: Option<SocketAddr> = (!e.remote.ip().is_unspecified() && e.remote.port() != 0).then_some(e.remote);
             let proto = if remote.is_some_and(|r| r.port() == 443) { Proto::Quic } else { Proto::Udp };
             sockets.push(SocketRecord {
@@ -280,8 +338,8 @@ impl Collector for LinuxCollector {
                 remote,
                 state: SockState::Stateless,
                 state_text: String::new(),
-                bytes_in: None,
-                bytes_out: None,
+                bytes_in: bytes.map(|b| b.0),
+                bytes_out: bytes.map(|b| b.1),
                 key: Some(e.inode),
             });
         }
@@ -384,7 +442,7 @@ impl Collector for LinuxCollector {
         Capabilities {
             all_users: root,
             tcp_bytes: self.diag.is_some() && !self.diag_failed,
-            udp_bytes: false,
+            udp_bytes: self.udp_counters.is_some() && self.udp_diag_ok != Some(false),
             short_flows: false,
             code_identity: false,
             gpu_time: true,
@@ -394,7 +452,11 @@ impl Collector for LinuxCollector {
 
     fn describe(&self) -> String {
         if self.diag.is_some() && !self.diag_failed {
-            "sock_diag + /proc".into()
+            if self.udp_counters.is_some() {
+                "sock_diag + /proc + eBPF UDP counters".into()
+            } else {
+                "sock_diag + /proc".into()
+            }
         } else {
             "/proc".into()
         }
@@ -437,9 +499,9 @@ impl Diag {
         Ok(Diag { fd, seq: 0 })
     }
 
-    fn dump(&mut self, family: u8) -> std::io::Result<Vec<DiagEntry>> {
+    fn dump(&mut self, family: u8, protocol: u8) -> std::io::Result<Vec<DiagEntry>> {
         self.seq = self.seq.wrapping_add(1);
-        let req = lp::diag_request(family, self.seq);
+        let req = lp::diag_request(family, protocol, self.seq);
         // SAFETY: sockaddr_nl zeroed = the kernel (pid 0).
         let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         sa.nl_family = libc::AF_NETLINK as u16;

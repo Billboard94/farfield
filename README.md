@@ -87,8 +87,10 @@ Requires Rust 1.88 or newer. Platforms:
   what a signed build needs.
 - **Linux** (watch-only for v1.0): sock_diag netlink and `/proc`. As an
   ordinary user you see your own processes in full and others' sockets without
-  bytes. The `farfieldd` helper gives full attribution for every user; it
-  never blocks traffic. See [docs/farfieldd.md](docs/farfieldd.md).
+  bytes. The `farfieldd` helper gives full attribution for every user,
+  hostnames from systemd-resolved and, optionally, exact UDP/QUIC bytes via
+  eBPF counters. It never blocks traffic. See
+  [docs/farfieldd.md](docs/farfieldd.md).
 
 farfield refuses to run as root (`--i-know` overrides, for diagnostics only).
 
@@ -203,7 +205,7 @@ never write history.
 | M1 watch: collectors, grouping, identity, labels, rules, TUI, CLI, inference watch | done |
 | M2 Farfield Shield (macOS): app, filter extension, bridge, rules sync, `release --all` fallback, uninstall cleanup | code done and tested (`swift test`, unsigned build). Not yet run as an installed extension: that needs a Developer ID with the Network Extension entitlement ([docs/shield.md](docs/shield.md)) |
 | M3 farfieldd (Linux): root helper, group-gated socket, full attribution, systemd unit | done. Tested end to end in CI on Ubuntu (`scripts/farfieldd-integration.sh`) |
-| M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history, passive DNS on Linux (farfieldd), `.deb`/`.rpm`/Homebrew packaging, draft releases, copy review. Open: the website page, eBPF UDP/QUIC bytes. Not yet: a published release |
+| M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history, passive DNS and eBPF UDP/QUIC bytes on Linux (farfieldd), `.deb`/`.rpm`/Homebrew packaging, draft releases, copy review. Open: the website page. Not on Linux in v1.0: short flows between samples (F-OBS-5), so Linux sessions stay `SILENT*`. Not yet: a published release |
 
 Differences from the spec (draft v0.2):
 

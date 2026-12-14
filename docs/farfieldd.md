@@ -46,6 +46,20 @@ farfield doctor                         # mode: watch+farfieldd
   only.
   Without systemd-resolved, `farfield doctor` shows "passive hostnames" as
   unavailable and the journal says why.
+- **UDP and QUIC bytes (optional).** By default UDP rows show flows
+  without rates: Linux keeps no per-socket UDP byte counters. The drop-in
+  `farfieldd-udp-bytes.conf` (in `/usr/share/doc/farfield/` from the
+  packages, `contrib/systemd/` in the source) adds `--udp-bytes`. farfieldd
+  then attaches two small eBPF programs to the root cgroup's ingress and
+  egress hooks. They add each packet's length to a counter keyed by the
+  socket's cookie, and always let the packet through. They read the
+  length and the cookie, never a byte of the packet (P3; a unit test pins
+  the helpers they may call). The programs are attached as BPF links, so
+  they go away when farfieldd stops, even if it crashes. Counts are IP
+  packet sizes since attachment. It needs Linux 5.7 or newer, cgroup v2,
+  and CAP_BPF plus CAP_NET_ADMIN, which only the drop-in grants. Short
+  flows that open and close between samples are still missed (F-OBS-5),
+  so sessions stay `SILENT*`.
 - farfieldd keeps nothing: no history, no logs beyond refusals and errors in
   the journal.
 

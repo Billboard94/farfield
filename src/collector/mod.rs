@@ -1,6 +1,7 @@
 //! Platform collectors behind one trait (§6.2), so they can be swapped and
 //! faked in tests.
 
+pub mod ebpf;
 pub mod events;
 pub mod linux_parse;
 pub mod nettop;

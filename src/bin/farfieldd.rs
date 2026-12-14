@@ -34,7 +34,13 @@ fn run() -> anyhow::Result<()> {
         runtime_dir: opts.socket.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/run/farfield")),
     };
     let catalogue = Catalogue::load(&paths.user_catalogue())?;
-    let collector = LinuxCollector::new(Depth::Full, 1000, &paths, &catalogue)?;
+    let mut collector = LinuxCollector::new(Depth::Full, 1000, &paths, &catalogue)?;
+    if opts.udp_bytes {
+        // Optional: without it farfieldd still serves everything else.
+        if let Err(e) = collector.count_udp_bytes() {
+            eprintln!("farfieldd: no UDP byte counters: {e:#}");
+        }
+    }
     let monitor = resolved::ResolvedMonitor::start(resolved::MONITOR_SOCKET.into());
     let collector = resolved::WithHostnames::new(Box::new(collector), monitor);
     eprintln!("farfieldd {}: {} · serving {} to group {}", env!("CARGO_PKG_VERSION"), collector.describe(), opts.socket.display(), opts.group);

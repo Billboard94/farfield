@@ -148,14 +148,15 @@ const NLM_F_DUMP: u16 = 0x300;
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
 const INET_DIAG_INFO: u16 = 2;
-const IPPROTO_TCP: u8 = 6;
+pub const IPPROTO_TCP: u8 = 6;
+pub const IPPROTO_UDP: u8 = 17;
 const TCPI_BYTES_ACKED: usize = 120;
 const TCPI_BYTES_RECEIVED: usize = 128;
 
-/// A `SOCK_DIAG_BY_FAMILY` dump request for every TCP socket of a family,
-/// asking for `tcp_info` (byte counters). Built from typed fields, never from
-/// strings (SEC-3).
-pub fn diag_request(family: u8, seq: u32) -> Vec<u8> {
+/// A `SOCK_DIAG_BY_FAMILY` dump request for every socket of a family and
+/// protocol (TCP or UDP), asking TCP for `tcp_info` (byte counters). Built
+/// from typed fields, never from strings (SEC-3).
+pub fn diag_request(family: u8, protocol: u8, seq: u32) -> Vec<u8> {
     let mut b = Vec::with_capacity(16 + 56);
     let len: u32 = 16 + 56;
     b.extend_from_slice(&len.to_ne_bytes());
@@ -165,8 +166,8 @@ pub fn diag_request(family: u8, seq: u32) -> Vec<u8> {
     b.extend_from_slice(&0u32.to_ne_bytes());
     // inet_diag_req_v2
     b.push(family);
-    b.push(IPPROTO_TCP);
-    b.push(1 << (INET_DIAG_INFO - 1));
+    b.push(protocol);
+    b.push(if protocol == IPPROTO_TCP { 1 << (INET_DIAG_INFO - 1) } else { 0 });
     b.push(0);
     b.extend_from_slice(&u32::MAX.to_ne_bytes()); // all states
     b.extend_from_slice(&[0u8; 48]); // inet_diag_sockid: match all
@@ -181,6 +182,9 @@ pub struct DiagEntry {
     pub remote: SocketAddr,
     pub uid: u32,
     pub inode: u64,
+    /// The kernel's socket cookie, as eBPF's `bpf_get_socket_cookie` sees
+    /// it (0 when unknown).
+    pub cookie: u64,
     pub bytes_acked: Option<u64>,
     pub bytes_received: Option<u64>,
 }
@@ -247,6 +251,8 @@ fn parse_diag_msg(b: &[u8]) -> Option<DiagEntry> {
     };
     let uid = u32_ne(b, 64)?;
     let inode = u64::from(u32_ne(b, 68)?);
+    // inet_diag_sockid.idiag_cookie: two u32, low half first.
+    let cookie = u64::from(u32_ne(b, 44)?) | (u64::from(u32_ne(b, 48)?) << 32);
     let mut e = DiagEntry {
         family,
         state,
@@ -254,6 +260,7 @@ fn parse_diag_msg(b: &[u8]) -> Option<DiagEntry> {
         remote: SocketAddr::new(dst, dport),
         uid,
         inode,
+        cookie,
         bytes_acked: None,
         bytes_received: None,
     };
@@ -353,6 +360,8 @@ mod tests {
         body[24..28].copy_from_slice(&[93, 184, 216, 34]);
         body[64..68].copy_from_slice(&1000u32.to_ne_bytes());
         body[68..72].copy_from_slice(&inode.to_ne_bytes());
+        body[44..48].copy_from_slice(&0xdead_beefu32.to_ne_bytes());
+        body[48..52].copy_from_slice(&7u32.to_ne_bytes());
         let mut info = vec![0u8; 232];
         info[120..128].copy_from_slice(&acked.to_ne_bytes());
         info[128..136].copy_from_slice(&recv.to_ne_bytes());
@@ -378,6 +387,7 @@ mod tests {
             DiagChunk::Entries(v) => {
                 assert_eq!(v.len(), 2);
                 assert_eq!(v[0].inode, 98765);
+                assert_eq!(v[0].cookie, (7 << 32) | 0xdead_beef);
                 assert_eq!(v[0].local, "192.168.1.20:50000".parse().unwrap());
                 assert_eq!(v[0].remote, "93.184.216.34:443".parse().unwrap());
                 assert_eq!(v[0].bytes_acked, Some(4096));
@@ -389,7 +399,9 @@ mod tests {
         done[0..4].copy_from_slice(&20u32.to_ne_bytes());
         done[4..6].copy_from_slice(&NLMSG_DONE.to_ne_bytes());
         assert!(matches!(parse_diag(&done), DiagChunk::Done(v) if v.is_empty()));
-        assert_eq!(diag_request(2, 7).len(), 72);
+        assert_eq!(diag_request(2, IPPROTO_TCP, 7).len(), 72);
+        let udp = diag_request(10, IPPROTO_UDP, 7);
+        assert_eq!((udp[16], udp[17], udp[18]), (10, IPPROTO_UDP, 0), "UDP asks for no tcp_info");
     }
 
     proptest::proptest! {
