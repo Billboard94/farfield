@@ -244,8 +244,8 @@ impl Daemon {
             return Ok(());
         }
         match enforcer.requester(peer.pid) {
-            Requester::Known(ids) if r.set.restricts(&ids, now) => return Err(RESTRICTED.into()),
-            Requester::Unknown if r.set.loosens(&op) => return Err("could not identify the process asking to loosen a rule".into()),
+            Requester::Known(ids) | Requester::Unvouched(ids) if r.set.restricts(&ids, now) => return Err(RESTRICTED.into()),
+            Requester::Unknown | Requester::Unvouched(_) if r.set.loosens(&op) => return Err("could not identify the process asking to loosen a rule".into()),
             _ => {}
         }
         if let Err(e) = enforcer.sync(&next, now) {

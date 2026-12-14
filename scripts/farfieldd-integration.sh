@@ -27,6 +27,11 @@ cleanup() {
 trap cleanup EXIT
 
 getent group farfield >/dev/null || sudo groupadd --system farfield
+# A command as a member of farfield, without logging in again: sg where it
+# exists (Debian, Ubuntu), else sudo with the group (Arch has no sg).
+member() {
+  if command -v sg >/dev/null; then sg farfield -c "$1"; else sudo -u "$USER" -g farfield bash -c "$1"; fi
+}
 sudo install -d -m 0755 "$dir/run"
 sudo "$bin/farfieldd" --socket "$sock" --group farfield >"$log" 2>&1 &
 for _ in $(seq 50); do [ -S "$sock" ] && break; sleep 0.1; done
@@ -41,7 +46,7 @@ echo "$out" | python3 -c 'import json,sys; h=json.load(sys.stdin)["helper"]; ass
 
 # A member: full attribution, root's processes included.
 sudo usermod -aG farfield "$USER"
-sg farfield -c "FARFIELDD_SOCKET='$sock' '$bin/farfield' doctor --json" | python3 -c '
+member "FARFIELDD_SOCKET='$sock' '$bin/farfield' doctor --json" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["helper"]["running"], d["helper"]
@@ -52,7 +57,7 @@ assert d["self_check"]["far"] == 0, d["self_check"]
 print("member: attribution from", d["collector"])'
 
 # Without eBPF, rules are refused with what is missing.
-if sg farfield -c "FARFIELDD_SOCKET='$sock' '$bin/farfield' silence unit:example.service -y" 2>"$dir/err"; then
+if member "FARFIELDD_SOCKET='$sock' '$bin/farfield' silence unit:example.service -y" 2>"$dir/err"; then
   echo "silence should fail without eBPF"; exit 1
 fi
 grep -q "eBPF mode" "$dir/err" || { cat "$dir/err"; exit 1; }
@@ -95,7 +100,7 @@ PY
   for _ in $(seq 50); do [ -s "$dir/held" ] && break; sleep 0.1; done
   ip=$(cat "$dir/held")
   sleep 1.5 # past farfieldd's sample cache
-  sg farfield -c "python3 - '$sock' '$ip'" <<'PY'
+  member "python3 - '$sock' '$ip'" <<'PY'
 import json, socket, sys
 sock, ip = sys.argv[1], sys.argv[2]
 c = socket.socket(socket.AF_UNIX); c.connect(sock); c.settimeout(10)
@@ -142,7 +147,7 @@ c = socket.socket(socket.AF_UNIX); c.connect(sys.argv[1]); c.settimeout(10)
 c.sendall(b'{"v":1,"op":"snapshot"}\n')
 open(sys.argv[2], "w").write(c.makefile("rb").readline().decode())
 PY
-  snap() { sleep 1.2; sg farfield -c "python3 '$dir/snap.py' '$usock' '$1'"; }
+  snap() { sleep 1.2; member "python3 '$dir/snap.py' '$usock' '$1'"; }
 
   # UDP bytes: 64 datagrams of 1000 B to the discard port on loopback.
   # Unconnected: on a connected socket the discard port's ICMP "port
@@ -280,7 +285,7 @@ c = socket.socket(socket.AF_UNIX); c.connect(sys.argv[1]); c.settimeout(10)
 c.sendall(sys.argv[2].encode() + b"\n")
 print(c.makefile("rb").readline().decode().strip())
 PY
-  op() { sg farfield -c "python3 '$dir/op.py' '$usock' '$1'"; }
+  op() { member "python3 '$dir/op.py' '$usock' '$1'"; }
   ack() { r=$(op "$1"); echo "$r" | grep -q '"ok":true' || { echo "op $1 → $r"; exit 1; }; }
   # A connection attempt by a program of its own (a copy of curl, so its
   # service is its own path). curl exits 7 when it cannot connect, and
@@ -329,22 +334,24 @@ for _ in range(50):
     except OSError as e:
         out.write(f"other {e!r}\n")
     time.sleep(0.2)
-# An ICMP ("ping") socket would get past the packet programs: refused (EPERM).
-try:
-    socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP).close(); out.write("icmp ok\n")
-except OSError as e:
-    out.write(f"icmp errno {e.errno}\n")
+# Raw sockets would get past the packet programs, even one that names TCP:
+# refused (EPERM). The unit runs as root, so only the guard can refuse them.
+for proto in (socket.IPPROTO_ICMP, socket.IPPROTO_TCP):
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_RAW, proto).close(); out.write(f"raw {proto} ok\n")
+    except OSError as e:
+        out.write(f"raw {proto} errno {e.errno}\n")
 time.sleep(60)
 PY
   sudo systemd-run --quiet --unit ff-test-silenced --property=Type=simple python3 "$dir/unit.py" "$far" "$eport" "$dir/unit.log"
   for _ in $(seq 50); do grep -q connected "$dir/unit.log" 2>/dev/null && break; sleep 0.1; done
   grep -q connected "$dir/unit.log" || { sudo journalctl -u ff-test-silenced --no-pager; exit 1; }
   ack '{"v":1,"op":"silence","id":"unit:ff-test-silenced.service","until":null}'
-  for _ in $(seq 100); do grep -q '^icmp' "$dir/unit.log" && break; sleep 0.1; done
+  for _ in $(seq 100); do grep -q '^raw 6 ' "$dir/unit.log" && break; sleep 0.1; done
   cat "$dir/unit.log"
   grep -q '^cut ' "$dir/unit.log" && grep -q refused "$dir/unit.log" || { echo "the silenced unit was not cut and refused"; exit 1; }
   ! grep -q "connect ok" "$dir/unit.log" || { echo "the silenced unit connected"; exit 1; }
-  grep -q '^icmp errno 1$' "$dir/unit.log" || { echo "the silenced unit could open an ICMP socket"; sudo journalctl -u farfieldd --no-pager -o cat | tail -5; exit 1; }
+  [ "$(grep -c '^raw [0-9]* errno 1$' "$dir/unit.log")" = 2 ] || { echo "the silenced unit could open a raw socket"; sudo journalctl -u farfieldd --no-pager -o cat | tail -5; exit 1; }
   sudo journalctl -u farfieldd --no-pager -o cat | grep -E "uid [0-9]+: |silencing|close sockets" || true
   echo "silence (unit): open flow cut ($(grep '^cut' "$dir/unit.log")), new connections refused"
   sudo systemctl stop ff-test-silenced.service

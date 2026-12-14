@@ -131,22 +131,43 @@ pub struct Proc {
     /// watched: for airlock and for who may change rules, so a process
     /// that execs, moves or loses its parent is still known by them.
     pub lineage: Vec<ServiceId>,
+    /// Something was forgotten (more than [`MEMORY`] services without a
+    /// rule): farfieldd can't vouch for this process, so it may tighten
+    /// rules but not loosen them.
+    pub overflow: bool,
 }
 
-/// At most this many remembered services per process.
+/// At most this many remembered services without a rule per process.
+/// Services with a rule are never forgotten.
 const MEMORY: usize = 16;
 
-fn remember(list: &mut Vec<ServiceId>, id: &ServiceId) {
-    if !list.contains(id) && list.len() < MEMORY {
-        list.push(id.clone());
+/// Whether a service has a rule: what memory must never drop.
+pub type Ruled<'a> = &'a dyn Fn(&ServiceId) -> bool;
+
+fn remember(list: &mut Vec<ServiceId>, overflow: &mut bool, id: &ServiceId, ruled: Ruled) {
+    if list.contains(id) {
+        return;
     }
+    if list.len() >= MEMORY {
+        *overflow = true;
+        match list.iter().position(|s| !ruled(s)) {
+            Some(i) => {
+                list.remove(i);
+            }
+            // All ruled: keep them all, and drop an unruled newcomer.
+            None if !ruled(id) => return,
+            None => {}
+        }
+    }
+    list.push(id.clone());
 }
 
 /// What a process carries when farfieldd sees it change service: by exec
 /// (`exe` differs) or by moving to another cgroup.
-pub fn carry(old: &Proc, old_service: &ServiceId, new: &mut Proc, new_service: &ServiceId) {
+pub fn carry(old: &Proc, old_service: &ServiceId, new: &mut Proc, new_service: &ServiceId, ruled: Ruled) {
     new.held = old.held.clone();
     new.lineage = old.lineage.clone();
+    new.overflow = old.overflow;
     if old_service == new_service {
         return;
     }
@@ -155,18 +176,18 @@ pub fn carry(old: &Proc, old_service: &ServiceId, new: &mut Proc, new_service: &
         new.held.retain(|s| s.scheme() != "path");
     }
     if !exec || old_service.scheme() != "path" {
-        remember(&mut new.held, old_service);
+        remember(&mut new.held, &mut new.overflow, old_service, ruled);
     }
-    remember(&mut new.lineage, old_service);
+    remember(&mut new.lineage, &mut new.overflow, old_service, ruled);
 }
 
 /// A child at fork: its parent's program, cgroup and memory, and the
 /// parent in its lineage.
-pub fn forked(parent: &Proc, parent_service: &ServiceId, child_tgid: Pid) -> Proc {
+pub fn forked(parent: &Proc, parent_service: &ServiceId, child_tgid: Pid, ruled: Ruled) -> Proc {
     let mut c = parent.clone();
     c.tgid = child_tgid;
     c.ppid = parent.tgid;
-    remember(&mut c.lineage, parent_service);
+    remember(&mut c.lineage, &mut c.overflow, parent_service, ruled);
     c
 }
 
@@ -460,13 +481,13 @@ mod tests {
         let a = proc(10, 1, "/system.slice/evil.service", "/usr/bin/evil");
         let mut moved = Proc { cgroup: "/user.slice/user-0.slice/session-1.scope".into(), ..a.clone() };
         let to = service_of(&moved);
-        carry(&a, &service_of(&a), &mut moved, &to);
+        carry(&a, &service_of(&a), &mut moved, &to, &|_| false);
         let evil = slots.slot(&id("unit:evil.service"));
         assert_eq!(value(&moved, &mut slots), evil);
         // ... and then execs curl's neighbour: a unit identity survives exec.
         let mut execd = Proc { exe: Some("/usr/bin/wget".into()), name: "wget".into(), ..moved.clone() };
         let to = service_of(&execd);
-        carry(&moved, &service_of(&moved), &mut execd, &to);
+        carry(&moved, &service_of(&moved), &mut execd, &to, &|_| false);
         assert_eq!(value(&execd, &mut slots), evil);
         assert!(r.restricts(&execd.lineage, 0), "and it may not change rules");
 
@@ -474,26 +495,26 @@ mod tests {
         let c = proc(20, 1, "/user.slice/user-1000.slice/session-2.scope", "/usr/bin/curl");
         let mut scoped = Proc { cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-x-9.scope".into(), ..c.clone() };
         let to = service_of(&scoped);
-        carry(&c, &service_of(&c), &mut scoped, &to);
+        carry(&c, &service_of(&c), &mut scoped, &to, &|_| false);
         assert_ne!(service_of(&scoped), id("path:/usr/bin/curl"));
         assert_eq!(value(&scoped, &mut slots), slots.slot(&id("path:/usr/bin/curl")));
         // A path identity is the program: after exec it is grouped again
         // (as on macOS), but it is still known as started by curl.
         let mut after = Proc { exe: Some("/usr/bin/git".into()), name: "git".into(), cgroup: c.cgroup.clone(), ..c.clone() };
         let to = service_of(&after);
-        carry(&c, &service_of(&c), &mut after, &to);
+        carry(&c, &service_of(&c), &mut after, &to, &|_| false);
         assert_eq!(value(&after, &mut slots), 0);
         assert!(r.restricts(&after.lineage, 0));
 
         // An airlocked runtime's grandchild whose parent exited (reparented
         // to init) is still airlocked.
         let o = proc(30, 1, "/user.slice/user-1000.slice/session-2.scope", "/usr/bin/ollama");
-        let child = forked(&o, &service_of(&o), 31);
-        let mut grandchild = forked(&child, &service_of(&child), 32);
+        let child = forked(&o, &service_of(&o), 31, &|_| false);
+        let mut grandchild = forked(&child, &service_of(&child), 32, &|_| false);
         grandchild.ppid = 1;
         let mut tool = Proc { exe: Some("/usr/bin/python3".into()), name: "python3".into(), ..grandchild.clone() };
         let to = service_of(&tool);
-        carry(&grandchild, &service_of(&grandchild), &mut tool, &to);
+        carry(&grandchild, &service_of(&grandchild), &mut tool, &to, &|_| false);
         assert_eq!(value(&tool, &mut slots), slots.slot(&id("path:/usr/bin/ollama")));
     }
 
@@ -555,6 +576,37 @@ mod tests {
 
     fn sock(inode: u64, cookie: u64, state: u8, remote: &str) -> Sock {
         Sock { cookie, inode, protocol: 6, family: 2, state, local: "10.0.0.2:40000".parse().unwrap(), remote: remote.parse().unwrap() }
+    }
+
+    #[test]
+    fn memory_never_forgets_a_ruled_service() {
+        let ruled_id = id("unit:evil.service");
+        let ruled = |s: &ServiceId| *s == ruled_id;
+        let mut p = proc(10, 1, "/system.slice/evil.service", "/usr/bin/evil");
+        // Remember the ruled service first, then churn through many others.
+        for i in 0..40 {
+            let old = p.clone();
+            let mut next = Proc { cgroup: format!("/system.slice/junk{i}.service"), ..p.clone() };
+            let (from, to) = (service_of(&old), service_of(&next));
+            carry(&old, &from, &mut next, &to, &ruled);
+            p = next;
+        }
+        assert!(p.held.contains(&ruled_id) && p.lineage.contains(&ruled_id));
+        assert!(p.overflow, "it forgot something, and says so");
+        assert!(p.held.len() <= 16 && p.lineage.len() <= 16);
+        // The other way round: a full memory, then the ruled service.
+        let mut q = proc(20, 1, "/system.slice/junk-a.service", "/usr/bin/x");
+        for i in 0..20 {
+            let mut next = Proc { cgroup: format!("/system.slice/more{i}.service"), ..q.clone() };
+            let (from, to) = (service_of(&q), service_of(&next));
+            carry(&q.clone(), &from, &mut next, &to, &ruled);
+            q = next;
+        }
+        let parent = proc(30, 1, "/system.slice/evil.service", "/usr/bin/evil");
+        let mut child = forked(&parent, &service_of(&parent), 31, &ruled);
+        child.lineage = q.lineage.clone();
+        let c2 = forked(&child, &ruled_id, 32, &ruled);
+        assert!(c2.lineage.contains(&ruled_id), "a ruled newcomer evicts an unruled entry");
     }
 
     #[test]

@@ -634,8 +634,11 @@ pub fn accept_program(map_fd: i32, inserts_fd: i32) -> Vec<Insn> {
     a.finish()
 }
 
-// `struct bpf_sock` offset, in the socket-creation hook.
+// `struct bpf_sock` offsets, in the socket-creation hook.
+const SK_TYPE: i16 = 8;
 const SK_PROTOCOL: i16 = 12;
+const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
 // Stack of the creation program.
@@ -643,22 +646,30 @@ const C_TKEY: i16 = -8;
 const C_CKEY: i16 = -16;
 
 /// The socket-creation guard (`cgroup/sock_create`, IPv4 and IPv6): a
-/// process with a rule may create TCP and UDP sockets only. Their traffic
+/// process with a rule may create TCP and UDP sockets only: a stream
+/// socket for TCP or a datagram socket for UDP. A raw socket can name
+/// either protocol too, so the type is checked with it. Their traffic
 /// is what the `connect`, `sendmsg` and packet programs decide on; a raw,
 /// ICMP ("ping"), SCTP or MPTCP socket would get past them, because the
 /// packet programs can't tell its peer. `socket()` then fails with EPERM.
 ///
 /// ```text
-///  if protocol is TCP or UDP: allow
+///  if (type, protocol) is (stream, TCP) or (datagram, UDP): allow
 ///  if tgids[tgid] or cgroups[current cgroup]: refuse
 ///  allow
 /// ```
 pub fn create_program(g: GuardFds, cgroup: bool) -> Vec<Insn> {
     let mut a = Asm::new();
     a.i(Insn::new(MOV64_REG, R6, R1, 0, 0))
-        .i(Insn::new(LDX_W, R1, R6, SK_PROTOCOL, 0))
-        .jump(JEQ_IMM, R1, IPPROTO_TCP, "allow")
-        .jump(JEQ_IMM, R1, IPPROTO_UDP, "allow")
+        .i(Insn::new(LDX_W, R1, R6, SK_TYPE, 0))
+        .i(Insn::new(LDX_W, R2, R6, SK_PROTOCOL, 0))
+        .jump(JNE_IMM, R1, SOCK_STREAM, "dgram")
+        .jump(JEQ_IMM, R2, IPPROTO_TCP, "allow")
+        .jump(JA, 0, 0, "owner")
+        .label("dgram")
+        .jump(JNE_IMM, R1, SOCK_DGRAM, "owner")
+        .jump(JEQ_IMM, R2, IPPROTO_UDP, "allow")
+        .label("owner")
         .i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_PID_TGID))
         .i(Insn::new(RSH64_IMM, R0, 0, 0, 32))
         .i(Insn::new(STX_W, R10, R0, C_TKEY, 0))

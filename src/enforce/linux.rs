@@ -155,6 +155,7 @@ impl Enforce for LinuxEnforcer {
         // What farfieldd remembers of it counts too: the services it
         // left, and those of ancestors it has lost (a double fork).
         let first = self.lock().remembered(start, first);
+        let unvouched = first.overflow;
         let mut ids = vec![plan::service_of(&first)];
         ids.extend(first.held.iter().chain(&first.lineage).cloned());
         let mut cur = first;
@@ -170,7 +171,11 @@ impl Enforce for LinuxEnforcer {
                 None => break,
             }
         }
-        Requester::Known(ids)
+        if unvouched {
+            Requester::Unvouched(ids)
+        } else {
+            Requester::Known(ids)
+        }
     }
 
     fn status(&self) -> String {
@@ -271,12 +276,13 @@ impl Inner {
     /// its earlier self (same start time), else from its parent.
     fn remembered(&self, start: u64, mut p: Proc) -> Proc {
         let service = plan::service_of(&p);
+        let ruled = |s: &ServiceId| self.rules.silences.contains_key(s) || self.rules.airlocked.contains(s);
         match self.known.get(&p.tgid) {
-            Some(old) if old.start == start || old.start == 0 => plan::carry(&old.proc_, &old.service, &mut p, &service),
+            Some(old) if old.start == start || old.start == 0 => plan::carry(&old.proc_, &old.service, &mut p, &service, &ruled),
             _ => {
                 if let Some(parent) = self.known.get(&p.ppid).filter(|_| p.ppid != p.tgid) {
-                    let child = plan::forked(&parent.proc_, &parent.service, p.tgid);
-                    plan::carry(&child, &parent.service, &mut p, &service);
+                    let child = plan::forked(&parent.proc_, &parent.service, p.tgid, &ruled);
+                    plan::carry(&child, &parent.service, &mut p, &service, &ruled);
                 }
             }
         }
@@ -410,7 +416,8 @@ impl Inner {
             // cgroup until it execs: same service, same rule.
             ProcEvent::Fork { parent_tgid, child_pid, child_tgid } if child_pid == child_tgid => {
                 if let Some(k) = self.known.get(&parent_tgid) {
-                    let proc_ = plan::forked(&k.proc_, &k.service, child_tgid);
+                    let ruled = |s: &ServiceId| self.rules.silences.contains_key(s) || self.rules.airlocked.contains(s);
+                    let proc_ = plan::forked(&k.proc_, &k.service, child_tgid, &ruled);
                     // start 0: unknown, the next scan reads it.
                     let c = Known { start: 0, proc_, service: k.service.clone() };
                     self.known.insert(child_tgid, c);

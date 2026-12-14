@@ -210,6 +210,9 @@ pub enum Requester {
     Known(Vec<ServiceId>),
     /// Its process couldn't be read (it exited, or another pid namespace).
     Unknown,
+    /// Known, but farfieldd forgot part of its history (too many
+    /// services): treated as known for refusals, unknown for loosening.
+    Unvouched(Vec<ServiceId>),
 }
 
 /// The kernel side of silencing: farfieldd's eBPF guard on Linux, a fake in
