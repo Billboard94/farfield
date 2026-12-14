@@ -30,8 +30,18 @@ farfield doctor                         # mode: watch+farfieldd
   checks the peer's credentials (`SO_PEERCRED`, and the groups of the peer
   process itself) again on every connection (SEC-2).
 - A member sees what `farfield` shows: every user's processes that hold
-  sockets, their remote addresses, executable paths and code hashes. Add only
-  people who may see that.
+  sockets, their remote addresses, executable paths and code hashes, and the
+  hostnames of those remote addresses (below). Add only people who may see
+  that.
+- **Passive hostnames.** Where systemd-resolved (252 or newer) runs,
+  farfieldd subscribes to its monitor interface
+  (`/run/systemd/resolve/io.systemd.Resolve.Monitor`, root only) and keeps
+  the names in the answers the resolver already gave, at most 8192, in
+  memory. It never sends a query (P2). A snapshot carries names only for the
+  remote addresses in that snapshot, so members learn the names of
+  connections they can see, not every name anyone on the machine looked up.
+  Without systemd-resolved, `farfield doctor` shows "passive hostnames" as
+  unavailable and the journal says why.
 - farfieldd keeps nothing: no history, no logs beyond refusals and errors in
   the journal.
 

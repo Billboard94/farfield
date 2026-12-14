@@ -62,17 +62,46 @@ if command -v systemd-analyze >/dev/null; then
   echo "unit: verified"
 fi
 
-# Diagnostic, not a check: what `resolvectl monitor` prints on this system,
-# for the passive-DNS parser's fixtures. (The query is the runner's own;
-# farfield and farfieldd never look anything up.)
-if command -v resolvectl >/dev/null; then
-  ( sudo timeout 6 resolvectl monitor --json=short >"$dir/monitor.jsonl" 2>"$dir/monitor.err" || true ) &
-  sleep 2
-  resolvectl query example.com >/dev/null 2>&1 || true
-  wait
-  echo "--- resolvectl monitor sample ($(resolvectl --version | head -1)):"
-  head -c 3000 "$dir/monitor.jsonl" || true
-  head -c 500 "$dir/monitor.err" || true
-  echo "--- end sample"
+# Passive hostnames (§6.4), where systemd-resolved runs: farfieldd hears
+# the answer to a lookup this script makes (the runner's own query: farfield
+# and farfieldd never look anything up) and names the held connection, and
+# only that one.
+if systemctl is-active --quiet systemd-resolved; then
+  sudo timeout 10 resolvectl monitor --json=short >"$dir/monitor.jsonl" 2>&1 &
+  mon=$!
+  sleep 1
+  python3 - "$dir/held" <<'PY' &
+import socket, sys, time
+s = socket.create_connection(("example.com", 443), timeout=10)
+open(sys.argv[1], "w").write(s.getpeername()[0])
+time.sleep(8)
+PY
+  held=$!
+  for _ in $(seq 50); do [ -s "$dir/held" ] && break; sleep 0.1; done
+  ip=$(cat "$dir/held")
+  sleep 1.5 # past farfieldd's sample cache
+  sg farfield -c "python3 - '$sock' '$ip'" <<'PY'
+import json, socket, sys
+sock, ip = sys.argv[1], sys.argv[2]
+c = socket.socket(socket.AF_UNIX); c.connect(sock); c.settimeout(10)
+c.sendall(b'{"v":1,"op":"snapshot"}\n')
+f = c.makefile("rb")
+d = json.loads(f.readline())
+assert d["capabilities"]["passive_dns"], d["capabilities"]
+names = {h[0]: h[1] for h in d["hostnames"]}
+assert names.get(ip) == "example.com", (ip, names)
+remotes = {s["remote"].rsplit(":", 1)[0].strip("[]") for s in d["sockets"] if s.get("remote")}
+assert set(names) <= remotes, ("names beyond this snapshot's remotes", set(names) - remotes)
+print(f"passive DNS: {ip} = example.com ({len(names)} names, all for current remotes)")
+PY
+  wait "$held" || true
+  wait "$mon" || true
+  echo "--- resolvectl monitor --json=short, for the parser's fixtures ($(resolvectl --version | head -1)):"
+  head -c 2000 "$dir/monitor.jsonl" || true
+  echo
+  echo "--- end"
+else
+  echo "passive DNS: skipped (no systemd-resolved)"
 fi
+
 echo "farfieldd integration: ok"

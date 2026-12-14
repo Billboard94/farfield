@@ -188,7 +188,9 @@ never write history.
   calls a resolver or opens an outbound socket, or if the binary imports
   resolver symbols (`scripts/privacy-check.sh`). `farfield doctor` checks its
   own sockets at run time.
-- **No reverse DNS.** Addresses are labelled from an offline table.
+- **No reverse DNS.** Addresses are labelled from an offline table. On Linux
+  with farfieldd, hostnames come from the answers systemd-resolved already
+  gave, never from a query.
 - **Metadata only.** Byte counts and endpoints, never contents.
 - **Minimal state.** Sessions and history live in memory. Only your
   preferences, trust and rules are written to disk.
@@ -201,7 +203,7 @@ never write history.
 | M1 watch: collectors, grouping, identity, labels, rules, TUI, CLI, inference watch | done |
 | M2 Farfield Shield (macOS): app, filter extension, bridge, rules sync, `release --all` fallback, uninstall cleanup | code done and tested (`swift test`, unsigned build). Not yet run as an installed extension: that needs a Developer ID with the Network Extension entitlement ([docs/shield.md](docs/shield.md)) |
 | M3 farfieldd (Linux): root helper, group-gated socket, full attribution, systemd unit | done. Tested end to end in CI on Ubuntu (`scripts/farfieldd-integration.sh`) |
-| M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history, `.deb`/`.rpm`/Homebrew packaging, draft releases. Open: passive DNS on Linux, the copy review, the website page. Not yet: a published release |
+| M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history, passive DNS on Linux (farfieldd), `.deb`/`.rpm`/Homebrew packaging, draft releases. Open: the copy review, the website page. Not yet: a published release |
 
 Differences from the spec (draft v0.2):
 

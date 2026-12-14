@@ -15,7 +15,7 @@ fn run() -> anyhow::Result<()> {
 
     use anyhow::Context;
     use farfield::ai::catalogue::Catalogue;
-    use farfield::collector::{linux::LinuxCollector, Collector, Depth};
+    use farfield::collector::{linux::LinuxCollector, resolved, Collector, Depth};
     use farfield::daemon::{self, Auth, Daemon, Options};
     use farfield::paths::Paths;
 
@@ -35,6 +35,8 @@ fn run() -> anyhow::Result<()> {
     };
     let catalogue = Catalogue::load(&paths.user_catalogue())?;
     let collector = LinuxCollector::new(Depth::Full, 1000, &paths, &catalogue)?;
+    let monitor = resolved::ResolvedMonitor::start(resolved::MONITOR_SOCKET.into());
+    let collector = resolved::WithHostnames::new(Box::new(collector), monitor);
     eprintln!("farfieldd {}: {} · serving {} to group {}", env!("CARGO_PKG_VERSION"), collector.describe(), opts.socket.display(), opts.group);
     let listener = daemon::bind(&opts.socket, Some(gid))?;
     Arc::new(Daemon::new(Box::new(collector), Auth::Group(gid))).run(listener)
