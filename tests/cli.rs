@@ -128,8 +128,8 @@ fn silence_without_a_helper_explains_and_changes_nothing() {
     let o = e.run(&["--fixture", f.to_str().unwrap(), "silence", "Spotify", "-y"]);
     assert_ne!(o.status.code(), Some(0));
     let err = String::from_utf8_lossy(&o.stderr);
-    // macOS points to the Shield; Linux explains it watches only.
-    assert!(err.contains("Shield") || err.contains("watches only"), "{err}");
+    // macOS points to the Shield; Linux to farfieldd's eBPF mode.
+    assert!(err.contains("Shield") || err.contains("eBPF mode"), "{err}");
     assert!(!Path::new(&e.dir.path().join("config/rules.toml")).exists(), "no rule written without enforcement");
 }
 

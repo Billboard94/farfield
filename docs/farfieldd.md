@@ -6,9 +6,11 @@ tables are closed to you. farfieldd runs as root and serves the full picture:
 every socket with its process, unit and code fingerprint, for watch and
 inference watch.
 
-**It is watch-only.** farfield doesn't block traffic on Linux (option C in
-§10.3). farfieldd refuses every rule operation. To silence an app on Linux,
-use OpenSnitch or Little Snitch for Linux.
+**It silences in eBPF mode.** With the `farfieldd-ebpf.conf` drop-in,
+farfieldd enforces `s` (silence), `b` (block a destination) and airlock for
+every member of the `farfield` group (see [Silencing](#silencing)). Without
+it, farfieldd only watches and refuses every rule operation, saying what is
+missing.
 
 ## Install
 
@@ -80,30 +82,88 @@ farfield doctor                         # mode: watch+farfieldd
 
   The programs read packet lengths, socket cookies and the addresses of
   the call, never a byte of a packet (P3). Unit tests pin the context
-  fields and helpers each one may use. They always allow the packet or
-  call. Counts are IP packet sizes since attachment. With it, Linux
+  fields and helpers each one may use. They allow every packet and call
+  unless a rule says otherwise (below). Counts are IP packet sizes since
+  attachment. With it, Linux
   capture is event-based and verdicts need no `*`. Some kernels refuse
   command names in these hooks; farfieldd logs that at start, and an
   exited owner is then shown by pid and cgroup. Needs Linux 5.7 or newer,
   cgroup v2, and CAP_BPF plus CAP_NET_ADMIN, which only the drop-in
   grants.
-- farfieldd keeps nothing: no history, no logs beyond refusals and errors in
-  the journal.
+- farfieldd keeps no history. It keeps the rule set (below), and logs rule
+  changes, refusals and errors to the journal.
+
+## Silencing
+
+In eBPF mode the same programs also enforce rules (§10.3). Nothing else is
+involved: no nftables or iptables rules, and no process is moved to another
+cgroup.
+
+- **What is refused.** For a silenced service, `connect` and UDP `sendmsg`
+  to a far-field address fail with `EPERM`, and packets between its sockets
+  and far-field peers are dropped, which cuts flows that were already open.
+  A silence with "LAN too" also refuses near-field addresses. Loopback is
+  never refused. A blocked destination (`b`) is refused for every process.
+  Airlock refuses the far field for the runtime and every process it
+  starts.
+- **How a service is matched.** farfieldd groups processes as farfield
+  does (§5.1). The guard holds:
+  - the process ids of every process whose service has a rule;
+  - the cgroup ids of silenced units, user scopes, Flatpak and Snap apps
+    (`app-gnome-firefox-1234.scope` counts as `firefox`);
+  - the socket cookies of their open sockets.
+
+  It follows new processes through the proc connector (fork and exec) and
+  new cgroups through inotify on `/sys/fs/cgroup`. It also reads `/proc`
+  and cgroupfs again every second while a rule exists, and in full every
+  10 s.
+- **Open connections.** A silence takes effect at once. farfieldd then
+  closes the silenced sockets with `SOCK_DESTROY`, as `ss -K` does, so
+  programs notice at once instead of timing out. Kernels built without
+  `CONFIG_INET_DIAG_DESTROY` can't do that: the flows are still cut, but
+  programs notice only when they time out. The `collector` line of
+  `farfield doctor` says so.
+- **Blocked attempts.** Each refused call is recorded (process, destination,
+  protocol) and reported in the next snapshot. That gives the
+  "attempts blocked" count, the BLOCKED verdict and airlock's evidence.
+  Dropped packets of an already open flow are not counted.
+- **Known gap.** A new process or cgroup is tagged once its event has been
+  read, which takes well under a second. Until then, a new process of a
+  silenced service that isn't in its unit's cgroup can open a flow; it is
+  cut once the process is tagged. Datagrams that arrive at a silenced
+  service's unconnected UDP socket are still delivered. A TCP connection to
+  a silenced listener completes its handshake but carries no data, and is
+  closed at the next sync. If events are lost, farfieldd reads everything
+  again and logs it.
+- **Rules.** The rule set lives in `/var/lib/farfield/rules.json` (the
+  Shield's format). farfieldd applies it before serving its first client,
+  and exits rather than serve without it. Rules for "until restart" end at
+  reboot. Every change is logged with the member's uid. Rules apply to the
+  whole machine: any member can silence any service, including other
+  users' services.
+- **Who may change rules.** A request from a silenced or airlocked service,
+  or from a process one of them started, can't change rules. If farfieldd
+  can't tell which process is asking, it may tighten rules but not loosen
+  them.
+- **When farfieldd stops.** The programs are BPF links that aren't pinned,
+  so if farfieldd stops or crashes, the kernel detaches them and traffic
+  flows normally. Nothing is left behind. While it is down, nothing is
+  silenced, and farfield says so. systemd restarts farfieldd within
+  seconds, and it applies its rules again.
 
 ## Protocol
 
-The §10.2 protocol, with three ops that do something:
+The §10.2 protocol:
 
 | Op | Reply |
 |---|---|
-| `hello` | `{"v":1,"caps":["attribution"],"version":"…"}` |
-| `snapshot` | the whole sample: `sockets`, `processes`, `process_count`, plus `capabilities` and `collector` |
-| `rules` | an empty rule set |
+| `hello` | `{"v":1,"caps":["attribution", …],"version":"…"}`, with `silence`, `block_dest` and `airlock` in eBPF mode |
+| `snapshot` | the whole sample: `sockets`, `processes`, `process_count`, `blocked`, plus `capabilities` and `collector` |
+| `rules` | the rule set farfieldd enforces |
+| `silence`, `release`, `release_all`, `block_dest`, `unblock_dest`, `airlock`, `zones` | an ack once the kernel enforces the change. Without eBPF mode, a refusal that says what is missing (`zones` is acknowledged) |
 
-`silence`, `release`, `release_all`, `block_dest`, `unblock_dest` and
-`airlock` are refused with the watch-only explanation. Requests are limited
-to 64 KiB, and replies to 64 MiB. Samples are shared between clients for
-0.9 s and only taken while someone asks.
+Requests are limited to 64 KiB, and replies to 64 MiB. Samples are shared
+between clients for 0.9 s and only taken while someone asks.
 
 ## Hardening
 
@@ -123,8 +183,8 @@ are cached by inode, never by path.
 
 ## Limits
 
-- UDP has no per-socket byte counters (§6.2); UDP rows show flows without
-  rates. An eBPF backend is planned for M4.
+- Without eBPF mode, UDP rows show flows without rates (Linux keeps no
+  per-socket UDP byte counters, §6.2), and nothing can be silenced.
 - AI runtimes come from the shipped catalogue and `/etc/farfield/ai_runtimes.toml`.
   A user's own `~/.config/farfield/ai_runtimes.toml` isn't read by the helper.
 - If farfieldd stops, farfield carries on with your own processes and says
@@ -135,4 +195,15 @@ are cached by inode, never by path.
 `scripts/farfieldd-integration.sh` runs in CI on Ubuntu. It starts the root
 helper and checks the socket's mode and group, that a non-member is refused,
 that a member gets full attribution, that rules are refused, that farfieldd
-holds no inet socket, and that the unit file verifies.
+holds no inet socket, and that the unit file verifies. In eBPF mode it also
+silences: a far-field address on `lo` stands in for the internet, and it
+checks that connections of a silenced program and of a silenced unit are
+refused while loopback still works, that the attempts reach the snapshot,
+that release restores them, and that killing farfieldd leaves nothing
+enforced.
+
+The guard programs are hand-assembled. Unit tests run them in a small BPF
+interpreter (`src/collector/ebpf/tests.rs`) and compare every decision with
+a reference function. The destination table is property-tested against
+farfield's own zone classification. The kernel's verifier sees them only in
+CI.

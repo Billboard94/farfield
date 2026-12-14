@@ -15,6 +15,7 @@ pub mod config;
 pub mod daemon;
 pub mod demo;
 pub mod doctor;
+pub mod enforce;
 pub mod engine;
 pub mod format;
 pub mod helper;

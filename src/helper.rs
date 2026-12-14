@@ -319,9 +319,7 @@ impl Kind {
     pub fn missing_text(self) -> &'static str {
         match self {
             Kind::Shield => "Watching only. Silencing on macOS needs Farfield Shield, which this release does not include yet (see docs/shield.md).",
-            Kind::Farfieldd => {
-                "farfield watches only on Linux: it does not block traffic (§10.3). To silence an app on Linux, use Little Snitch for Linux or OpenSnitch."
-            }
+            Kind::Farfieldd => "Watching only. Silencing on Linux needs farfieldd in its eBPF mode (the farfieldd-ebpf.conf drop-in; see docs/farfieldd.md).",
         }
     }
 }

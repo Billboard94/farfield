@@ -12,11 +12,13 @@ use crate::format;
 use crate::model::{Millis, Verdict};
 
 /// What farfield cannot see (§6.6). Shown in `doctor`, `?` and the receipt.
-pub const LIMITATIONS: [&str; 4] = [
+pub const LIMITATIONS: &[&str] = &[
     "traffic from other devices on the network",
     "traffic inside a VPN or proxy process (the VPN client is shown as the talker)",
     "kernel-originated traffic (some NFS, IPsec, kernel-level WireGuard)",
     "short-lived flows between samples, unless an event-based backend is active",
+    #[cfg(target_os = "linux")]
+    "a new process of a silenced service can reach the far field until farfieldd tags it (well under a second; the flow is then cut)",
 ];
 
 pub const FOOTER: &str = "Observed, not guaranteed. farfield sees this machine's sockets only; see `farfield doctor`.";

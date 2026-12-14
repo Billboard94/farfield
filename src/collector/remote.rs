@@ -64,7 +64,7 @@ impl Collector for RemoteCollector {
             return Ok(s);
         }
         let mut s = self.local.sample()?;
-        s.warnings.push("farfieldd is not answering: showing your own processes only until it is back.".into());
+        s.warnings.push("farfieldd is not answering: showing your own processes only, and nothing is silenced, until it is back.".into());
         Ok(s)
     }
 

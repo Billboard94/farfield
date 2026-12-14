@@ -1,11 +1,13 @@
-//! Event-based capture on Linux (§6.1, F-OBS-5, M4): eBPF on the root cgroup.
+//! Event-based capture and silencing on Linux (§6.1, §10.3): eBPF on the
+//! root cgroup.
 //!
-//! Two kinds of tiny programs, attached to the root cgroup:
+//! Three kinds of tiny programs, attached to the root cgroup:
 //!
-//! - **Counters** (cgroup-skb ingress and egress) add each packet's length to
+//! - **Packets** (cgroup-skb ingress and egress) add each packet's length to
 //!   a per-socket counter keyed by the kernel's socket cookie. They give UDP
 //!   and QUIC sockets the byte counts Linux doesn't keep, and short-lived
-//!   flows their bytes.
+//!   flows their bytes. They also drop the packets of a silenced socket to
+//!   or from a far-field peer (below), and those are not counted.
 //! - **Flow records** note, per socket cookie *and peer*, who (pid, uid,
 //!   command name, cgroup), which peer (address, port, protocol) and when:
 //!   cgroup sock_addr hooks on `connect` (IPv4, IPv6) and UDP `sendmsg`,
@@ -13,18 +15,25 @@
 //!   and a sock_ops program for TCP connections a local server accepts
 //!   (owned by the listener on that port). Datagrams a UDP server only
 //!   receives are not recorded: remote senders could otherwise fill the
-//!   map. A flow that opens and
-//!   closes between two samples is then still reported, once, with its
-//!   bytes. The programs count their inserts, so records lost to the map's
-//!   eviction are noticed rather than silently missing.
+//!   map. A flow that opens and closes between two samples is then still
+//!   reported, once, with its bytes. The programs count their inserts, so
+//!   records lost to the map's eviction are noticed rather than silently
+//!   missing. The `connect` and `sendmsg` hooks first apply the guard: a
+//!   refused call fails with `EPERM`, gets an attempt record instead of a
+//!   flow record, and sends nothing.
+//! - **The guard** (in the packet and `connect`/`sendmsg` programs) finds
+//!   the owner's rule (by process, cgroup or socket cookie, in maps
+//!   farfieldd keeps up to date) and the destination's zone (an LPM trie of
+//!   near, loopback and blocked ranges), and refuses exactly what
+//!   [`decide`] refuses. With empty maps it refuses nothing.
 //!
-//! The collector matches both maps to sock_diag, which reports the same
-//! cookie. The programs read the packet length, the cookie and the call's
-//! destination, never a byte of the packet (P3), and always allow the
-//! packet or call. The bytecode is assembled here, instruction by
-//! instruction, so no BPF toolchain is needed to build farfield. The
-//! attachments are BPF links: they go away with farfieldd, even if it
-//! crashes.
+//! The collector matches the records and counters to sock_diag, which
+//! reports the same cookie. The programs read the packet length, socket
+//! cookies and fields, and the call's destination, never a byte of the
+//! packet (P3). The bytecode is assembled here, instruction by instruction,
+//! so no BPF toolchain is needed to build farfield; the tests run it on a
+//! small interpreter against [`decide`]. The attachments are BPF links:
+//! they go away with farfieldd, even if it crashes, and so does every rule.
 //!
 //! Needs Linux 5.7 or newer (5.11 or newer for map memory without
 //! RLIMIT_MEMLOCK), cgroup v2, and CAP_BPF with CAP_NET_ADMIN; farfieldd's
@@ -37,6 +46,97 @@ pub const MAX_SOCKETS: u32 = 65_536;
 pub const VALUE_SIZE: u32 = 16;
 /// Flow record value, see [`FlowRecord::parse`].
 pub const FLOW_SIZE: u32 = 64;
+
+// ------------------------------------------------------------------ guard
+
+/// Destination flags in the LPM trie. An address without an entry is far.
+pub const NEAR: u32 = 1;
+/// Loopback and unspecified addresses: never refused for a silence, even
+/// one with `lan`.
+pub const LOOPBACK: u32 = 2;
+/// A blocked destination (`b`, §8.3): refused for every owner.
+pub const BLOCKED: u32 = 4;
+/// Owner value: the rule's slot (attempts name it), and whether the rule
+/// also covers the near field (`silence --lan`).
+pub const SLOT_MASK: u32 = 0x00ff_ffff;
+pub const LAN: u32 = 1 << 30;
+/// The slot of attempts refused because of a blocked destination.
+pub const BLOCK_SLOT: u32 = 0;
+/// LPM key: prefix length, then 16 address bytes (IPv4 as IPv4-mapped).
+pub const LPM_KEY_SIZE: u32 = 20;
+pub const ATTEMPT_KEY_SIZE: u32 = 32;
+/// Owners (processes, cgroups, sockets) a rule set can tag.
+pub const MAX_OWNERS: u32 = 65_536;
+pub const MAX_DESTS: u32 = 8_192;
+pub const MAX_ATTEMPTS: u32 = 4_096;
+
+/// Whether the guard refuses a call or packet: `owner` is the owner's
+/// value (0 = no rule), `flags` the destination's. The reference the
+/// programs are tested against.
+pub fn decide(owner: u32, flags: u32) -> bool {
+    if flags & BLOCKED != 0 {
+        return true;
+    }
+    if owner == 0 || flags & LOOPBACK != 0 {
+        return false;
+    }
+    if flags & NEAR == 0 {
+        return true;
+    }
+    owner & LAN != 0
+}
+
+/// One refused call, as the guard recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptRecord {
+    pub slot: u32,
+    pub tgid: u32,
+    pub protocol: u8,
+    pub remote: std::net::SocketAddr,
+}
+
+impl AttemptRecord {
+    pub fn parse(k: &[u8]) -> Option<Self> {
+        if k.len() < ATTEMPT_KEY_SIZE as usize {
+            return None;
+        }
+        let ip = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&k[16..32]).ok()?).to_canonical();
+        Some(AttemptRecord {
+            slot: u32::from_ne_bytes(k[0..4].try_into().ok()?),
+            tgid: u32::from_ne_bytes(k[4..8].try_into().ok()?),
+            protocol: k[9],
+            remote: std::net::SocketAddr::new(ip, u16::from_be_bytes([k[10], k[11]])),
+        })
+    }
+}
+
+/// An LPM-trie key for a network (IPv4 as IPv4-mapped IPv6).
+pub fn lpm_key(prefix: u32, addr: [u8; 16]) -> [u8; LPM_KEY_SIZE as usize] {
+    let mut k = [0u8; LPM_KEY_SIZE as usize];
+    k[..4].copy_from_slice(&prefix.to_ne_bytes());
+    k[4..].copy_from_slice(&addr);
+    k
+}
+
+/// The maps the guard reads, by fd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardFds {
+    /// tgid (u32) → owner value
+    pub tgids: i32,
+    /// cgroup v2 id (u64) → owner value
+    pub cgroups: i32,
+    /// socket cookie (u64) → owner value
+    pub cookies: i32,
+    /// LPM trie → destination flags
+    pub dests: i32,
+    /// [0]: some destination is blocked, so every socket's packets are
+    /// checked, not only those of owners with a rule.
+    pub config: i32,
+    /// attempt key → count (LRU)
+    pub attempts: i32,
+}
+
+// ------------------------------------------------------------------ asm
 
 /// One `struct bpf_insn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +169,7 @@ impl Insn {
 const MOV64_REG: u8 = 0xbf;
 const MOV64_IMM: u8 = 0xb7;
 const ADD64_IMM: u8 = 0x07;
+const AND64_IMM: u8 = 0x57;
 const RSH64_IMM: u8 = 0x77;
 const LDX_W: u8 = 0x61;
 const STX_DW: u8 = 0x7b;
@@ -76,10 +177,15 @@ const STX_W: u8 = 0x63;
 const STX_H: u8 = 0x6b;
 const STX_B: u8 = 0x73;
 const ST_DW: u8 = 0x7a;
+const ST_W: u8 = 0x62;
+const ST_B: u8 = 0x72;
 /// `lock *(u64 *)(dst + off) += src` (BPF_XADD; BPF_ATOMIC with BPF_ADD).
 const ATOMIC_ADD_DW: u8 = 0xdb;
 const LD_IMM64: u8 = 0x18;
 const JEQ_IMM: u8 = 0x15;
+const JNE_IMM: u8 = 0x55;
+/// `if dst & imm goto`
+const JSET_IMM: u8 = 0x45;
 const JA: u8 = 0x05;
 const CALL: u8 = 0x85;
 const EXIT: u8 = 0x95;
@@ -92,7 +198,9 @@ const FN_GET_CURRENT_PID_TGID: i32 = 14;
 const FN_GET_CURRENT_UID_GID: i32 = 15;
 const FN_GET_CURRENT_COMM: i32 = 16;
 const FN_GET_SOCKET_COOKIE: i32 = 46;
+const FN_SKB_CGROUP_ID: i32 = 79;
 const FN_GET_CURRENT_CGROUP_ID: i32 = 80;
+const BPF_ANY: i32 = 0;
 const BPF_NOEXIST: i32 = 1;
 
 pub const R0: u8 = 0;
@@ -101,84 +209,16 @@ const R2: u8 = 2;
 const R3: u8 = 3;
 const R4: u8 = 4;
 const R6: u8 = 6;
+const R7: u8 = 7;
+const R8: u8 = 8;
+const R9: u8 = 9;
 const R10: u8 = 10;
 
-/// `offsetof(struct __sk_buff, len)`.
-const SKB_LEN: i16 = 0;
-const KEY: i16 = -8;
-const VALUE: i16 = -24;
+/// The bytes `00 00 ff ff`, as a stored u32: the third word of an
+/// IPv4-mapped IPv6 address.
+const MAPPED_WORD: i32 = i32::from_ne_bytes([0, 0, 0xff, 0xff]);
 
-/// A two-slot map load.
-fn load_map(dst: u8, map_fd: i32) -> [Insn; 2] {
-    [Insn::new(LD_IMM64, dst, PSEUDO_MAP_FD, 0, map_fd), Insn::new(0, 0, 0, 0, 0)]
-}
-
-/// The counting program for one direction. `egress` picks the half of the
-/// value it adds to.
-///
-/// ```text
-///  0  r6 = r1                          ctx
-///  1  call get_socket_cookie
-///  2  if r0 == 0 goto out              no socket
-///  3  *(u64 *)(r10 - 8) = r0           key
-///  4  r1 = map (2 slots)
-///  6  r2 = r10; r2 += -8
-///  8  call map_lookup_elem
-///  9  if r0 == 0 goto insert
-/// 10  r1 = skb->len
-/// 11  lock *(u64 *)(r0 + half) += r1
-/// 12  goto out
-/// 13  insert: value = {0, 0}; value[half] = skb->len
-/// 17  r1 = map; r2 = &key; r3 = &value; r4 = BPF_NOEXIST
-/// 24  call map_update_elem             (a racing insert loses one packet)
-/// 25  out: r0 = 1                      always pass
-/// 26  exit
-/// ```
-pub fn counter_program(map_fd: i32, egress: bool) -> Vec<Insn> {
-    let half: i16 = if egress { 8 } else { 0 };
-    let mut p = vec![
-        Insn::new(MOV64_REG, R6, R1, 0, 0),
-        Insn::new(CALL, 0, 0, 0, FN_GET_SOCKET_COOKIE),
-        Insn::new(JEQ_IMM, R0, 0, 22, 0),
-        Insn::new(STX_DW, R10, R0, KEY, 0),
-    ];
-    p.extend(load_map(R1, map_fd));
-    p.extend([
-        Insn::new(MOV64_REG, R2, R10, 0, 0),
-        Insn::new(ADD64_IMM, R2, 0, 0, KEY as i32),
-        Insn::new(CALL, 0, 0, 0, FN_MAP_LOOKUP_ELEM),
-        Insn::new(JEQ_IMM, R0, 0, 3, 0),
-        Insn::new(LDX_W, R1, R6, SKB_LEN, 0),
-        Insn::new(ATOMIC_ADD_DW, R0, R1, half, 0),
-        Insn::new(JA, 0, 0, 12, 0),
-        // insert
-        Insn::new(ST_DW, R10, 0, VALUE, 0),
-        Insn::new(ST_DW, R10, 0, VALUE + 8, 0),
-        Insn::new(LDX_W, R1, R6, SKB_LEN, 0),
-        Insn::new(STX_DW, R10, R1, VALUE + half, 0),
-    ]);
-    p.extend(load_map(R1, map_fd));
-    p.extend([
-        Insn::new(MOV64_REG, R2, R10, 0, 0),
-        Insn::new(ADD64_IMM, R2, 0, 0, KEY as i32),
-        Insn::new(MOV64_REG, R3, R10, 0, 0),
-        Insn::new(ADD64_IMM, R3, 0, 0, VALUE as i32),
-        Insn::new(MOV64_IMM, R4, 0, 0, BPF_NOEXIST),
-        Insn::new(CALL, 0, 0, 0, FN_MAP_UPDATE_ELEM),
-        // out
-        Insn::new(MOV64_IMM, R0, 0, 0, 1),
-        Insn::new(EXIT, 0, 0, 0, 0),
-    ]);
-    p
-}
-
-// ------------------------------------------------------------ flow records
-
-const ST_W: u8 = 0x62;
-const JNE_IMM: u8 = 0x55;
-const FN_MAP_LOOKUP: i32 = FN_MAP_LOOKUP_ELEM;
-
-/// A tiny assembler with forward labels, for the flow programs.
+/// A tiny assembler with forward labels.
 struct Asm {
     p: Vec<Insn>,
     /// (instruction index, label)
@@ -199,23 +239,173 @@ impl Asm {
         self.i(Insn::new(code, dst, 0, 0, imm))
     }
     fn label(&mut self, l: &'static str) -> &mut Self {
+        assert!(!self.labels.iter().any(|(n, _)| *n == l), "label {l} defined twice");
         self.labels.push((l, self.p.len()));
         self
+    }
+    fn map(&mut self, dst: u8, fd: i32) -> &mut Self {
+        self.i(Insn::new(LD_IMM64, dst, PSEUDO_MAP_FD, 0, fd)).i(Insn::new(0, 0, 0, 0, 0))
+    }
+    /// `r0 = map_lookup_elem(map, r10 + key)`
+    fn lookup(&mut self, fd: i32, key: i16) -> &mut Self {
+        self.map(R1, fd).i(Insn::new(MOV64_REG, R2, R10, 0, 0)).i(Insn::new(ADD64_IMM, R2, 0, 0, key as i32)).i(Insn::new(CALL, 0, 0, 0, FN_MAP_LOOKUP_ELEM))
+    }
+    /// `r0 = map_update_elem(map, r10 + key, r10 + value, flags)`
+    fn update(&mut self, fd: i32, key: i16, value: i16, flags: i32) -> &mut Self {
+        self.map(R1, fd)
+            .i(Insn::new(MOV64_REG, R2, R10, 0, 0))
+            .i(Insn::new(ADD64_IMM, R2, 0, 0, key as i32))
+            .i(Insn::new(MOV64_REG, R3, R10, 0, 0))
+            .i(Insn::new(ADD64_IMM, R3, 0, 0, value as i32))
+            .i(Insn::new(MOV64_IMM, R4, 0, 0, flags))
+            .i(Insn::new(CALL, 0, 0, 0, FN_MAP_UPDATE_ELEM))
     }
     fn finish(mut self) -> Vec<Insn> {
         for (at, l) in &self.fixups {
             let to = self.labels.iter().find(|(n, _)| n == l).map(|(_, i)| *i).expect("label defined");
+            assert!(to > *at, "jumps go forward");
             self.p[*at].off = (to - at - 1) as i16;
         }
         self.p
     }
 }
 
-// Stack: the record value at V (64 bytes), its key at K (32 bytes), and the
-// insert counter's array key at Z.
+/// The guard's lookups and decision, shared by both kinds of program. On
+/// entry r7 holds the owner value (0 = none) and the LPM key is on the
+/// stack at `lpm`; on exit r8 holds the destination flags and control is
+/// at `blocked`, `deny` or `allow`, as [`decide`] says.
+fn guard_tail(a: &mut Asm, dests: i32, lpm: i16, blocked: &'static str, deny: &'static str, allow: &'static str) {
+    a.lookup(dests, lpm)
+        .i(Insn::new(MOV64_IMM, R8, 0, 0, 0))
+        .jump(JEQ_IMM, R0, 0, "g_flags")
+        .i(Insn::new(LDX_W, R8, R0, 0, 0))
+        .label("g_flags")
+        .jump(JSET_IMM, R8, BLOCKED as i32, blocked)
+        .jump(JEQ_IMM, R7, 0, allow)
+        .jump(JSET_IMM, R8, LOOPBACK as i32, allow)
+        .jump(JSET_IMM, R8, NEAR as i32, "g_near")
+        .jump(JA, 0, 0, deny)
+        .label("g_near")
+        .jump(JSET_IMM, R7, LAN as i32, deny)
+        .jump(JA, 0, 0, allow);
+}
+
+/// An IPv4 address from the context at `ctx_off`, as an IPv4-mapped LPM
+/// key at `lpm` (prefix length 128).
+fn lpm_key_v4(a: &mut Asm, lpm: i16, ctx_off: i16) {
+    a.i(Insn::new(ST_W, R10, 0, lpm, 128))
+        .i(Insn::new(ST_W, R10, 0, lpm + 4, 0))
+        .i(Insn::new(ST_W, R10, 0, lpm + 8, 0))
+        .i(Insn::new(ST_W, R10, 0, lpm + 12, MAPPED_WORD))
+        .i(Insn::new(LDX_W, R1, R6, ctx_off, 0))
+        .i(Insn::new(STX_W, R10, R1, lpm + 16, 0));
+}
+
+/// An IPv6 address from the context at `ctx_off` (four words), as an LPM
+/// key at `lpm`.
+fn lpm_key_v6(a: &mut Asm, lpm: i16, ctx_off: i16) {
+    a.i(Insn::new(ST_W, R10, 0, lpm, 128));
+    for w in 0..4 {
+        a.i(Insn::new(LDX_W, R1, R6, ctx_off + 4 * w, 0)).i(Insn::new(STX_W, R10, R1, lpm + 4 + 4 * w, 0));
+    }
+}
+
+// ---------------------------------------------------------------- packets
+
+// `struct __sk_buff` offsets.
+const SKB_LEN: i16 = 0;
+const SKB_FAMILY: i16 = 88;
+const SKB_REMOTE_IP4: i16 = 92;
+const SKB_REMOTE_IP6: i16 = 100;
+// Stack of the packet program.
+const KEY: i16 = -8;
+const VALUE: i16 = -24;
+const S_OKEY: i16 = -32;
+const S_LPM: i16 = -56;
+const S_CFG: i16 = -60;
+
+/// The packet program for one direction. `egress` picks the half of the
+/// counter it adds to; `skb_cgroup` whether it may ask for the socket's
+/// cgroup (else owners are matched by socket cookie only).
+///
+/// ```text
+///  cookie = get_socket_cookie(skb)           no socket: pass
+///  owner  = cookies[cookie] ?: cgroups[skb_cgroup_id(skb)] ?: 0
+///  if !owner && !config[0]: count            (the common case: no lookup)
+///  flags  = dests[peer]
+///  if decide(owner, flags): drop             (r0 = 0, not counted)
+///  count: counters[cookie][half] += skb->len (insert if new)
+///  pass:  r0 = 1
+/// ```
+pub fn skb_program(counters: i32, g: GuardFds, egress: bool, skb_cgroup: bool) -> Vec<Insn> {
+    let half: i16 = if egress { 8 } else { 0 };
+    let mut a = Asm::new();
+    a.i(Insn::new(MOV64_REG, R6, R1, 0, 0))
+        .i(Insn::new(CALL, 0, 0, 0, FN_GET_SOCKET_COOKIE))
+        .jump(JEQ_IMM, R0, 0, "pass")
+        .i(Insn::new(STX_DW, R10, R0, KEY, 0))
+        .i(Insn::new(MOV64_IMM, R7, 0, 0, 0))
+        .lookup(g.cookies, KEY)
+        .jump(JEQ_IMM, R0, 0, "cg")
+        .i(Insn::new(LDX_W, R7, R0, 0, 0))
+        .jump(JA, 0, 0, "owner")
+        .label("cg");
+    if skb_cgroup {
+        a.i(Insn::new(MOV64_REG, R1, R6, 0, 0))
+            .i(Insn::new(CALL, 0, 0, 0, FN_SKB_CGROUP_ID))
+            .i(Insn::new(STX_DW, R10, R0, S_OKEY, 0))
+            .lookup(g.cgroups, S_OKEY)
+            .jump(JEQ_IMM, R0, 0, "owner")
+            .i(Insn::new(LDX_W, R7, R0, 0, 0));
+    }
+    a.label("owner")
+        .jump(JNE_IMM, R7, 0, "dest")
+        .i(Insn::new(ST_W, R10, 0, S_CFG, 0))
+        .lookup(g.config, S_CFG)
+        .jump(JEQ_IMM, R0, 0, "count")
+        .i(Insn::new(LDX_W, R1, R0, 0, 0))
+        .jump(JEQ_IMM, R1, 0, "count")
+        .label("dest")
+        .i(Insn::new(LDX_W, R1, R6, SKB_FAMILY, 0))
+        .jump(JNE_IMM, R1, 2, "v6");
+    lpm_key_v4(&mut a, S_LPM, SKB_REMOTE_IP4);
+    a.jump(JA, 0, 0, "key").label("v6");
+    lpm_key_v6(&mut a, S_LPM, SKB_REMOTE_IP6);
+    a.label("key");
+    guard_tail(&mut a, g.dests, S_LPM, "drop", "drop", "count");
+    a.label("drop").i(Insn::new(MOV64_IMM, R0, 0, 0, 0)).i(Insn::new(EXIT, 0, 0, 0, 0));
+    a.label("count")
+        .lookup(counters, KEY)
+        .jump(JEQ_IMM, R0, 0, "insert")
+        .i(Insn::new(LDX_W, R1, R6, SKB_LEN, 0))
+        .i(Insn::new(ATOMIC_ADD_DW, R0, R1, half, 0))
+        .jump(JA, 0, 0, "pass")
+        .label("insert")
+        .i(Insn::new(ST_DW, R10, 0, VALUE, 0))
+        .i(Insn::new(ST_DW, R10, 0, VALUE + 8, 0))
+        .i(Insn::new(LDX_W, R1, R6, SKB_LEN, 0))
+        .i(Insn::new(STX_DW, R10, R1, VALUE + half, 0))
+        // A racing insert loses one packet's count.
+        .update(counters, KEY, VALUE, BPF_NOEXIST)
+        .label("pass")
+        .i(Insn::new(MOV64_IMM, R0, 0, 0, 1))
+        .i(Insn::new(EXIT, 0, 0, 0, 0));
+    a.finish()
+}
+
+// ------------------------------------------------------------ flow records
+
+// Stack of the record programs: the record value at V (64 bytes), its key
+// at K (32 bytes), and the insert counter's array key at Z.
 const V: i16 = -64;
 const K: i16 = -96;
 const Z: i16 = -100;
+// The guard's part of the stack: the owner key, the LPM key, the attempt
+// key and its value.
+const G_OKEY: i16 = -112;
+const G_LPM: i16 = -136;
+const A_KEY: i16 = -168;
+const A_VAL: i16 = -176;
 // Value fields (FlowRecord::parse reads the same offsets).
 const V_TGID: i16 = V;
 const V_UID: i16 = V + 4;
@@ -282,25 +472,15 @@ fn record_prologue(a: &mut Asm) {
 }
 
 /// Closing shared by both: insert once per (socket, destination), count
-/// the insert, always allow.
+/// the insert, allow.
 fn record_epilogue(a: &mut Asm, map_fd: i32, inserts_fd: i32) {
-    a.i(Insn::new(CALL, 0, 0, 0, FN_KTIME_GET_NS)).i(Insn::new(STX_DW, R10, R0, V_OPENED, 0));
-    let [l0, l1] = load_map(R1, map_fd);
-    a.i(l0).i(l1);
-    a.i(Insn::new(MOV64_REG, R2, R10, 0, 0))
-        .i(Insn::new(ADD64_IMM, R2, 0, 0, K as i32))
-        .i(Insn::new(MOV64_REG, R3, R10, 0, 0))
-        .i(Insn::new(ADD64_IMM, R3, 0, 0, V as i32))
-        .i(Insn::new(MOV64_IMM, R4, 0, 0, BPF_NOEXIST))
-        .i(Insn::new(CALL, 0, 0, 0, FN_MAP_UPDATE_ELEM))
+    a.i(Insn::new(CALL, 0, 0, 0, FN_KTIME_GET_NS))
+        .i(Insn::new(STX_DW, R10, R0, V_OPENED, 0))
+        .update(map_fd, K, V, BPF_NOEXIST)
         // Already recorded (or the map refused): nothing new to count.
         .jump(JNE_IMM, R0, 0, "out")
-        .i(Insn::new(ST_W, R10, 0, Z, 0));
-    let [c0, c1] = load_map(R1, inserts_fd);
-    a.i(c0).i(c1);
-    a.i(Insn::new(MOV64_REG, R2, R10, 0, 0))
-        .i(Insn::new(ADD64_IMM, R2, 0, 0, Z as i32))
-        .i(Insn::new(CALL, 0, 0, 0, FN_MAP_LOOKUP))
+        .i(Insn::new(ST_W, R10, 0, Z, 0))
+        .lookup(inserts_fd, Z)
         .jump(JEQ_IMM, R0, 0, "out")
         .i(Insn::new(MOV64_IMM, R1, 0, 0, 1))
         .i(Insn::new(ATOMIC_ADD_DW, R0, R1, 0, 0))
@@ -309,20 +489,75 @@ fn record_epilogue(a: &mut Asm, map_fd: i32, inserts_fd: i32) {
         .i(Insn::new(EXIT, 0, 0, 0, 0));
 }
 
-/// The record program for a cgroup sock_addr hook (`connect` or UDP
-/// `sendmsg`) of one family: who (pid, uid, cgroup, command name), the
-/// destination and when, once per socket and destination (until a sample
-/// consumes the record). Always allows the call.
-pub fn flow_program(map_fd: i32, inserts_fd: i32, v6: bool, h: FlowHelpers) -> Vec<Insn> {
+/// The program for a cgroup sock_addr hook (`connect` or UDP `sendmsg`) of
+/// one family.
+///
+/// First the guard: the owner's rule (by tgid, then by cgroup) and the
+/// destination's flags. A refused call gets an attempt record (rule slot,
+/// tgid, destination; counted) and fails with `EPERM`. Otherwise the flow
+/// record: who (pid, uid, cgroup, command name), the destination and when,
+/// once per socket and destination (until a sample consumes the record).
+pub fn flow_program(map_fd: i32, inserts_fd: i32, g: GuardFds, v6: bool, h: FlowHelpers) -> Vec<Insn> {
+    let family = if v6 { 10 } else { 2 };
     let mut a = Asm::new();
-    a.i(Insn::new(MOV64_REG, R6, R1, 0, 0));
-    record_prologue(&mut a);
-    a.i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_PID_TGID))
+    a.i(Insn::new(MOV64_REG, R6, R1, 0, 0))
+        .i(Insn::new(MOV64_IMM, R7, 0, 0, 0))
+        .i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_PID_TGID))
         .i(Insn::new(RSH64_IMM, R0, 0, 0, 32))
-        .i(Insn::new(STX_W, R10, R0, V_TGID, 0))
+        .i(Insn::new(MOV64_REG, R9, R0, 0, 0))
+        .i(Insn::new(STX_W, R10, R0, G_OKEY, 0))
+        .lookup(g.tgids, G_OKEY)
+        .jump(JEQ_IMM, R0, 0, "cg")
+        .i(Insn::new(LDX_W, R7, R0, 0, 0))
+        .jump(JA, 0, 0, "owner")
+        .label("cg");
+    if h.cgroup {
+        a.i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_CGROUP_ID))
+            .i(Insn::new(STX_DW, R10, R0, G_OKEY, 0))
+            .lookup(g.cgroups, G_OKEY)
+            .jump(JEQ_IMM, R0, 0, "owner")
+            .i(Insn::new(LDX_W, R7, R0, 0, 0));
+    }
+    a.label("owner");
+    if v6 {
+        lpm_key_v6(&mut a, G_LPM, SA_USER_IP6);
+    } else {
+        lpm_key_v4(&mut a, G_LPM, SA_USER_IP4);
+    }
+    guard_tail(&mut a, g.dests, G_LPM, "block", "deny", "allow");
+    a.label("block").i(Insn::new(MOV64_IMM, R7, 0, 0, BLOCK_SLOT as i32)).label("deny");
+    for i in 0..4 {
+        a.i(Insn::new(ST_DW, R10, 0, A_KEY + 8 * i, 0));
+    }
+    a.i(Insn::new(MOV64_REG, R1, R7, 0, 0))
+        .i(Insn::new(AND64_IMM, R1, 0, 0, SLOT_MASK as i32))
+        .i(Insn::new(STX_W, R10, R1, A_KEY, 0))
+        .i(Insn::new(STX_W, R10, R9, A_KEY + 4, 0))
+        .i(Insn::new(ST_B, R10, 0, A_KEY + 8, family))
+        .i(Insn::new(LDX_W, R1, R6, SA_PROTOCOL, 0))
+        .i(Insn::new(STX_B, R10, R1, A_KEY + 9, 0))
+        .i(Insn::new(LDX_W, R1, R6, SA_USER_PORT, 0))
+        .i(Insn::new(STX_H, R10, R1, A_KEY + 10, 0));
+    for w in 0..4 {
+        a.i(Insn::new(LDX_W, R1, R10, G_LPM + 4 + 4 * w, 0)).i(Insn::new(STX_W, R10, R1, A_KEY + 16 + 4 * w, 0));
+    }
+    a.lookup(g.attempts, A_KEY)
+        .jump(JEQ_IMM, R0, 0, "a_new")
+        .i(Insn::new(MOV64_IMM, R1, 0, 0, 1))
+        .i(Insn::new(ATOMIC_ADD_DW, R0, R1, 0, 0))
+        .jump(JA, 0, 0, "denied")
+        .label("a_new")
+        .i(Insn::new(ST_DW, R10, 0, A_VAL, 1))
+        .update(g.attempts, A_KEY, A_VAL, BPF_ANY)
+        .label("denied")
+        .i(Insn::new(MOV64_IMM, R0, 0, 0, 0))
+        .i(Insn::new(EXIT, 0, 0, 0, 0))
+        .label("allow");
+    record_prologue(&mut a);
+    a.i(Insn::new(STX_W, R10, R9, V_TGID, 0))
         .i(Insn::new(CALL, 0, 0, 0, FN_GET_CURRENT_UID_GID))
         .i(Insn::new(STX_W, R10, R0, V_UID, 0))
-        .i(Insn::new(MOV64_IMM, R1, 0, 0, if v6 { 10 } else { 2 }))
+        .i(Insn::new(MOV64_IMM, R1, 0, 0, family))
         .i(Insn::new(STX_B, R10, R1, V_FAMILY, 0))
         .i(Insn::new(STX_B, R10, R1, K_FAMILY, 0))
         .i(Insn::new(LDX_W, R1, R6, SA_PROTOCOL, 0))
@@ -360,6 +595,8 @@ pub fn flow_program(map_fd: i32, inserts_fd: i32, v6: bool, h: FlowHelpers) -> V
 /// The record program for accepted TCP connections (sock_ops, passive
 /// establish): the peer and the local port, marked inbound. It runs
 /// outside the owner's context, so the owner is the listener on that port.
+/// sock_ops can't refuse anything: the packet programs drop the traffic of
+/// a silenced listener's connections.
 pub fn accept_program(map_fd: i32, inserts_fd: i32) -> Vec<Insn> {
     let mut a = Asm::new();
     a.i(Insn::new(MOV64_REG, R6, R1, 0, 0)).i(Insn::new(LDX_W, R1, R6, SO_OP, 0)).jump(JNE_IMM, R1, BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB, "out");
@@ -462,7 +699,7 @@ pub fn key_cookie(key: &FlowKey) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-pub use sys::Ebpf;
+pub use sys::{Ebpf, Guard, GuardMap};
 
 #[cfg(target_os = "linux")]
 mod sys {
@@ -471,16 +708,23 @@ mod sys {
 
     use anyhow::{bail, Context, Result};
 
-    use super::{accept_program, counter_program, flow_program, FlowHelpers, FlowKey, FlowRecord, Insn, FLOW_KEY_SIZE, FLOW_SIZE, MAX_SOCKETS, VALUE_SIZE};
+    use super::{
+        accept_program, flow_program, skb_program, AttemptRecord, FlowHelpers, FlowKey, FlowRecord, GuardFds, Insn, ATTEMPT_KEY_SIZE, FLOW_KEY_SIZE, FLOW_SIZE,
+        LPM_KEY_SIZE, MAX_ATTEMPTS, MAX_DESTS, MAX_OWNERS, MAX_SOCKETS, VALUE_SIZE,
+    };
 
     const BPF_MAP_CREATE: libc::c_long = 0;
     const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
+    const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
     const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
     const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
     const BPF_PROG_LOAD: libc::c_long = 5;
     const BPF_LINK_CREATE: libc::c_long = 28;
+    const BPF_MAP_TYPE_HASH: u32 = 1;
     const BPF_MAP_TYPE_ARRAY: u32 = 2;
     const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+    const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
+    const BPF_F_NO_PREALLOC: u32 = 1;
     const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
     const BPF_PROG_TYPE_SOCK_OPS: u32 = 13;
     const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
@@ -528,7 +772,8 @@ mod sys {
     }
 
     fn create_map(map_type: u32, key_size: u32, value_size: u32, entries: u32) -> Result<OwnedFd> {
-        let mut a = Attr::new().u32(0, map_type).u32(4, key_size).u32(8, value_size).u32(12, entries);
+        let flags = if map_type == BPF_MAP_TYPE_LPM_TRIE { BPF_F_NO_PREALLOC } else { 0 };
+        let mut a = Attr::new().u32(0, map_type).u32(4, key_size).u32(8, value_size).u32(12, entries).u32(16, flags);
         Ok(owned(bpf(BPF_MAP_CREATE, &mut a).context("creating a map (needs CAP_BPF; Linux 5.11+ or a higher RLIMIT_MEMLOCK)")?))
     }
 
@@ -542,6 +787,115 @@ mod sys {
         bpf(BPF_MAP_LOOKUP_ELEM, &mut a).ok().map(|_| ())
     }
 
+    fn delete(map: &OwnedFd, key: &[u8]) {
+        let mut a = Attr::new().u32(0, map.as_raw_fd() as u32).u64(8, key.as_ptr() as u64);
+        let _ = bpf(BPF_MAP_DELETE_ELEM, &mut a);
+    }
+
+    /// Every key of a map, at most `limit`.
+    fn keys(map: &OwnedFd, key_size: usize, limit: u32) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..limit {
+            let mut next = vec![0u8; key_size];
+            let cur = out.last().map_or(0, |k| k.as_ptr() as u64);
+            let mut a = Attr::new().u32(0, map.as_raw_fd() as u32).u64(8, cur).u64(16, next.as_mut_ptr() as u64);
+            if bpf(BPF_MAP_GET_NEXT_KEY, &mut a).is_err() {
+                break;
+            }
+            out.push(next);
+        }
+        out
+    }
+
+    /// One of the guard's maps, for farfieldd to fill.
+    pub struct GuardMap {
+        fd: OwnedFd,
+        pub key_size: usize,
+        pub value_size: usize,
+    }
+
+    impl GuardMap {
+        fn new(map_type: u32, key_size: u32, value_size: u32, entries: u32) -> Result<Self> {
+            Ok(GuardMap { fd: create_map(map_type, key_size, value_size, entries)?, key_size: key_size as usize, value_size: value_size as usize })
+        }
+        fn raw(&self) -> i32 {
+            self.fd.as_raw_fd()
+        }
+        pub fn set(&self, key: &[u8], value: &[u8]) -> std::io::Result<()> {
+            debug_assert_eq!((key.len(), value.len()), (self.key_size, self.value_size));
+            let mut a = Attr::new().u32(0, self.raw() as u32).u64(8, key.as_ptr() as u64).u64(16, value.as_ptr() as u64).u64(24, 0);
+            bpf(BPF_MAP_UPDATE_ELEM, &mut a).map(|_| ())
+        }
+        pub fn remove(&self, key: &[u8]) {
+            delete(&self.fd, key);
+        }
+        pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+            let mut v = vec![0u8; self.value_size];
+            lookup(&self.fd, key, &mut v).map(|_| v)
+        }
+        pub fn keys(&self, limit: u32) -> Vec<Vec<u8>> {
+            keys(&self.fd, self.key_size, limit)
+        }
+    }
+
+    /// The guard's maps. Programs hold their own references, so the maps
+    /// live as long as the links do.
+    pub struct Guard {
+        pub tgids: GuardMap,
+        pub cgroups: GuardMap,
+        pub cookies: GuardMap,
+        pub dests: GuardMap,
+        pub config: GuardMap,
+        pub attempts: GuardMap,
+        /// The `connect` and `sendmsg` hooks can see the caller's cgroup:
+        /// a new process in a silenced unit is refused before farfieldd
+        /// has seen it.
+        pub cgroup_at_connect: bool,
+        /// The packet hooks can see the socket's cgroup: an accepted
+        /// connection of a silenced unit is cut before farfieldd has seen
+        /// it.
+        pub cgroup_at_packets: bool,
+    }
+
+    impl Guard {
+        fn new() -> Result<Self> {
+            Ok(Guard {
+                tgids: GuardMap::new(BPF_MAP_TYPE_HASH, 4, 4, MAX_OWNERS)?,
+                cgroups: GuardMap::new(BPF_MAP_TYPE_HASH, 8, 4, MAX_OWNERS)?,
+                cookies: GuardMap::new(BPF_MAP_TYPE_HASH, 8, 4, MAX_OWNERS)?,
+                dests: GuardMap::new(BPF_MAP_TYPE_LPM_TRIE, LPM_KEY_SIZE, 4, MAX_DESTS)?,
+                config: GuardMap::new(BPF_MAP_TYPE_ARRAY, 4, 4, 1)?,
+                attempts: GuardMap::new(BPF_MAP_TYPE_LRU_HASH, ATTEMPT_KEY_SIZE, 8, MAX_ATTEMPTS)?,
+                cgroup_at_connect: false,
+                cgroup_at_packets: false,
+            })
+        }
+
+        fn fds(&self) -> GuardFds {
+            GuardFds {
+                tgids: self.tgids.raw(),
+                cgroups: self.cgroups.raw(),
+                cookies: self.cookies.raw(),
+                dests: self.dests.raw(),
+                config: self.config.raw(),
+                attempts: self.attempts.raw(),
+            }
+        }
+
+        /// The refused calls since the last read, with their counts. Read
+        /// entries are removed.
+        pub fn take_attempts(&self) -> Vec<(AttemptRecord, u64)> {
+            let mut out = Vec::new();
+            for k in self.attempts.keys(MAX_ATTEMPTS) {
+                if let (Some(r), Some(v)) = (AttemptRecord::parse(&k), self.attempts.get(&k)) {
+                    out.push((r, u64::from_ne_bytes(v[..8].try_into().unwrap_or([0; 8]))));
+                }
+                self.attempts.remove(&k);
+            }
+            out
+        }
+    }
+
     /// The flow map and its insert counter.
     struct Flows {
         map: OwnedFd,
@@ -552,6 +906,10 @@ mod sys {
     pub struct Ebpf {
         counters: OwnedFd,
         flows: Option<Flows>,
+        /// The guard, until farfieldd takes it ([`Ebpf::take_guard`]).
+        /// `None` when the flow programs (which hold the `connect` and
+        /// `sendmsg` guard) didn't load: then nothing can be silenced.
+        guard: Option<Guard>,
         /// Why there are no flow records.
         pub flows_problem: Option<String>,
         /// What the flow records leave out on this kernel, and why.
@@ -564,28 +922,59 @@ mod sys {
         pub fn attach() -> Result<Self> {
             let cgroup = cgroup2_root()?;
             let counters = create_map(BPF_MAP_TYPE_LRU_HASH, 8, VALUE_SIZE, MAX_SOCKETS)?;
+            let mut guard = Guard::new()?;
+            let g = guard.fds();
             let mut links = Vec::new();
-            for (egress, attach) in [(false, BPF_CGROUP_INET_INGRESS), (true, BPF_CGROUP_INET_EGRESS)] {
-                let prog = load(
-                    &counter_program(counters.as_raw_fd(), egress),
-                    BPF_PROG_TYPE_CGROUP_SKB,
-                    attach,
-                    if egress { "farfield_out" } else { "farfield_in" },
-                )?;
-                links.push(link(&prog, &cgroup, attach)?);
+            // The socket's cgroup if the kernel allows it in packet programs.
+            let mut first: Option<anyhow::Error> = None;
+            for skb_cgroup in [true, false] {
+                let attempt = || -> Result<Vec<OwnedFd>> {
+                    let mut l = Vec::new();
+                    for (egress, attach) in [(false, BPF_CGROUP_INET_INGRESS), (true, BPF_CGROUP_INET_EGRESS)] {
+                        let prog = load(
+                            &skb_program(counters.as_raw_fd(), g, egress, skb_cgroup),
+                            BPF_PROG_TYPE_CGROUP_SKB,
+                            attach,
+                            if egress { "farfield_out" } else { "farfield_in" },
+                        )?;
+                        l.push(link(&prog, &cgroup, attach)?);
+                    }
+                    Ok(l)
+                };
+                match attempt() {
+                    Ok(l) => {
+                        links.extend(l);
+                        guard.cgroup_at_packets = skb_cgroup;
+                        first = None;
+                        break;
+                    }
+                    Err(e) => {
+                        first.get_or_insert(e);
+                    }
+                }
             }
-            let (flows, flows_problem, flows_degraded) = match attach_flows(&cgroup) {
-                Ok((f, l, degraded)) => {
+            if let Some(e) = first {
+                return Err(e);
+            }
+            let (flows, flows_problem, flows_degraded) = match attach_flows(&cgroup, g) {
+                Ok((f, l, h, degraded)) => {
                     links.extend(l);
+                    guard.cgroup_at_connect = h.cgroup;
                     (Some(f), None, degraded)
                 }
                 Err(e) => (None, Some(format!("{e:#}")), None),
             };
-            Ok(Ebpf { counters, flows, flows_problem, flows_degraded, _links: links })
+            let guard = flows.is_some().then_some(guard);
+            Ok(Ebpf { counters, flows, guard, flows_problem, flows_degraded, _links: links })
         }
 
         pub fn tracks_flows(&self) -> bool {
             self.flows.is_some()
+        }
+
+        /// Hands the guard's maps to farfieldd's enforcer, once.
+        pub fn take_guard(&mut self) -> Option<Guard> {
+            self.guard.take()
         }
 
         /// Bytes in and out for a socket cookie; `None` if the socket has
@@ -611,19 +1000,12 @@ mod sys {
         pub fn flows(&self) -> Vec<(FlowKey, FlowRecord)> {
             let Some(f) = &self.flows else { return Vec::new() };
             let mut out = Vec::new();
-            let mut cur: Option<FlowKey> = None;
-            for _ in 0..MAX_SOCKETS {
-                let mut next: FlowKey = [0; FLOW_KEY_SIZE as usize];
-                let mut a =
-                    Attr::new().u32(0, f.map.as_raw_fd() as u32).u64(8, cur.as_ref().map_or(0, |k| k.as_ptr() as u64)).u64(16, next.as_mut_ptr() as u64);
-                if bpf(BPF_MAP_GET_NEXT_KEY, &mut a).is_err() {
-                    break;
-                }
-                cur = Some(next);
+            for k in keys(&f.map, FLOW_KEY_SIZE as usize, MAX_SOCKETS) {
+                let Ok(key) = FlowKey::try_from(k.as_slice()) else { continue };
                 let mut value = [0u8; FLOW_SIZE as usize];
-                if lookup(&f.map, &next, &mut value).is_some() {
+                if lookup(&f.map, &key, &mut value).is_some() {
                     if let Some(r) = FlowRecord::parse(&value) {
-                        out.push((next, r));
+                        out.push((key, r));
                     }
                 }
             }
@@ -633,16 +1015,15 @@ mod sys {
         /// Drops a record once a sample has read it.
         pub fn forget(&self, key: &FlowKey) {
             if let Some(f) = &self.flows {
-                let mut a = Attr::new().u32(0, f.map.as_raw_fd() as u32).u64(8, key.as_ptr() as u64);
-                let _ = bpf(BPF_MAP_DELETE_ELEM, &mut a);
+                delete(&f.map, key);
             }
         }
     }
 
     /// The record programs on every hook, with the richest helper set this
     /// kernel accepts. All or nothing: a partial set would let flows
-    /// through unseen while claiming to see them.
-    fn attach_flows(cgroup: &OwnedFd) -> Result<(Flows, Vec<OwnedFd>, Option<String>)> {
+    /// through unseen (and unguarded) while claiming to see them.
+    fn attach_flows(cgroup: &OwnedFd, g: GuardFds) -> Result<(Flows, Vec<OwnedFd>, FlowHelpers, Option<String>)> {
         let map = create_map(BPF_MAP_TYPE_LRU_HASH, FLOW_KEY_SIZE, FLOW_SIZE, MAX_SOCKETS)?;
         let inserts = create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 1)?;
         let (fd, ifd) = (map.as_raw_fd(), inserts.as_raw_fd());
@@ -657,7 +1038,7 @@ mod sys {
             let attempt = || -> Result<Vec<OwnedFd>> {
                 let mut links = Vec::new();
                 for (v6, attach, name) in hooks {
-                    let prog = load(&flow_program(fd, ifd, v6, h), BPF_PROG_TYPE_CGROUP_SOCK_ADDR, attach, name)?;
+                    let prog = load(&flow_program(fd, ifd, g, v6, h), BPF_PROG_TYPE_CGROUP_SOCK_ADDR, attach, name)?;
                     links.push(link(&prog, cgroup, attach)?);
                 }
                 let prog = load(&accept_program(fd, ifd), BPF_PROG_TYPE_SOCK_OPS, BPF_CGROUP_SOCK_OPS, "farfield_acc")?;
@@ -669,7 +1050,7 @@ mod sys {
                     let missing: Vec<&str> = [(!h.comm).then_some("command names"), (!h.cgroup).then_some("cgroups")].into_iter().flatten().collect();
                     let degraded = (!missing.is_empty())
                         .then(|| format!("without {} ({:#})", missing.join(" or "), first.as_ref().map_or_else(String::new, |e| format!("{e:#}"))));
-                    return Ok((Flows { map, inserts }, links, degraded));
+                    return Ok((Flows { map, inserts }, links, h, degraded));
                 }
                 Err(e) => {
                     first.get_or_insert(e);
@@ -728,161 +1109,4 @@ mod sys {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn target(p: &[Insn], at: usize) -> usize {
-        (at as i64 + 1 + i64::from(p[at].off)) as usize
-    }
-
-    /// Shared guarantees: one exit, right after `r0 = 1`; the map loads
-    /// carry their fds in two slots; every jump lands inside the program.
-    fn always_allows(p: &[Insn], map_fds: &[i32]) {
-        assert_eq!(p.iter().filter(|i| i.code == EXIT).count(), 1);
-        assert_eq!(p[p.len() - 1].code, EXIT);
-        assert_eq!(p[p.len() - 2], Insn::new(MOV64_IMM, R0, 0, 0, 1));
-        for (at, i) in p.iter().enumerate() {
-            if i.code == LD_IMM64 {
-                assert_eq!(i.src, PSEUDO_MAP_FD);
-                assert!(map_fds.contains(&i.imm), "{i:?}");
-                assert_eq!(p[at + 1], Insn::new(0, 0, 0, 0, 0));
-            }
-            if matches!(i.code, JEQ_IMM | JNE_IMM | JA) {
-                assert!(target(p, at) > at && target(p, at) < p.len(), "{at}: {i:?}");
-            }
-        }
-    }
-
-    /// Context reads (from r6) are only these offsets; other loads read
-    /// the program's own stack or map values.
-    fn reads_only(p: &[Insn], allowed: &[std::ops::Range<i16>]) {
-        for i in p.iter().filter(|i| i.code & 0x07 == 0x01) {
-            assert_eq!(i.code, LDX_W, "{i:?}");
-            assert_eq!(i.src, R6, "context reads only: {i:?}");
-            assert!(allowed.iter().any(|r| r.contains(&i.off)), "{i:?}");
-        }
-    }
-
-    /// Stack stores stay in the 100 bytes the programs use.
-    fn stack_in_bounds(p: &[Insn]) {
-        for i in p.iter().filter(|i| matches!(i.code, STX_DW | STX_W | STX_H | STX_B | ST_DW | ST_W) && i.dst == R10) {
-            assert!((Z..0).contains(&i.off), "{i:?}");
-        }
-    }
-
-    #[test]
-    fn counter_program_shape() {
-        for egress in [false, true] {
-            let p = counter_program(42, egress);
-            assert_eq!(p.len(), 27);
-            always_allows(&p, &[42]);
-            assert_eq!(target(&p, 2), 25, "no socket → out");
-            assert_eq!(target(&p, 9), 13, "not found → insert");
-            assert_eq!(target(&p, 12), 25, "added → out");
-            // P3: the only context read is skb->len, and the only helpers
-            // are the cookie and the map, so no packet byte is ever read.
-            reads_only(&p, std::slice::from_ref(&(SKB_LEN..SKB_LEN + 1)));
-            let calls: Vec<i32> = p.iter().filter(|i| i.code == CALL).map(|i| i.imm).collect();
-            assert_eq!(calls, [FN_GET_SOCKET_COOKIE, FN_MAP_LOOKUP_ELEM, FN_MAP_UPDATE_ELEM]);
-            let half = if egress { 8 } else { 0 };
-            assert_eq!(p[11], Insn::new(ATOMIC_ADD_DW, R0, R1, half, 0));
-            assert_eq!(p[16].off, VALUE + half);
-        }
-    }
-
-    #[test]
-    fn flow_program_shape() {
-        for v6 in [false, true] {
-            for h in FlowHelpers::FALLBACKS {
-                let p = flow_program(7, 8, v6, h);
-                always_allows(&p, &[7, 8]);
-                stack_in_bounds(&p);
-                // P3: the protocol, port and address of the call only.
-                reads_only(&p, &[SA_PROTOCOL..SA_PROTOCOL + 1, SA_USER_PORT..SA_USER_PORT + 1, SA_USER_IP4..SA_USER_PORT]);
-                let calls: Vec<i32> = p.iter().filter(|i| i.code == CALL).map(|i| i.imm).collect();
-                let mut want = vec![FN_GET_SOCKET_COOKIE, FN_GET_CURRENT_PID_TGID, FN_GET_CURRENT_UID_GID];
-                if h.cgroup {
-                    want.push(FN_GET_CURRENT_CGROUP_ID);
-                }
-                if h.comm {
-                    want.push(FN_GET_CURRENT_COMM);
-                }
-                want.extend([FN_KTIME_GET_NS, FN_MAP_UPDATE_ELEM, FN_MAP_LOOKUP]);
-                assert_eq!(calls, want);
-                // Every destination word goes into the key as well as the
-                // value: one record per (socket, destination).
-                let words = if v6 { 4 } else { 1 };
-                assert_eq!(p.iter().filter(|i| i.code == STX_W && (K_ADDR..K_ADDR + 16).contains(&i.off)).count(), words);
-            }
-        }
-    }
-
-    #[test]
-    fn accept_program_shape() {
-        let p = accept_program(7, 8);
-        always_allows(&p, &[7, 8]);
-        stack_in_bounds(&p);
-        // Only passive establishment is recorded.
-        assert_eq!((p[1].code, p[1].off), (LDX_W, SO_OP));
-        assert_eq!((p[2].code, p[2].imm), (JNE_IMM, BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB));
-        assert_eq!(target(&p, 2), p.len() - 2);
-        reads_only(
-            &p,
-            &[
-                SO_OP..SO_OP + 1,
-                SO_FAMILY..SO_FAMILY + 1,
-                SO_REMOTE_IP4..SO_REMOTE_IP4 + 1,
-                SO_REMOTE_IP6..SO_REMOTE_IP6 + 16,
-                SO_REMOTE_PORT..SO_LOCAL_PORT + 1,
-            ],
-        );
-        let calls: Vec<i32> = p.iter().filter(|i| i.code == CALL).map(|i| i.imm).collect();
-        assert_eq!(calls, [FN_GET_SOCKET_COOKIE, FN_KTIME_GET_NS, FN_MAP_UPDATE_ELEM, FN_MAP_LOOKUP]);
-    }
-
-    #[test]
-    fn flow_record_roundtrip() {
-        let mut v = [0u8; FLOW_SIZE as usize];
-        v[0..4].copy_from_slice(&4242u32.to_ne_bytes());
-        v[4..8].copy_from_slice(&1000u32.to_ne_bytes());
-        v[8] = 2;
-        v[9] = 6;
-        v[10..12].copy_from_slice(&443u16.to_be_bytes());
-        v[16..20].copy_from_slice(&[93, 184, 216, 34]);
-        v[32..40].copy_from_slice(&77u64.to_ne_bytes());
-        v[40..48].copy_from_slice(&5_000_000u64.to_ne_bytes());
-        v[48..52].copy_from_slice(b"curl");
-        let r = FlowRecord::parse(&v).unwrap();
-        assert_eq!((r.tgid, r.uid, r.protocol, r.cgroup, r.opened_ns, r.inbound), (4242, 1000, 6, Some(77), 5_000_000, false));
-        assert_eq!(r.remote, "93.184.216.34:443".parse().unwrap());
-        assert_eq!(r.comm.as_deref(), Some("curl"));
-        // An accepted connection: IPv4-mapped IPv6 reads as IPv4.
-        let mut m = [0u8; FLOW_SIZE as usize];
-        m[8] = 10;
-        m[9] = 6;
-        m[10..12].copy_from_slice(&51000u16.to_be_bytes());
-        m[12..14].copy_from_slice(&8080u16.to_ne_bytes());
-        m[14] = 1;
-        m[26..28].copy_from_slice(&[0xff, 0xff]);
-        m[28..32].copy_from_slice(&[1, 2, 3, 4]);
-        let r = FlowRecord::parse(&m).unwrap();
-        assert_eq!(r.remote, "1.2.3.4:51000".parse().unwrap());
-        assert_eq!((r.inbound, r.local_port, r.cgroup, r.comm), (true, 8080, None, None));
-        m[8] = 3;
-        assert_eq!(FlowRecord::parse(&m), None, "unknown family");
-        assert_eq!(FlowRecord::parse(&m[..10]), None, "short");
-        let mut key = [0u8; FLOW_KEY_SIZE as usize];
-        key[..8].copy_from_slice(&99u64.to_ne_bytes());
-        assert_eq!(key_cookie(&key), 99);
-    }
-
-    #[test]
-    fn encoding() {
-        let i = Insn::new(MOV64_REG, R6, R1, 0, 0).encode();
-        assert_eq!(i[0], 0xbf);
-        #[cfg(target_endian = "little")]
-        assert_eq!(i[1], 0x16);
-        let j = Insn::new(JEQ_IMM, R0, 0, 22, 0).encode();
-        assert_eq!(i16::from_ne_bytes([j[2], j[3]]), 22);
-    }
-}
+mod tests;

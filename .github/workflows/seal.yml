@@ -97,7 +97,7 @@ jobs:
           farfield ${TAG}
 
           - **macOS**: universal binary, signed with Developer ID and notarised. Farfield Shield (silencing) ships separately.
-          - **Linux**: tarball, .deb, .rpm (x86_64, aarch64). Watch-only. farfieldd is installed but not enabled; see farfieldd.md.
+          - **Linux**: tarball, .deb, .rpm (x86_64, aarch64). farfieldd is installed but not enabled; silencing needs its eBPF mode. See farfieldd.md.
 
           Verify the downloads:
 

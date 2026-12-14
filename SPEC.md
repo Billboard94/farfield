@@ -4,7 +4,7 @@
 **Status:** Draft v0.2, implementation baseline. Decisions recorded 2026-12-13 (§19).
 **Brand:** Nearfield (`../brand-nearfield`)
 **Form:** Terminal UI (TUI) plus a scriptable CLI, in one binary
-**Platforms:** macOS 14+ (primary: watch, inference watch, silence, airlock). Linux with systemd and cgroup v2 (secondary: watch and inference watch; silencing optional, §10.3). Windows is out of scope.
+**Platforms:** macOS 14+ (primary: watch, inference watch, silence, airlock). Linux with systemd and cgroup v2 (secondary: watch and inference watch; silence and airlock through farfieldd's eBPF mode, §10.3). Windows is out of scope.
 **Drafted:** 2026-12-13
 
 ---
@@ -73,7 +73,7 @@ Researched 2026-12-13. Recheck before launch.
 
 **What follows from this:**
 
-- Linux per-app blocking is already covered by Little Snitch for Linux and OpenSnitch. On Linux, farfield leads with watch mode and inference watch, and **Linux silencing is optional** (§10.3).
+- Linux per-app blocking is already covered by Little Snitch for Linux and OpenSnitch. On Linux, farfield leads with watch mode and inference watch. It also silences, so that the same keys, airlock and BLOCKED verdicts work on both platforms, but it does not compete as a Linux firewall (§10.3).
 - On macOS, Farfield Shield remains the plan. A **LuLu backend** is kept as a fallback if the Network Extension entitlement or M2 stalls (§10.4).
 - farfield does not compete as a general GUI firewall. It is a terminal tool for watching the far field, with silencing as the action that follows.
 
@@ -109,7 +109,7 @@ one can be checked.
 - Per-service **silence** (block far-field traffic) and **trust** (approve its traffic).
 - **Inference watch:** detect local AI runtimes, show when they are inferring, and give every inference session a verdict on whether anything reached the far field, plus an optional **airlock** that blocks the far field while a model works (§9).
 - A scriptable CLI: `status`, `list --json`, `silence`, `release`, `doctor`.
-- macOS: everything above. Linux: everything except silence and airlock, which are optional (§10.3).
+- macOS: everything above. Linux: everything above. Silence and airlock need farfieldd in eBPF mode (§10.3), and arrive in M5.
 
 ### 3.2 Out of scope (v1)
 
@@ -273,6 +273,9 @@ farfield cannot see:
 - kernel-originated traffic (some NFS, IPsec, kernel-level WireGuard);
 - short-lived flows between samples, when no event-based backend is active (§6.1).
 
+On Linux, silencing has one stated gap: a new process of a silenced service can
+open a flow before farfieldd tags it, and that flow is cut once it is tagged (§10.3).
+
 ---
 
 ## 7. Field status: PRIVATE / NOISY / DANGER
@@ -344,7 +347,7 @@ in both directions, is blocked. Near-field traffic is unaffected, unless
 
 - **F-ACT-1** `s` on any row opens the silence dialog: duration **15 min / 1 h / until restart / always**, with **always** as the default.
 - **F-ACT-2** The rule targets the service **identity** (§5.1), not PIDs, so it also applies to new processes of that service.
-- **F-ACT-3** The rule takes effect for new flows within 1 s, and existing far-field flows are cut too (Linux: `SOCK_DESTROY`; macOS: see §10.4).
+- **F-ACT-3** The rule takes effect for new flows within 1 s, and existing far-field flows are cut too (Linux: packets dropped at once, sockets destroyed with `SOCK_DESTROY` where the kernel allows, §10.3; macOS: see §10.4).
 - **F-ACT-4** Blocked attempts are counted per service and shown: `silenced · 14 attempts blocked`.
 - **F-ACT-5** `u` releases a silenced service. `farfield release --all` releases everything (S7).
 - **F-ACT-6** **Guarded services** need a second confirmation that states the consequence:
@@ -566,7 +569,7 @@ a piece of software is private (§18).
                 │ Unix socket, JSON-lines, peer-cred auth
 ┌───────────────▼──────────── privileged ─────────────────┐
 │ Linux: farfieldd (Rust, systemd service)                │
-│   attribution for all users · nftables · cgroups        │
+│   attribution for all users · cgroup eBPF silencing     │
 │ macOS: Farfield Shield.app → system extension (Swift)   │
 │   NEFilterDataProvider · flow events · verdicts         │
 └─────────────────────────────────────────────────────────┘
@@ -589,6 +592,8 @@ execute, or shell fragments.
 → {"v":1,"op":"silence","id":<ServiceId>,"until":<ts|null>,"lan":false}
 → {"v":1,"op":"release","id":<ServiceId>}  |  {"op":"release_all"}
 → {"v":1,"op":"block_dest","cidr":"203.0.113.0/24"} | {"op":"unblock_dest",...}
+→ {"v":1,"op":"airlock","id":<ServiceId>,"on":true}
+→ {"v":1,"op":"zones","lan":"near","near":["100.101.0.0/16"]}   (sent after hello)
 → {"v":1,"op":"rules"}                         ← current rule set
 ```
 
@@ -599,30 +604,154 @@ logged locally by the helper (journald / unified log).
 
 ### 10.3 Linux: `farfieldd`
 
-**Status: attribution is required; silencing is optional.** farfieldd has two
-roles. Its **attribution** role (reading every user's sockets and processes) is
-needed for full Linux watch and inference watch, so it is built in M3. Its
-**silencing** role overlaps with free tools that already block per app on
-Linux, Little Snitch for Linux and OpenSnitch (§1.4). Whether farfield blocks
-traffic on Linux is decided at the start of M3, from three options:
+farfieldd is the Linux helper. It has two roles:
 
-| Option | What it means | Trade-off |
-|---|---|---|
-| **A. Own mechanism** | The nftables + cgroup design below | Full control and airlock, but the most work for a platform that already has good blockers |
-| **B. OpenSnitch backend** | farfield writes rules for `opensnitchd` and reads its events | Reuses a mature daemon. To evaluate: the rule-file format and how the daemon reloads rules, and whether events can be read without taking over the gRPC UI slot (OpenSnitch allows one UI at a time, so farfield must not displace the user's UI). |
-| **C. Watch-only** | No blocking on Linux. `s` explains this and points to Little Snitch for Linux or OpenSnitch. | Least work. No airlock or BLOCKED verdicts on Linux. |
+- **Attribution** (M3): it reads every user's sockets and processes, for full
+  Linux watch and inference watch.
+- **Silencing** (M5): it blocks far-field traffic per service, using the
+  cgroup eBPF hooks it already attaches for event-based capture (§6.2, M4).
 
-**Decided: C** for v1.0, with **B** evaluated after launch if Linux users
-ask for it. Everything below, from "Silence mechanism" on, applies only if
-option A is chosen.
+Little Snitch for Linux and OpenSnitch already block per app on Linux (§1.4).
+farfield silences on Linux anyway so that `s`, `u`, `b`, airlock,
+blocked-attempt counts and the BLOCKED verdict work the same on both
+platforms. It does not try to be a general firewall: there are no prompts and
+no per-destination allow rules.
 
-- Runs as a systemd service with `Delegate=yes`, as root with a bounded capability set: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (read other users' `/proc/<pid>/fd`), `CAP_DAC_READ_SEARCH`. Hardened with `ProtectSystem=strict`, `PrivateTmp`, `NoNewPrivileges`, and `RestrictAddressFamilies=AF_UNIX AF_NETLINK`. It needs no `AF_INET` socket at all (P1).
-- **Silence mechanism:** all rules live in a dedicated nftables table `inet farfield`, so cleanup is a single `nft delete table inet farfield`.
-  - **systemd units and Flatpak/Snap apps:** match the existing cgroup: `socket cgroupv2 level N "<path>"`, in both the output and input chains. Destinations are matched against a `far` set (the complement of the near ranges).
-  - **Plain executables:** watch process starts (netlink proc connector), move matching PIDs into `farfieldd.service/silenced/<id>` (allowed by the delegated subtree), and match that cgroup. Known side effect: those processes leave their original scope for resource accounting. `doctor` shows this.
-  - Existing flows: destroy matching sockets with `SOCK_DESTROY` (as `ss -K` does), so apps notice immediately instead of timing out.
-  - Blocked-attempt counting: nftables named counters per rule.
-- **Fail-safe:** on SIGTERM or uninstall the helper removes the table. A `farfield-release-all` systemd unit (`ExecStart=/usr/sbin/nft delete table inet farfield`) is installed for recovery when the helper cannot start.
+Two other designs were considered and rejected (§19, #10):
+
+- **nftables + cgroup moves.** Plain executables would have been moved into
+  `farfieldd.service/silenced/<id>`. systemd kills every process in a
+  service's cgroup when the service stops, so restarting farfieldd would have
+  killed the user's silenced programs. The table would also outlive a crash
+  and need a recovery unit.
+- **OpenSnitch backend.** OpenSnitch reports events only to its one UI
+  client, so farfield could not count blocked attempts without displacing
+  the user's UI. That rules out the BLOCKED verdict and a real airlock.
+
+#### Process and privileges
+
+- Runs as a systemd service, as root with a bounded capability set.
+  Attribution alone needs `CAP_SYS_PTRACE` (to read other users'
+  `/proc/<pid>/fd`) and `CAP_DAC_READ_SEARCH`. eBPF mode (`--ebpf`, an opt-in
+  drop-in) adds `CAP_BPF`, `CAP_NET_ADMIN` and the `bpf()` syscall. Silencing
+  needs eBPF mode and nothing more. The unit is hardened with
+  `ProtectSystem=strict`, `PrivateTmp`, `NoNewPrivileges`,
+  `RestrictAddressFamilies=AF_UNIX AF_NETLINK` and `IPAddressDeny=any`.
+  farfieldd needs no `AF_INET` socket at all (P1).
+- Needs Linux 5.7 or newer and cgroup v2, like eBPF mode already does.
+  `hello` advertises `silence`, `block_dest` and `airlock` only while the
+  programs are attached. Without them, `s` says what is missing and how to
+  turn it on (F-ACT-7).
+
+#### Silence mechanism
+
+Enforcement lives entirely in farfieldd's own BPF programs and maps, attached
+to the root cgroup as BPF links. There is no nftables table and no iptables
+rule, and no process is moved to another cgroup.
+
+- **Hooks.**
+  - `connect` (IPv4, IPv6) and UDP `sendmsg` refuse a far-field destination
+    for a silenced owner. The call fails with `EPERM` and nothing is sent.
+  - cgroup-skb ingress and egress drop packets between a silenced socket and
+    a far-field peer. This cuts flows that were open before the silence. It
+    also stops inbound connections to a silenced listener, because their
+    first packet is delivered to the listener's socket.
+  - Only the decision is new. The programs still read packet lengths, socket
+    cookies and the addresses of the call, never a byte of payload (P3).
+- **Matching the service (F-ACT-2).** The kernel knows cgroups, processes and
+  sockets, not services. farfieldd translates each silenced identity into map
+  entries and keeps them up to date:
+
+  | Identity (§5.1) | Matched by | Kept up to date by |
+  |---|---|---|
+  | systemd unit, user scope (`app-gnome-firefox-1234.scope` → `firefox`), Flatpak or Snap app | the id of every cgroup that belongs to the service | watching cgroupfs for new cgroups (a unit that restarts, a new scope for each launch) |
+  | executable path | the process (tgid), and the sockets it already holds | the proc connector's fork and exec events: farfieldd groups each new process as farfield does (§5.1) and tags it if its service is silenced |
+
+  - A path identity matches the canonical path. A new executable hash at that
+    path keeps the service silenced; D4 fires as usual (§7.2).
+  - A process that execs a different program is grouped again, as a new
+    service. Silencing a service does not silence the programs it starts,
+    unless they stay in its cgroup. Airlock covers spawned scopes (§9.6).
+- **Destinations.**
+  - The near ranges live in an LPM-trie map, set by the `zones` op (§10.2)
+    as for the Shield. With several `farfield` group members, the latest
+    `zones` op wins and is logged to the journal.
+  - Loopback is never blocked. A silence with `lan = true` also blocks
+    near-field destinations.
+  - `b` (§8.3) adds a CIDR to a blocked-destination map that applies to
+    every owner.
+- **Timing (F-ACT-3).**
+  - A silence updates the maps at once. From then on, new calls are refused
+    and packets of open flows are dropped, well within 1 s.
+  - farfieldd then destroys the matching sockets with `SOCK_DESTROY` (as
+    `ss -K` does), so apps notice immediately instead of timing out.
+  - On kernels built without `CONFIG_INET_DIAG_DESTROY`, open flows are
+    still cut, but apps only notice when they time out. `doctor` says which
+    case applies.
+- **Blocked attempts (F-ACT-4).**
+  - Each refusal counts against its rule. It is also recorded (owner,
+    destination, port, protocol, time) in a bounded map that each sample
+    consumes, like the flow records.
+  - Dropped packets of an open flow are not counted: that would count once
+    per packet. The flow's socket is destroyed instead (Timing, above).
+  - The records reach farfield in the snapshot. They give the
+    `14 attempts blocked` count, the BLOCKED verdict and airlock's evidence.
+- **Airlock (§9.6).** Airlock uses the same map entries. farfield's airlock
+  driver sets and lifts them as on macOS, and fails closed the same way.
+  farfieldd never lifts a seal by itself.
+
+**Known gap (shown in `doctor` and `?` help, §6.6).** The kernel cannot name
+the service of a new process or cgroup. farfieldd tags it only once the fork,
+exec or cgroup event arrives. Until then, a new process of a silenced service
+can open a flow; that flow is cut as soon as the process is tagged. If events
+are lost (for example, the proc connector's buffer overruns), farfieldd
+rescans `/proc` and cgroupfs and logs the loss to the journal. The Shield
+asks about every flow, so macOS has no such gap.
+
+#### Rules, users and restarts
+
+- **Rule set (F-ACT-8).** farfieldd keeps its rule set in its state
+  directory (`/var/lib/farfield`) and applies it again when it starts.
+  "Until restart" rules carry the boot ID and are dropped after a reboot.
+  Each client also re-applies its own `rules.toml` when it starts (§11), so
+  the helper holds the union of its members' rules.
+- **Who may change rules.** Any member of the `farfield` group may add or
+  remove rules (§10.2). On Linux, rules apply system-wide: a member can
+  silence any service on the machine, including other users' services.
+  Every change is logged to the journal with the member's uid.
+- **Fail-safe.**
+  - The links are not pinned. If farfieldd stops or crashes, the kernel
+    detaches every program and traffic flows normally. Nothing can be left
+    behind, so no recovery unit is needed (S7).
+  - The cost is that nothing is silenced while farfieldd is down. systemd
+    restarts it within seconds, and it applies its rules again. Meanwhile,
+    farfield shows that silences are not enforced. It never claims that a
+    service is silenced when it is not (F-ACT-7).
+  - Pinning was rejected. Nothing updates the tgid entries while farfieldd
+    is down, so they go stale, and a reused PID could then silence an
+    unrelated process.
+- `release --all` empties the maps. If farfieldd is not running, nothing is
+  enforced and there is nothing to release.
+
+#### To settle while building
+
+Each answer is pinned by a test.
+
+1. Which helpers each program type has on the oldest supported kernel. In
+   particular, whether cgroup-skb can read the socket's cgroup
+   (`bpf_skb_cgroup_id`). If it cannot, matching there is by socket cookie
+   only.
+2. Whether Debian, Ubuntu, Fedora and Arch kernels enable
+   `CONFIG_INET_DIAG_DESTROY`.
+3. Whether the proc connector works under the hardened unit. It needs
+   `CAP_NET_ADMIN` and a netlink socket, which eBPF mode already grants.
+4. How farfieldd's programs interact with systemd's own per-unit BPF
+   programs (`IPAddressDeny=` and others). Both should run, and a packet
+   should pass only if every program allows it.
+
+Unit tests pin, for every program: it denies only after a hit in a rule map
+and only for a far-field or blocked destination, never for loopback, and it
+reads no packet bytes.
 
 ### 10.4 macOS: Farfield Shield
 
@@ -670,7 +799,7 @@ never edits LuLu rules it did not create.
 | TUI | `ratatui` + `crossterm` | Mature, truecolor, testable with `TestBackend` |
 | CLI | `clap` (derive) | |
 | macOS FFI | `libproc` crate, `security-framework` / direct FFI for `SecCode*` | |
-| Linux | `netlink-packet-sock-diag`, `procfs`, `nftables` JSON via `nft -j` (v1), native netlink (later) | |
+| Linux | `netlink-packet-sock-diag`, `procfs`, cgroup eBPF programs assembled in Rust (no BPF toolchain, no `libbpf`) | Enforcement and capture share one set of BPF links (§10.3) |
 | Config | `serde` + `toml` | Human-editable (P4) |
 | macOS extension | Swift, NetworkExtension, SystemExtensions | Required by Apple |
 | Banned crates | `reqwest`, `hyper`, `ureq`, `curl`, `rustls`, `native-tls`, `trust-dns`/`hickory-*`, any analytics or update SDK | P1, P2 |
@@ -722,8 +851,8 @@ airlock         = {}            # e.g. { "Ollama" = "session" } or "always"
 
 - **SEC-1** The TUI and CLI never run as root. If `farfield` is started with euid 0 it refuses and points to the helper, unless `--i-know` is passed (diagnostics only).
 - **SEC-2** The helper socket is mode `0660`, owned by `root:farfield` (Linux) or the console user (macOS). Peer credentials are checked on every connection.
-- **SEC-3** The helper validates every input against strict schemas: ServiceId format, CIDR parsing, and timestamp bounds. It never builds shell commands from input. Linux nft rules are produced from typed structures and serialised to JSON, not formatted as strings.
-- **SEC-4** All rules are namespaced (`inet farfield` table / Shield rule set) and removable in one operation (S7).
+- **SEC-3** The helper validates every input against strict schemas: ServiceId format, CIDR parsing, and timestamp bounds. It never builds shell commands from input. On Linux, BPF programs are fixed at build time; input only becomes typed map entries (cgroup ids, tgids, CIDRs), never program code.
+- **SEC-4** All rules are namespaced (farfieldd's own BPF maps and links / Shield rule set) and removable in one operation (S7). On Linux they also disappear when farfieldd exits.
 - **SEC-5** Parsing of kernel and `nettop` output is fuzzed (`cargo-fuzz`), with no panics on malformed input.
 - **SEC-6** Release artifacts are signed: notarised on macOS, with Sigstore/minisign checksums on Linux, and the build is reproducible where the toolchain allows.
 
@@ -865,7 +994,7 @@ farfield airlock <runtime> [--always] | --off <runtime>
 1. **Engine (pure):** table-driven tests for zone classification (every range in §5.2, IPv4 and IPv6), grouping rules, rate maths, each rule D1–D8 and N1–N4, hysteresis, and DANGER latching. Property tests (`proptest`) for the invariants: the system level equals the maximum service level, and a silenced service never fires N1.
 2. **Collectors:** recorded fixtures (`nettop` CSV, `sock_diag` dumps, `/proc` trees) replayed through a `FixtureCollector`. Fuzz the parsers (SEC-5).
 3. **TUI:** snapshot tests with ratatui `TestBackend` at 80×24 and 120×40, for empty, noisy, danger, detail, dialogs, and `NO_COLOR`.
-4. **Linux integration:** a network namespace with a fake "far" peer (a veth pair, plus a test-only `near_networks` override). Start `farfieldd` and assert full attribution across users. With option A or B (§10.3) only: silence a unit, assert drops and counters, and check `release --all` and crash cleanup. Runs in CI on a privileged runner or VM.
+4. **Linux integration:** a network namespace with a fake "far" peer (a veth pair, plus a test-only `near_networks` override). Start `farfieldd` and assert full attribution across users. In eBPF mode: silence a unit, a scope and a plain executable; assert refused connects, dropped packets of an open flow, blocked-attempt records and `SOCK_DESTROY` where available; check `release --all`, and that killing farfieldd leaves no program attached. Runs in CI on a privileged runner or VM.
 5. **macOS integration:** manual and scripted checklist on a test Mac or VM with the signed Shield: activation, silence/release, delegated attribution, uninstall cleanup. It cannot fully run in hosted CI because system extensions need user approval.
 6. **Inference watch:** fixtures from recorded IORegistry dumps, DRM fdinfo, and `/proc/<pid>/maps`; table tests for the session state machine (pre-roll, merge, grace) and every verdict. Linux integration: run `llama-server` with a tiny GGUF model in the test namespace, assert a session and a SILENT verdict, then make a test agent spawn `curl` to the fake far peer mid-session and assert SENDING. macOS: the same, by hand, with Ollama and LM Studio.
 7. **Privacy checks:** P1 (banned crates, grep, self-test), P2 (no resolver symbols in the binary: `nm` check in CI), P3 (no capture APIs).
@@ -879,8 +1008,9 @@ farfield airlock <runtime> [--always] | --off <runtime>
 | **M0 · Skeleton** | Repo, CI with privacy checks, `Collector` trait, `FixtureCollector`, engine with zones and rules, TUI shell running on fixtures. Enable the Network Extension (content filter) capability on the existing Developer ID and produce a signed, notarised test extension, so the entitlement risk is settled first. **Spike:** confirm on current macOS (a) per-process GPU time from IORegistry without root, (b) Neural Engine client attribution and system-wide ANE power, (c) which processes carry Apple Intelligence / Private Cloud Compute traffic. | Engine and TUI snapshot tests pass, and `cargo-deny` is green. A spike note records what works without root. |
 | **M1 · Watch** (v0.1) | macOS and Linux collectors, grouping, code identity, offline ASN labels, field status, trust, `status`/`list`/`doctor`, the self row, **inference watch** (detection, sessions, verdicts, AI line and panel, `ai`, `ai report`) | S1, S2, S4, S6, S8, S9 work unprivileged on both platforms; budgets in §15 met |
 | **M2 · Shield** (v0.2, macOS) | Farfield Shield app + system extension + bridge, silence/release, blocked-attempt counts, delegated attribution, guarded-service confirmations, airlock, event-based (unstarred) SILENT | S3, S5, S7, S10 on macOS; uninstall leaves no rules behind |
-| **M3 · farfieldd** (v0.3, Linux) | Helper with full attribution for watch and inference watch. No silencing: Linux is watch-only for v1.0 (§10.3, option C). | S1, S2, S8 with full attribution on Linux. Only with option A or B: S3, S5, S7, S10 and namespace integration tests green. |
+| **M3 · farfieldd** (v0.3, Linux) | Helper with full attribution for watch and inference watch. Watch-only. | S1, S2, S8 with full attribution on Linux |
 | **M4 · Polish** (v1.0) | Passive DNS on Linux, optional history and sparklines, eBPF UDP/QUIC bytes on Linux, oh-my-posh segment, Homebrew tap, `.deb`/`.rpm`, `nearfield-hq.de/farfield` page | Copy review (§18) done; signed releases published |
+| **M5 · Linux silencing** (Linux) | farfieldd eBPF enforcement (§10.3): silence/release, `block_dest`, airlock, blocked-attempt records, guarded-service confirmations, rule persistence | S3, S5, S7, S10 on Linux; namespace integration tests (§16, item 4) green; a crash or stop of farfieldd leaves no program attached |
 
 M2 comes before M3 because macOS is the primary platform. It also carries the
 biggest risk (the entitlement and system-extension approval flow), and it is
@@ -914,10 +1044,12 @@ Recorded 2026-12-13.
 | 7 | Inference watch thresholds | **SENDING at ≥ 64 KB uploaded; CHATTER raises NOISY** (§9.5). Re-tune on real Ollama, LM Studio, and llama.cpp sessions in M1. |
 | 8 | Feature names | **inference watch**, **airlock**, **silence receipt**. |
 | 9 | Shield distribution | **Developer ID**, signed and notarised: a direct download and a Homebrew cask. No Mac App Store build. Uses the existing Apple Developer account. Enabling the Network Extension capability is the first M0 task. |
-| 10 | Linux silencing | **Watch-only for v1.0** (§10.3, option C). An OpenSnitch backend (B) may be evaluated after launch if users ask. |
+| 10 | Linux silencing | **farfieldd silences through its cgroup eBPF hooks** (§10.3), as M5. Revised 2026-12-14: the earlier outcome was watch-only for v1.0. An nftables + cgroup-move design and an OpenSnitch backend were rejected (§10.3). |
 | 11 | LuLu backend | **Fallback only** (§10.4). Not planned work. It is used only if the entitlement is refused, after asking Objective-See about a supported interface. |
 
 ### 19.1 Still open
 
 - Exact catalogue entries and process names for the AI runtimes, and the processes behind Apple Intelligence / Private Cloud Compute (M0 spike).
 - Homebrew formula name and crates.io name availability (check before the first public release, §1.1).
+- Which release carries M5 (Linux silencing), and whether eBPF mode becomes farfieldd's default instead of an opt-in drop-in.
+- The four Linux kernel questions in §10.3 ("To settle while building").

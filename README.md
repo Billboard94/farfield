@@ -93,12 +93,13 @@ Platforms:
   needed to watch. Silencing needs **Farfield Shield**, a Network Extension
   in `shield/`. See [docs/shield.md](docs/shield.md) for how it works and
   what a signed build needs.
-- **Linux** (watch-only for v1.0): sock_diag netlink and `/proc`. As an
-  ordinary user you see your own processes in full and others' sockets without
-  bytes. The `farfieldd` helper gives full attribution for every user,
-  hostnames from systemd-resolved and, optionally (eBPF), exact UDP/QUIC
-  bytes and every short-lived connection. It never blocks traffic. See
-  [docs/farfieldd.md](docs/farfieldd.md).
+- **Linux**: sock_diag netlink and `/proc`. As an ordinary user you see
+  your own processes in full and others' sockets without bytes. The
+  `farfieldd` helper gives full attribution for every user and hostnames
+  from systemd-resolved. In its eBPF mode it also gives exact UDP/QUIC bytes
+  and every short-lived connection, and it silences: cgroup eBPF hooks
+  refuse a silenced service's far-field connections, airlock runtimes and
+  block destinations. See [docs/farfieldd.md](docs/farfieldd.md).
 
 farfield refuses to run as root (`--i-know` overrides, for diagnostics only).
 

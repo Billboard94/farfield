@@ -1,9 +1,9 @@
-# farfieldd: farfield's Linux helper (§10.3). Watch-only: it attributes
-# every user's sockets and serves them to members of the `farfield` group
-# over /run/farfield/farfieldd.sock. It never blocks traffic and opens no
-# network sockets.
+# farfieldd: farfield's Linux helper (§10.3). It attributes every user's
+# sockets and serves them to members of the `farfield` group over
+# /run/farfield/farfieldd.sock. It opens no network sockets. It silences only
+# with the eBPF drop-in (farfieldd-ebpf.conf); without it, it watches.
 [Unit]
-Description=farfield helper (watch-only attribution)
+Description=farfield helper (attribution; silencing with eBPF)
 Documentation=https://github.com/Billboard94/farfield/blob/main/docs/farfieldd.md
 After=systemd-sysusers.service
 

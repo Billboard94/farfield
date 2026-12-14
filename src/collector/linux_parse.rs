@@ -1,5 +1,6 @@
 //! Pure parsers for Linux kernel interfaces: `/proc/net/{tcp,udp}{,6}`,
-//! `/proc/<pid>/{stat,status,maps,fdinfo}` and `sock_diag` netlink messages.
+//! `/proc/<pid>/{stat,status,maps,fdinfo}`, `sock_diag` netlink messages,
+//! the proc connector's process events and inotify events.
 //!
 //! Compiled on every platform so the tests and fuzzing (SEC-5) run anywhere.
 //! None of these functions panic on malformed input.
@@ -143,7 +144,9 @@ pub fn parse_drm_fdinfo(text: &str) -> Option<(u64, u64)> {
 
 pub const NETLINK_SOCK_DIAG: i32 = 4;
 pub const SOCK_DIAG_BY_FAMILY: u16 = 20;
+const SOCK_DESTROY: u16 = 21;
 const NLM_F_REQUEST: u16 = 0x1;
+const NLM_F_ACK: u16 = 0x4;
 const NLM_F_DUMP: u16 = 0x300;
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
@@ -172,6 +175,142 @@ pub fn diag_request(family: u8, protocol: u8, seq: u32) -> Vec<u8> {
     b.extend_from_slice(&u32::MAX.to_ne_bytes()); // all states
     b.extend_from_slice(&[0u8; 48]); // inet_diag_sockid: match all
     b
+}
+
+/// A `SOCK_DESTROY` request for one socket (§10.3, F-ACT-3): the kernel
+/// finds it by its addresses and checks the cookie, so only that socket is
+/// closed. Needs CAP_NET_ADMIN and a kernel with CONFIG_INET_DIAG_DESTROY.
+pub fn destroy_request(protocol: u8, local: SocketAddr, remote: SocketAddr, cookie: u64, seq: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(16 + 56);
+    b.extend_from_slice(&(16u32 + 56).to_ne_bytes());
+    b.extend_from_slice(&SOCK_DESTROY.to_ne_bytes());
+    b.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+    b.extend_from_slice(&seq.to_ne_bytes());
+    b.extend_from_slice(&0u32.to_ne_bytes());
+    // Both ends in one family: IPv4 stays IPv4 unless the socket is IPv6.
+    let v6 = local.is_ipv6() || remote.is_ipv6();
+    let addr = |ip: IpAddr| -> [u8; 16] {
+        match ip {
+            IpAddr::V4(a) if v6 => a.to_ipv6_mapped().octets(),
+            IpAddr::V4(a) => {
+                let mut x = [0u8; 16];
+                x[..4].copy_from_slice(&a.octets());
+                x
+            }
+            IpAddr::V6(a) => a.octets(),
+        }
+    };
+    b.push(if v6 { 10 } else { 2 });
+    b.push(protocol);
+    b.push(0);
+    b.push(0);
+    b.extend_from_slice(&u32::MAX.to_ne_bytes());
+    // inet_diag_sockid
+    b.extend_from_slice(&local.port().to_be_bytes());
+    b.extend_from_slice(&remote.port().to_be_bytes());
+    b.extend_from_slice(&addr(local.ip()));
+    b.extend_from_slice(&addr(remote.ip()));
+    b.extend_from_slice(&0u32.to_ne_bytes());
+    b.extend_from_slice(&(cookie as u32).to_ne_bytes());
+    b.extend_from_slice(&((cookie >> 32) as u32).to_ne_bytes());
+    b
+}
+
+/// The error code of a netlink ack (`NLMSG_ERROR`): 0 for success,
+/// otherwise a negative errno. `None` if the buffer holds no ack.
+pub fn parse_ack(buf: &[u8]) -> Option<i32> {
+    let len = u32_ne(buf, 0)? as usize;
+    (len >= 20 && len <= buf.len() && u16_ne(buf, 4)? == NLMSG_ERROR).then(|| u32_ne(buf, 16).map(|e| e as i32)).flatten()
+}
+
+// ----------------------------------------------------- proc connector
+
+pub const NETLINK_CONNECTOR: i32 = 11;
+pub const CN_IDX_PROC: u32 = 1;
+const CN_VAL_PROC: u32 = 1;
+const PROC_CN_MCAST_LISTEN: u32 = 1;
+const PROC_EVENT_FORK: u32 = 0x1;
+const PROC_EVENT_EXEC: u32 = 0x2;
+const PROC_EVENT_EXIT: u32 = 0x8000_0000;
+
+/// The message that subscribes a proc connector socket to process events.
+pub fn cn_listen(pid: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(40);
+    b.extend_from_slice(&40u32.to_ne_bytes());
+    b.extend_from_slice(&NLMSG_DONE.to_ne_bytes());
+    b.extend_from_slice(&0u16.to_ne_bytes());
+    b.extend_from_slice(&0u32.to_ne_bytes());
+    b.extend_from_slice(&pid.to_ne_bytes());
+    // cn_msg: id {idx, val}, seq, ack, len, flags
+    b.extend_from_slice(&CN_IDX_PROC.to_ne_bytes());
+    b.extend_from_slice(&CN_VAL_PROC.to_ne_bytes());
+    b.extend_from_slice(&0u32.to_ne_bytes());
+    b.extend_from_slice(&0u32.to_ne_bytes());
+    b.extend_from_slice(&4u16.to_ne_bytes());
+    b.extend_from_slice(&0u16.to_ne_bytes());
+    b.extend_from_slice(&PROC_CN_MCAST_LISTEN.to_ne_bytes());
+    b
+}
+
+/// A process event from the proc connector. Threads come too: a process
+/// is the event whose pid equals its tgid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcEvent {
+    Fork { parent_tgid: u32, child_pid: u32, child_tgid: u32 },
+    Exec { pid: u32, tgid: u32 },
+    Exit { pid: u32, tgid: u32 },
+}
+
+/// Parses one `recv()` buffer of proc connector messages. Unknown events
+/// and malformed messages are skipped.
+pub fn parse_proc_events(buf: &[u8]) -> Vec<ProcEvent> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 16 <= buf.len() {
+        let Some(len) = u32_ne(buf, off).map(|l| l as usize) else { break };
+        if len < 16 || off + len > buf.len() {
+            break;
+        }
+        let m = &buf[off..off + len];
+        // nlmsghdr (16) + cn_msg (20) + proc_event: what, cpu, timestamp (16), data.
+        if u32_ne(m, 16) == Some(CN_IDX_PROC) && m.len() >= 36 + 16 + 16 {
+            let d = |i: usize| u32_ne(m, 52 + i).unwrap_or(0);
+            match u32_ne(m, 36) {
+                Some(PROC_EVENT_FORK) => out.push(ProcEvent::Fork { parent_tgid: d(4), child_pid: d(8), child_tgid: d(12) }),
+                Some(PROC_EVENT_EXEC) => out.push(ProcEvent::Exec { pid: d(0), tgid: d(4) }),
+                Some(PROC_EVENT_EXIT) => out.push(ProcEvent::Exit { pid: d(0), tgid: d(4) }),
+                _ => {}
+            }
+        }
+        off += (len + 3) & !3;
+    }
+    out
+}
+
+// -------------------------------------------------------------- inotify
+
+pub const IN_CREATE: u32 = 0x100;
+pub const IN_DELETE_SELF: u32 = 0x400;
+pub const IN_IGNORED: u32 = 0x8000;
+pub const IN_ISDIR: u32 = 0x4000_0000;
+pub const IN_Q_OVERFLOW: u32 = 0x4000;
+
+/// Parses a buffer of `struct inotify_event`s: (watch, mask, name).
+pub fn parse_inotify(buf: &[u8]) -> Vec<(i32, u32, String)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 16 <= buf.len() {
+        let (Some(wd), Some(mask), Some(len)) = (u32_ne(buf, off), u32_ne(buf, off + 4), u32_ne(buf, off + 12)) else { break };
+        let end = off + 16 + len as usize;
+        if end > buf.len() {
+            break;
+        }
+        let raw = &buf[off + 16..end];
+        let name = String::from_utf8_lossy(&raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())]).into_owned();
+        out.push((wd as i32, mask, name));
+        off = end;
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,10 +543,82 @@ mod tests {
         assert_eq!((udp[16], udp[17], udp[18]), (10, IPPROTO_UDP, 0), "UDP asks for no tcp_info");
     }
 
+    #[test]
+    fn destroy_requests() {
+        let r = destroy_request(IPPROTO_TCP, "10.0.0.2:40000".parse().unwrap(), "93.184.216.34:443".parse().unwrap(), 0x1_0000_0002, 9);
+        assert_eq!(r.len(), 72);
+        assert_eq!(u16::from_ne_bytes([r[4], r[5]]), SOCK_DESTROY);
+        assert_eq!((r[16], r[17]), (2, IPPROTO_TCP));
+        assert_eq!(&r[24..26], &40000u16.to_be_bytes());
+        assert_eq!(&r[26..28], &443u16.to_be_bytes());
+        assert_eq!(&r[28..32], &[10, 0, 0, 2]);
+        assert_eq!(&r[44..48], &[93, 184, 216, 34]);
+        assert_eq!((u32::from_ne_bytes(r[64..68].try_into().unwrap()), u32::from_ne_bytes(r[68..72].try_into().unwrap())), (2, 1));
+        // A dual-stack socket talking to IPv4: both ends IPv4-mapped.
+        let m = destroy_request(IPPROTO_UDP, "[::]:5353".parse().unwrap(), "93.184.216.34:443".parse().unwrap(), 1, 1);
+        assert_eq!(m[16], 10);
+        assert_eq!(&m[44..60], &"93.184.216.34".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped().octets());
+        let mut ack = vec![0u8; 36];
+        ack[0..4].copy_from_slice(&36u32.to_ne_bytes());
+        ack[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        ack[16..20].copy_from_slice(&(-95i32).to_ne_bytes());
+        assert_eq!(parse_ack(&ack), Some(-95));
+        assert_eq!(parse_ack(&ack[..10]), None);
+    }
+
+    fn proc_msg(what: u32, data: [u32; 4]) -> Vec<u8> {
+        let mut m = vec![0u8; 36 + 16 + 24];
+        let len = m.len() as u32;
+        m[0..4].copy_from_slice(&len.to_ne_bytes());
+        m[16..20].copy_from_slice(&CN_IDX_PROC.to_ne_bytes());
+        m[36..40].copy_from_slice(&what.to_ne_bytes());
+        for (i, v) in data.iter().enumerate() {
+            m[52 + 4 * i..56 + 4 * i].copy_from_slice(&v.to_ne_bytes());
+        }
+        m
+    }
+
+    #[test]
+    fn proc_events() {
+        let mut buf = proc_msg(PROC_EVENT_FORK, [100, 100, 101, 101]);
+        buf.extend(proc_msg(PROC_EVENT_EXEC, [101, 101, 0, 0]));
+        buf.extend(proc_msg(0x20, [1, 1, 1, 1]));
+        buf.extend(proc_msg(PROC_EVENT_EXIT, [102, 101, 0, 0]));
+        assert_eq!(
+            parse_proc_events(&buf),
+            vec![
+                ProcEvent::Fork { parent_tgid: 100, child_pid: 101, child_tgid: 101 },
+                ProcEvent::Exec { pid: 101, tgid: 101 },
+                ProcEvent::Exit { pid: 102, tgid: 101 },
+            ]
+        );
+        let l = cn_listen(42);
+        assert_eq!((l.len(), u32::from_ne_bytes(l[36..40].try_into().unwrap())), (40, PROC_CN_MCAST_LISTEN));
+    }
+
+    #[test]
+    fn inotify_events() {
+        let mut buf = Vec::new();
+        for (wd, mask, name) in [(1, IN_CREATE | IN_ISDIR, "app-gnome-firefox-9.scope"), (2, IN_IGNORED, "")] {
+            let padded = if name.is_empty() { 0 } else { (name.len() + 1).div_ceil(16) * 16 };
+            buf.extend_from_slice(&(wd as u32).to_ne_bytes());
+            buf.extend_from_slice(&mask.to_ne_bytes());
+            buf.extend_from_slice(&0u32.to_ne_bytes());
+            buf.extend_from_slice(&(padded as u32).to_ne_bytes());
+            let mut n = name.as_bytes().to_vec();
+            n.resize(padded, 0);
+            buf.extend(n);
+        }
+        assert_eq!(parse_inotify(&buf), vec![(1, IN_CREATE | IN_ISDIR, "app-gnome-firefox-9.scope".into()), (2, IN_IGNORED, String::new())]);
+    }
+
     proptest::proptest! {
         #[test]
         fn parsers_never_panic(data in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512), text in "\\PC{0,400}") {
             let _ = parse_diag(&data);
+            let _ = parse_proc_events(&data);
+            let _ = parse_inotify(&data);
+            let _ = parse_ack(&data);
             let _ = parse_proc_net(&text);
             let _ = parse_stat(&text);
             let _ = parse_maps_paths(&text);

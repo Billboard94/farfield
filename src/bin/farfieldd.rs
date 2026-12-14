@@ -1,5 +1,5 @@
-//! farfieldd: farfield's Linux helper (§10.3). Watch-only. See
-//! `farfield::daemon` and `contrib/systemd/`.
+//! farfieldd: farfield's Linux helper (§10.3). Watches; with `--ebpf` it
+//! also silences. See `farfield::daemon` and `contrib/systemd/`.
 
 fn main() {
     if let Err(e) = run() {
@@ -15,7 +15,7 @@ fn run() -> anyhow::Result<()> {
 
     use anyhow::Context;
     use farfield::ai::catalogue::Catalogue;
-    use farfield::collector::{linux::LinuxCollector, resolved, Collector, Depth};
+    use farfield::collector::{linux::LinuxCollector, resolved, Depth};
     use farfield::daemon::{self, Auth, Daemon, Options};
     use farfield::paths::Paths;
 
@@ -40,14 +40,26 @@ fn run() -> anyhow::Result<()> {
         // Optional: without it farfieldd still serves everything else.
         match collector.enable_ebpf() {
             Ok(notes) => notes.iter().for_each(|n| eprintln!("farfieldd: {n}")),
-            Err(e) => eprintln!("farfieldd: no eBPF (UDP bytes and short flows are missed): {e:#}"),
+            Err(e) => eprintln!("farfieldd: no eBPF (UDP bytes, short flows and silencing are missed): {e:#}"),
         }
+    }
+    let guard = collector.take_guard();
+    if opts.ebpf && guard.is_none() {
+        eprintln!("farfieldd: silencing is off: the connect and sendmsg programs did not load");
     }
     let monitor = resolved::ResolvedMonitor::start(resolved::MONITOR_SOCKET.into());
     let collector = resolved::WithHostnames::new(Box::new(collector), monitor);
-    eprintln!("farfieldd {}: {} · serving {} to group {}", env!("CARGO_PKG_VERSION"), collector.describe(), opts.socket.display(), opts.group);
+    let mut daemon = Daemon::new(Box::new(collector), Auth::Group(gid));
+    if let Some(guard) = guard {
+        std::fs::create_dir_all(&paths.state_dir).with_context(|| format!("creating {}", paths.state_dir.display()))?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|b| b.trim().to_string()).unwrap_or_default();
+        let enforcer = farfield::enforce::linux::LinuxEnforcer::new(guard);
+        daemon = daemon.with_enforcer(Box::new(enforcer), Some(paths.state_dir.join("rules.json")), boot)?;
+    }
+    let daemon = Arc::new(daemon);
+    eprintln!("farfieldd {}: {} · serving {} to group {}", env!("CARGO_PKG_VERSION"), daemon.describe(), opts.socket.display(), opts.group);
     let listener = daemon::bind(&opts.socket, Some(gid))?;
-    Arc::new(Daemon::new(Box::new(collector), Auth::Group(gid))).run(listener)
+    daemon.run(listener)
 }
 
 #[cfg(not(target_os = "linux"))]

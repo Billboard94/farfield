@@ -1392,7 +1392,7 @@ pub fn help_lines() -> Vec<(String, bool)> {
     add(&mut v, "•))) DANGER   something deserves a look now; it stays until a or 10 quiet minutes");
     v.push((String::new(), false));
     v.push(("farfield cannot see".into(), true));
-    for l in crate::report::LIMITATIONS {
+    for l in crate::report::LIMITATIONS.iter() {
         add(&mut v, &format!("· {l}"));
     }
     v.push((String::new(), false));

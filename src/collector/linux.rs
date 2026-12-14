@@ -131,6 +131,13 @@ impl LinuxCollector {
         Ok(notes)
     }
 
+    /// The eBPF guard's maps, for farfieldd's enforcer (§10.3): `None`
+    /// without eBPF, or when the `connect` and `sendmsg` programs (which
+    /// carry the guard) didn't load.
+    pub fn take_guard(&mut self) -> Option<super::ebpf::Guard> {
+        self.ebpf.as_mut().and_then(|e| e.take_guard())
+    }
+
     /// The cgroup path (as in `/proc/<pid>/cgroup`) of a cgroup v2 id: the
     /// id is the directory's inode. The tree is walked again at most every
     /// 10 s, when an id is unknown.
@@ -779,13 +786,13 @@ fn exe_link(pid: Pid) -> PathBuf {
 
 /// A netlink `NETLINK_SOCK_DIAG` socket. Requests are built from typed
 /// fields (SEC-3); replies are parsed defensively (SEC-5).
-struct Diag {
+pub(crate) struct Diag {
     fd: OwnedFd,
     seq: u32,
 }
 
 impl Diag {
-    fn open() -> std::io::Result<Self> {
+    pub(crate) fn open() -> std::io::Result<Self> {
         // SAFETY: plain socket(2) call; the fd is owned on success.
         let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, lp::NETLINK_SOCK_DIAG) };
         if fd < 0 {
@@ -807,9 +814,7 @@ impl Diag {
         Ok(Diag { fd, seq: 0 })
     }
 
-    fn dump(&mut self, family: u8, protocol: u8) -> std::io::Result<Vec<DiagEntry>> {
-        self.seq = self.seq.wrapping_add(1);
-        let req = lp::diag_request(family, protocol, self.seq);
+    fn send(&self, req: &[u8]) -> std::io::Result<()> {
         // SAFETY: sockaddr_nl zeroed = the kernel (pid 0).
         let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         sa.nl_family = libc::AF_NETLINK as u16;
@@ -827,6 +832,31 @@ impl Diag {
         if n < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        Ok(())
+    }
+
+    /// Closes one socket (`SOCK_DESTROY`, as `ss -K` does). The kernel
+    /// matches it by addresses and cookie, so a reused port can't close the
+    /// wrong socket. `Unsupported` without CONFIG_INET_DIAG_DESTROY.
+    pub(crate) fn destroy(&mut self, protocol: u8, local: SocketAddr, remote: SocketAddr, cookie: u64) -> std::io::Result<()> {
+        self.seq = self.seq.wrapping_add(1);
+        self.send(&lp::destroy_request(protocol, local, remote, cookie, self.seq))?;
+        let mut buf = [0u8; 512];
+        // SAFETY: valid buffer.
+        let n = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        match lp::parse_ack(&buf[..n as usize]) {
+            Some(0) => Ok(()),
+            Some(e) => Err(std::io::Error::from_raw_os_error(-e)),
+            None => Err(std::io::Error::other("no ack to SOCK_DESTROY")),
+        }
+    }
+
+    pub(crate) fn dump(&mut self, family: u8, protocol: u8) -> std::io::Result<Vec<DiagEntry>> {
+        self.seq = self.seq.wrapping_add(1);
+        self.send(&lp::diag_request(family, protocol, self.seq))?;
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         for _ in 0..10_000 {

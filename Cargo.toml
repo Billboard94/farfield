@@ -67,8 +67,8 @@ extended-description = """\
 farfield shows which services on this computer talk to the internet (the far \
 field), with a PRIVATE / NOISY / DANGER gauge and an inference watch for local \
 AI runtimes. It makes no network connections itself. farfieldd, the optional \
-helper (systemd unit, off until enabled), gives full attribution for every user. \
-On Linux farfield watches only; it does not block traffic."""
+helper (systemd unit, off until enabled), gives full attribution for every user \
+and, in its eBPF mode, silences services and blocks destinations."""
 assets = [
     ["target/release/farfield", "usr/bin/", "755"],
     ["target/release/farfieldd", "usr/bin/", "755"],
@@ -83,7 +83,7 @@ maintainer-scripts = "contrib/debian/"
 
 # `cargo generate-rpm` (cargo-generate-rpm).
 [package.metadata.generate-rpm]
-summary = "Shows which services talk to the internet; watch-only on Linux"
+summary = "Shows which services talk to the internet, and silences them"
 post_install_script = "contrib/rpm/post_install.sh"
 pre_uninstall_script = "contrib/rpm/pre_uninstall.sh"
 assets = [

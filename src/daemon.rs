@@ -1,13 +1,15 @@
-//! farfieldd (§10.3): the Linux helper, watch-only (option C).
+//! farfieldd (§10.3): the Linux helper.
 //!
 //! It runs the Linux collector as root, so sockets and processes of every
 //! user can be attributed, and serves the result over the §10.2 socket to
-//! members of the `farfield` group. It never blocks traffic: every rule
-//! operation is refused with a pointer to OpenSnitch and Little Snitch for
-//! Linux. It opens no network sockets (P1): netlink and Unix only.
+//! members of the `farfield` group. In eBPF mode it also silences: it holds
+//! the rule set (persisted in its state directory, in the Shield's format)
+//! and an [`Enforce`]r that makes the kernel's eBPF guard match it. Without
+//! eBPF every rule operation is refused with what is missing. It opens no
+//! network sockets (P1): netlink and Unix only.
 //!
 //! The server is plain std (a thread per client, bounded), and is tested on
-//! every platform with a fixture collector.
+//! every platform with a fixture collector and a fake enforcer.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -20,7 +22,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 use crate::collector::{probe, Collector};
-use crate::helper::{Ack, Cap, HelloReply, Op, Request, RulesReply, SnapshotReply, PROTOCOL_VERSION};
+use crate::enforce::{Enforce, Requester, RuleSet};
+use crate::helper::{Ack, Cap, HelloReply, Op, Request, SnapshotReply, PROTOCOL_VERSION};
+use crate::model::Millis;
 
 /// Longest request line farfieldd reads. Requests are tiny.
 const MAX_REQUEST: usize = 64 << 10;
@@ -32,8 +36,11 @@ const IDLE: Duration = Duration::from_secs(300);
 /// farfield instances don't multiply the collection work.
 pub const MAX_AGE: Duration = Duration::from_millis(900);
 
-pub const WATCH_ONLY: &str =
-    "farfieldd watches only: farfield does not block traffic on Linux (§10.3). To silence an app, use OpenSnitch or Little Snitch for Linux.";
+/// Rule operations without the eBPF guard (F-ACT-7: say what is missing).
+pub const NO_GUARD: &str = "farfieldd can't silence here: silencing needs its eBPF mode (the farfieldd-ebpf.conf drop-in, see docs/farfieldd.md), Linux 5.7 or newer and cgroup v2. `farfield doctor` shows why it is off.";
+/// Rule changes from a process the rules hold back.
+pub const RESTRICTED: &str =
+    "a silenced or airlocked service (or a process it started) cannot change farfieldd's rules; run farfield from a terminal that isn't silenced";
 
 /// Who may talk to farfieldd. The socket's mode (0660, group `farfield`)
 /// already limits who can connect; this is checked again per connection
@@ -103,41 +110,183 @@ struct Sampler {
     cached: Option<(Instant, Arc<String>)>,
 }
 
+/// The rule set and what enforces it.
+struct Rules {
+    set: RuleSet,
+    enforcer: Option<Box<dyn Enforce>>,
+    /// Where the rules persist (`/var/lib/farfield/rules.json`).
+    file: Option<PathBuf>,
+    boot: String,
+    /// When the last failed sync was logged, so a persistent problem isn't
+    /// logged every second.
+    sync_logged: Option<Instant>,
+}
+
+impl Rules {
+    fn save(&self) -> Result<()> {
+        let Some(path) = &self.file else { return Ok(()) };
+        let dir = path.parent().context("rules file has no directory")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("writing in {}", dir.display()))?;
+        tmp.write_all(self.set.encode(&self.boot).as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    }
+}
+
 pub struct Daemon {
     sampler: Mutex<Sampler>,
+    rules: Mutex<Rules>,
     auth: Auth,
     version: String,
     clients: AtomicUsize,
 }
 
 impl Daemon {
+    /// A daemon that only watches: rule operations are refused
+    /// ([`NO_GUARD`]) until [`Daemon::with_enforcer`].
     pub fn new(collector: Box<dyn Collector>, auth: Auth) -> Self {
-        Daemon { sampler: Mutex::new(Sampler { collector, cached: None }), auth, version: env!("CARGO_PKG_VERSION").into(), clients: AtomicUsize::new(0) }
+        Daemon {
+            sampler: Mutex::new(Sampler { collector, cached: None }),
+            rules: Mutex::new(Rules { set: RuleSet::default(), enforcer: None, file: None, boot: String::new(), sync_logged: None }),
+            auth,
+            version: env!("CARGO_PKG_VERSION").into(),
+            clients: AtomicUsize::new(0),
+        }
+    }
+
+    /// Silencing: the rules in `file` (if any) are read and enforced at
+    /// once, before the first client is served (F-ACT-8). `boot` names
+    /// this boot, so "until restart" silences end with it.
+    pub fn with_enforcer(self, mut enforcer: Box<dyn Enforce>, file: Option<PathBuf>, boot: String) -> Result<Self> {
+        let now = probe::now_ms();
+        let set = match &file {
+            Some(f) => match std::fs::read_to_string(f) {
+                Ok(text) => RuleSet::decode(&text, &boot, now),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => RuleSet::default(),
+                Err(e) => return Err(e).with_context(|| format!("reading {}", f.display())),
+            },
+            None => RuleSet::default(),
+        };
+        enforcer.sync(&set, now).context("applying the saved rules")?;
+        let n = set.silences.len() + set.airlocked.len() + set.blocked.len();
+        if n > 0 {
+            log(&format!("enforcing {n} saved rules"));
+        }
+        {
+            let mut r = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+            *r = Rules { set, enforcer: Some(enforcer), file, boot, sync_logged: None };
+            r.save()?;
+        }
+        Ok(self)
+    }
+
+    /// The collector and, with silencing, the enforcer: what the log's first
+    /// line says.
+    pub fn describe(&self) -> String {
+        let d = self.sampler.lock().unwrap_or_else(|e| e.into_inner()).collector.describe();
+        match &self.rules.lock().unwrap_or_else(|e| e.into_inner()).enforcer {
+            Some(e) => format!("{d} · {}", e.status()),
+            None => format!("{d} · not silencing (watch-only)"),
+        }
+    }
+
+    fn silencing(&self) -> bool {
+        self.rules.lock().unwrap_or_else(|e| e.into_inner()).enforcer.is_some()
     }
 
     /// The reply line (newline included) to one request line. Every input is
     /// validated (SEC-3); nothing in a request is ever executed or used as a
     /// path.
-    pub fn reply(&self, line: &str) -> String {
+    pub fn reply(&self, line: &str, peer: &Peer) -> String {
         let req: Request = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => return refuse(&format!("bad request: {e}")),
         };
-        if let Err(e) = req.validate(probe::now_ms()) {
+        let now = probe::now_ms();
+        if let Err(e) = req.validate(now) {
             return refuse(&e);
         }
         match req.op {
-            Op::Hello => line_of(&HelloReply { v: PROTOCOL_VERSION, caps: vec![Cap::Attribution], version: self.version.clone() }),
+            Op::Hello => {
+                let mut caps = vec![Cap::Attribution];
+                if self.silencing() {
+                    caps.extend([Cap::Silence, Cap::BlockDest, Cap::Airlock]);
+                }
+                line_of(&HelloReply { v: PROTOCOL_VERSION, caps, version: self.version.clone() })
+            }
             Op::Snapshot => match self.snapshot() {
                 Ok(s) => s.as_str().to_owned(),
                 Err(e) => refuse(&format!("{e:#}")),
             },
-            // Nothing is enforced, so there are no rules to report.
-            Op::Rules => line_of(&RulesReply { v: PROTOCOL_VERSION, silenced: vec![], blocked_dests: vec![], airlocked: vec![] }),
-            // farfieldd doesn't classify flows; zones are farfield's business.
-            Op::Zones { .. } => line_of(&Ack { v: PROTOCOL_VERSION, ok: true, error: None }),
+            Op::Rules => line_of(&self.rules.lock().unwrap_or_else(|e| e.into_inner()).set.reply()),
             Op::Subscribe => refuse("farfieldd serves snapshots; event streams come from Farfield Shield on macOS"),
-            Op::Silence { .. } | Op::Release { .. } | Op::ReleaseAll | Op::BlockDest { .. } | Op::UnblockDest { .. } | Op::Airlock { .. } => refuse(WATCH_ONLY),
+            op => match self.change(op, peer, now) {
+                Ok(()) => line_of(&Ack { v: PROTOCOL_VERSION, ok: true, error: None }),
+                Err(e) => refuse(&e),
+            },
+        }
+    }
+
+    /// One rule change: checked against who asks, enforced, then saved and
+    /// logged. The ack means the kernel enforces it already.
+    fn change(&self, op: Op, peer: &Peer, now: Millis) -> Result<(), String> {
+        let mut guard = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        let r = &mut *guard;
+        let Some(enforcer) = r.enforcer.as_mut() else {
+            // Without the guard nothing is classified here: zones are
+            // farfield's business, so they are acknowledged.
+            return if matches!(op, Op::Zones { .. }) { Ok(()) } else { Err(NO_GUARD.into()) };
+        };
+        let mut next = r.set.clone();
+        next.apply(&op)?;
+        if next == r.set {
+            return Ok(());
+        }
+        match enforcer.requester(peer.pid) {
+            Requester::Known(ids) if r.set.restricts(&ids, now) => return Err(RESTRICTED.into()),
+            Requester::Unknown if r.set.loosens(&op) => return Err("could not identify the process asking to loosen a rule".into()),
+            _ => {}
+        }
+        if let Err(e) = enforcer.sync(&next, now) {
+            // Put back what was enforced before; the ack says why not.
+            let _ = enforcer.sync(&r.set, now);
+            return Err(format!("{e:#}"));
+        }
+        r.set = next;
+        if let Err(e) = r.save() {
+            log(&format!("the rules are enforced but not saved: {e:#}"));
+        }
+        log(&format!("uid {}: {}", peer.uid, crate::enforce::describe(&op)));
+        Ok(())
+    }
+
+    /// Once a second: ends silences whose time is up, and enforces the
+    /// rules again, which picks up processes, cgroups and sockets the
+    /// events missed.
+    pub fn tick(&self, now: Millis) {
+        let mut r = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        if r.enforcer.is_none() {
+            return;
+        }
+        let expired = r.set.expire(now);
+        if expired {
+            log("a timed silence ended");
+            if let Err(e) = r.save() {
+                log(&format!("saving the rules: {e:#}"));
+            }
+        }
+        let active = expired || r.set.has_identity_rules() || !r.set.blocked.is_empty();
+        if !active {
+            return;
+        }
+        let set = r.set.clone();
+        let result = r.enforcer.as_mut().map(|e| e.sync(&set, now));
+        if let Some(Err(e)) = result {
+            if r.sync_logged.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                log(&format!("enforcing the rules: {e:#}"));
+                r.sync_logged = Some(Instant::now());
+            }
         }
     }
 
@@ -150,8 +299,16 @@ impl Daemon {
                 return Ok(line.clone());
             }
         }
-        let snapshot = s.collector.sample()?;
-        let reply = SnapshotReply { v: PROTOCOL_VERSION, snapshot, capabilities: s.collector.capabilities(), collector: s.collector.describe() };
+        let mut snapshot = s.collector.sample()?;
+        let mut collector = s.collector.describe();
+        {
+            let mut r = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = r.enforcer.as_mut() {
+                snapshot.blocked.extend(e.attempts());
+                collector = format!("{collector} · {}", e.status());
+            }
+        }
+        let reply = SnapshotReply { v: PROTOCOL_VERSION, snapshot, capabilities: s.collector.capabilities(), collector };
         let line = Arc::new(line_of(&reply));
         if line.len() > crate::helper::MAX_SNAPSHOT_LINE {
             bail!("the sample is larger than {} MiB", crate::helper::MAX_SNAPSHOT_LINE >> 20);
@@ -197,14 +354,22 @@ impl Daemon {
                 }
                 Ok(_) => {}
             }
-            if writer.write_all(self.reply(&line).as_bytes()).is_err() {
+            if writer.write_all(self.reply(&line, &peer).as_bytes()).is_err() {
                 return;
             }
         }
     }
 
     /// Accepts connections forever, one thread each, at most `MAX_CLIENTS`.
+    /// With silencing, a ticker enforces and expires the rules every second.
     pub fn run(self: Arc<Self>, listener: UnixListener) -> Result<()> {
+        if self.silencing() {
+            let me = self.clone();
+            std::thread::Builder::new().name("farfieldd-rules".into()).spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(1));
+                me.tick(probe::now_ms());
+            })?;
+        }
         for conn in listener.incoming() {
             let stream = match conn {
                 Ok(s) => s,
@@ -297,8 +462,8 @@ pub fn group_id(name: &str) -> Option<u32> {
 pub struct Options {
     pub socket: PathBuf,
     pub group: String,
-    /// eBPF counters and flow records: UDP/QUIC bytes and short flows
-    /// (needs CAP_BPF and CAP_NET_ADMIN).
+    /// eBPF counters, flow records and the guard: UDP/QUIC bytes, short
+    /// flows and silencing (needs CAP_BPF and CAP_NET_ADMIN).
     pub ebpf: bool,
 }
 
@@ -316,7 +481,7 @@ impl Options {
                     return Ok(None);
                 }
                 "--help" | "-h" => {
-                    println!("farfieldd {}\n\nThe Linux helper for farfield: attributes every user's sockets, serves them to members of\nthe farfield group over {}. Watch-only: it never blocks traffic.\n\nOptions:\n  --socket PATH   socket to serve (default /run/farfield/farfieldd.sock)\n  --group NAME    group allowed to connect (default farfield)\n  --ebpf          eBPF on the root cgroup: UDP/QUIC bytes and short-lived flows (CAP_BPF, CAP_NET_ADMIN)", env!("CARGO_PKG_VERSION"), o.socket.display());
+                    println!("farfieldd {}\n\nThe Linux helper for farfield: attributes every user's sockets, serves them to members of\nthe farfield group over {}. With --ebpf it also silences what members ask it to.\n\nOptions:\n  --socket PATH   socket to serve (default /run/farfield/farfieldd.sock)\n  --group NAME    group allowed to connect (default farfield)\n  --ebpf          eBPF on the root cgroup: UDP/QUIC bytes, short-lived flows and silencing (CAP_BPF, CAP_NET_ADMIN)", env!("CARGO_PKG_VERSION"), o.socket.display());
                     return Ok(None);
                 }
                 other => bail!("unknown option {other} (see --help)"),
@@ -373,9 +538,143 @@ mod tests {
         assert!(c.snapshot().unwrap().snapshot.at > a.snapshot.at, "a fresh sample after MAX_AGE");
 
         let err = c.silence(&crate::model::ServiceId::new("unit", "x.service"), None, false, false).unwrap_err();
-        assert!(format!("{err:#}").contains("watches only"), "{err:#}");
+        assert!(format!("{err:#}").contains("needs its eBPF mode"), "{err:#}");
         assert!(c.release_all().is_err());
         assert!(c.rules().unwrap().silenced.is_empty());
+        // Zones are still acknowledged: farfield sends them on every connect.
+        c.zones(crate::net::LanMode::Near, vec![]).unwrap();
+    }
+
+    /// Records what it was asked to enforce; can be told to fail.
+    #[derive(Clone, Default)]
+    struct Fake {
+        synced: Arc<Mutex<Vec<RuleSet>>>,
+        attempts: Arc<Mutex<Vec<crate::snapshot::BlockedAttempt>>>,
+        requester: Arc<Mutex<Option<Requester>>>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Enforce for Fake {
+        fn sync(&mut self, rules: &RuleSet, _now: Millis) -> Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                bail!("the kernel said no");
+            }
+            self.synced.lock().unwrap().push(rules.clone());
+            Ok(())
+        }
+        fn attempts(&mut self) -> Vec<crate::snapshot::BlockedAttempt> {
+            std::mem::take(&mut *self.attempts.lock().unwrap())
+        }
+        fn requester(&mut self, _pid: Option<i32>) -> Requester {
+            self.requester.lock().unwrap().clone().unwrap_or(Requester::Known(vec![]))
+        }
+        fn status(&self) -> String {
+            "silencing (fake)".into()
+        }
+    }
+
+    fn start_silencing(fake: &Fake, file: &Path) -> (tempfile::TempDir, PathBuf, Arc<Daemon>) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run/farfieldd.sock");
+        let listener = bind(&sock, None).unwrap();
+        let d = Daemon::new(Box::new(FixtureCollector::new(vec![frame(1000); 50])), Auth::Uid(me()))
+            .with_enforcer(Box::new(fake.clone()), Some(file.to_path_buf()), "boot-a".into())
+            .unwrap();
+        let d = Arc::new(d);
+        let run = d.clone();
+        std::thread::spawn(move || run.run(listener));
+        (dir, sock, d)
+    }
+
+    #[test]
+    fn silences_enforces_saves_and_reports_attempts() {
+        use crate::model::ServiceId;
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join("rules.json");
+        let fake = Fake::default();
+        let (_d, sock, daemon) = start_silencing(&fake, &file);
+        let mut c = Client::connect(&sock, Kind::Farfieldd).unwrap();
+        assert!(c.can(&Cap::Silence) && c.can(&Cap::BlockDest) && c.can(&Cap::Airlock));
+
+        let a = ServiceId::new("unit", "a.service");
+        c.silence(&a, None, true, false).unwrap();
+        c.block_dest("203.0.113.0/24".parse().unwrap()).unwrap();
+        c.airlock(&ServiceId::new("path", "/usr/bin/ollama"), true).unwrap();
+        let held = c.rules().unwrap();
+        assert_eq!(held.silenced, vec![(a.clone(), None)]);
+        assert_eq!(held.blocked_dests.len(), 1);
+        assert_eq!(held.airlocked.len(), 1);
+        // Enforced before the ack, and saved.
+        let last = fake.synced.lock().unwrap().last().cloned().unwrap();
+        assert!(last.silences[&a].lan && last.blocked.len() == 1);
+        let saved = RuleSet::decode(&std::fs::read_to_string(&file).unwrap(), "boot-a", 0);
+        assert_eq!(saved, last);
+        assert!(format!("{:#}", c.release(&ServiceId::new("unit", "b.service")).unwrap_err()).contains("not silenced"));
+
+        // Attempts reach the snapshot, and the description says silencing is on.
+        fake.attempts.lock().unwrap().push(crate::snapshot::BlockedAttempt { service: a.clone(), pid: Some(7), remote: None, count: 3 });
+        let snap = c.snapshot().unwrap();
+        assert_eq!(snap.snapshot.blocked.len(), 1);
+        assert!(snap.collector.ends_with("· silencing (fake)"), "{}", snap.collector);
+
+        // A failed sync is refused, and the old rules stay.
+        fake.fail.store(true, Ordering::SeqCst);
+        assert!(format!("{:#}", c.silence(&ServiceId::new("unit", "c.service"), None, false, false).unwrap_err()).contains("kernel said no"));
+        assert_eq!(c.rules().unwrap().silenced.len(), 1);
+        fake.fail.store(false, Ordering::SeqCst);
+
+        // A timed silence ends on the tick, and the file follows.
+        let now = probe::now_ms();
+        c.silence(&ServiceId::new("unit", "t.service"), Some(now + 60_000), false, false).unwrap();
+        daemon.tick(now + 61_000);
+        assert_eq!(c.rules().unwrap().silenced.len(), 1);
+        assert_eq!(RuleSet::decode(&std::fs::read_to_string(&file).unwrap(), "boot-a", now).silences.len(), 1);
+
+        c.release_all().unwrap();
+        assert!(fake.synced.lock().unwrap().last().unwrap().silences.is_empty());
+    }
+
+    #[test]
+    fn a_silenced_process_cannot_change_rules() {
+        use crate::model::ServiceId;
+        let state = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let (_d, sock, _daemon) = start_silencing(&fake, &state.path().join("rules.json"));
+        let mut c = Client::connect(&sock, Kind::Farfieldd).unwrap();
+        let shell = ServiceId::new("path", "/usr/bin/bash");
+        c.silence(&ServiceId::new("unit", "a.service"), None, false, false).unwrap();
+        c.airlock(&shell, true).unwrap();
+        // The requester descends from the airlocked shell.
+        *fake.requester.lock().unwrap() = Some(Requester::Known(vec![ServiceId::new("path", "/usr/bin/farfield"), shell.clone()]));
+        let err = c.release(&ServiceId::new("unit", "a.service")).unwrap_err();
+        assert!(format!("{err:#}").contains("cannot change farfieldd's rules"), "{err:#}");
+        assert!(c.silence(&ServiceId::new("unit", "b.service"), None, false, false).is_err());
+        // Unknown requesters may tighten but not loosen.
+        *fake.requester.lock().unwrap() = Some(Requester::Unknown);
+        c.silence(&ServiceId::new("unit", "b.service"), None, false, false).unwrap();
+        assert!(format!("{:#}", c.release(&ServiceId::new("unit", "b.service")).unwrap_err()).contains("could not identify"));
+    }
+
+    #[test]
+    fn saved_rules_are_enforced_at_start() {
+        use crate::model::ServiceId;
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join("rules.json");
+        let mut set = RuleSet::default();
+        set.apply(&Op::Silence { id: ServiceId::new("unit", "kept.service"), until: None, lan: false, until_restart: false }).unwrap();
+        set.apply(&Op::Silence { id: ServiceId::new("unit", "boot.service"), until: None, lan: false, until_restart: true }).unwrap();
+        std::fs::write(&file, set.encode("old-boot")).unwrap();
+        let fake = Fake::default();
+        let _d = Daemon::new(Box::new(FixtureCollector::new(vec![frame(1)])), Auth::Uid(me()))
+            .with_enforcer(Box::new(fake.clone()), Some(file.clone()), "new-boot".into())
+            .unwrap();
+        let first = fake.synced.lock().unwrap()[0].clone();
+        assert_eq!(first.silences.keys().map(|k| k.as_str()).collect::<Vec<_>>(), vec!["unit:kept.service"], "until-restart ended with the old boot");
+        // A start that can't enforce the saved rules fails rather than
+        // serving without them.
+        let broken = Fake::default();
+        broken.fail.store(true, Ordering::SeqCst);
+        assert!(Daemon::new(Box::new(FixtureCollector::new(vec![frame(1)])), Auth::Uid(me())).with_enforcer(Box::new(broken), Some(file), "b".into()).is_err());
     }
 
     #[test]

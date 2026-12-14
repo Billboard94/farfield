@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 # farfieldd end to end on a Linux machine with sudo (CI's Ubuntu runner, or a
 # test VM): root helper, group-gated socket, full attribution for a member,
-# refusal for everyone else, and the systemd unit's syntax.
+# refusal for everyone else, the systemd unit's syntax, and in eBPF mode,
+# silencing (§10.3).
 set -euo pipefail
 
 bin=${1:-target/release}
 dir=$(mktemp -d)
 sock="$dir/run/farfieldd.sock"
 log="$dir/farfieldd.log"
+far=198.51.100.7   # TEST-NET-2: a far-field address, on lo for the test
+fcurl=/usr/local/bin/ff-test-curl-$$
 cleanup() {
   sudo pkill -f "farfieldd --socket $sock" 2>/dev/null || true
+  sudo systemctl stop ff-test-silenced.service 2>/dev/null || true
+  sudo ip addr del "$far/32" dev lo 2>/dev/null || true
+  sudo rm -f "$fcurl"
+  [ -n "${echo_pid:-}" ] && kill "$echo_pid" 2>/dev/null || true
   if [ -f /run/systemd/system/farfieldd.service ]; then
     sudo systemctl stop farfieldd 2>/dev/null || true
     sudo rm -rf /run/systemd/system/farfieldd.service /run/systemd/system/farfieldd.service.d
@@ -44,12 +51,12 @@ assert d["collector"].startswith("farfieldd"), d["collector"]
 assert d["self_check"]["far"] == 0, d["self_check"]
 print("member: attribution from", d["collector"])'
 
-# Rules are refused: Linux is watch-only.
+# Without eBPF, rules are refused with what is missing.
 if sg farfield -c "FARFIELDD_SOCKET='$sock' '$bin/farfield' silence unit:example.service -y" 2>"$dir/err"; then
-  echo "silence should fail on Linux"; exit 1
+  echo "silence should fail without eBPF"; exit 1
 fi
-grep -q "watches only" "$dir/err" || { cat "$dir/err"; exit 1; }
-echo "silence: refused (watch-only)"
+grep -q "eBPF mode" "$dir/err" || { cat "$dir/err"; exit 1; }
+echo "silence: refused without eBPF"
 
 # The daemon never opened an inet socket (P1).
 pid=$(pgrep -f "farfieldd --socket $sock" | head -1)
@@ -247,6 +254,112 @@ assert exited_name(name(after, upid) or "", upid), (name(after, upid), upid)
 assert not udp(later), ("reported twice", udp(later))
 print(f"short UDP: pid {upid} ({name(after, upid)}, exited) → 2 peers, {got[1]['bytes_out']} B out, reported once")
 PY
+
+  # ---- Silencing (§10.3, M5). A far-field address on lo stands in for the
+  # internet; an echo server listens on it and on loopback.
+  sudo ip addr add "$far/32" dev lo
+  python3 - "$dir/eport" <<'PY' &
+import socket, sys, threading
+l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+l.bind(("0.0.0.0", 0)); l.listen(16)
+open(sys.argv[1], "w").write(str(l.getsockname()[1]))
+def echo(c):
+    try:
+        while (b := c.recv(4096)): c.sendall(b)
+    except OSError: pass
+while True:
+    c, _ = l.accept(); threading.Thread(target=echo, args=(c,), daemon=True).start()
+PY
+  echo_pid=$!
+  for _ in $(seq 50); do [ -s "$dir/eport" ] && break; sleep 0.1; done
+  eport=$(cat "$dir/eport")
+  # One protocol op, as a member; prints the reply.
+  cat >"$dir/op.py" <<'PY'
+import socket, sys
+c = socket.socket(socket.AF_UNIX); c.connect(sys.argv[1]); c.settimeout(10)
+c.sendall(sys.argv[2].encode() + b"\n")
+print(c.makefile("rb").readline().decode().strip())
+PY
+  op() { sg farfield -c "python3 '$dir/op.py' '$usock' '$1'"; }
+  ack() { r=$(op "$1"); echo "$r" | grep -q '"ok":true' || { echo "op $1 → $r"; exit 1; }; }
+  # A connection attempt by a program of its own (a copy of curl, so its
+  # service is its own path). curl exits 7 when it cannot connect, and
+  # reports its last transfer. A loopback transfer goes first: a new
+  # process is tagged once farfieldd reads its exec event (the known gap,
+  # §10.3), and this test checks enforcement, not that race.
+  sudo install -m 0755 "$(command -v curl)" "$fcurl"
+  try() { set +e; "$fcurl" -s -m 2 "http://127.0.0.1:$eport/" "http://$1:$eport/" >/dev/null 2>"$dir/curl.err"; echo $?; set -e; }
+
+  op '{"v":1,"op":"hello"}' | grep -q '"silence"' || { echo "no silence cap in eBPF mode"; exit 1; }
+  [ "$(try "$far")" != 7 ] || { cat "$dir/curl.err"; echo "far address unreachable before any rule"; exit 1; }
+  ack "{\"v\":1,\"op\":\"silence\",\"id\":\"path:$fcurl\",\"until\":null}"
+  [ "$(try "$far")" = 7 ] || { echo "a silenced program reached the far field"; exit 1; }
+  [ "$(try 127.0.0.1)" != 7 ] || { echo "loopback was refused"; exit 1; }
+  snap "$dir/s5.json"
+  python3 - "$dir/s5.json" "$fcurl" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+mine = [b for b in d.get("blocked", []) if sys.argv[2] in json.dumps(b["service"])]
+assert mine and sum(b["count"] for b in mine) >= 1, d.get("blocked")
+print(f"silence (path): refused, loopback allowed, {sum(b['count'] for b in mine)} attempt(s) in the snapshot")
+PY
+  ack "{\"v\":1,\"op\":\"release\",\"id\":\"path:$fcurl\"}"
+  [ "$(try "$far")" != 7 ] || { echo "release did not restore"; exit 1; }
+  echo "release (path): restored"
+
+  # A unit with an open far-field connection: silencing it cuts the flow,
+  # then refuses new connections.
+  cat >"$dir/unit.py" <<'PY'
+import socket, sys, time
+far, port, out = sys.argv[1], int(sys.argv[2]), open(sys.argv[3], "a", buffering=1)
+s = socket.create_connection((far, port), timeout=5); out.write("connected\n")
+while True:
+    try:
+        s.settimeout(2); s.sendall(b"x"); assert s.recv(1) == b"x"
+    except Exception as e:
+        out.write(f"cut {type(e).__name__}\n"); break
+    time.sleep(0.2)
+for _ in range(50):
+    try:
+        socket.create_connection((far, port), timeout=2).close(); out.write("connect ok\n")
+    except PermissionError:
+        out.write("refused\n"); break
+    except OSError as e:
+        out.write(f"other {e!r}\n")
+    time.sleep(0.2)
+time.sleep(60)
+PY
+  sudo systemd-run --quiet --unit ff-test-silenced --property=Type=simple python3 "$dir/unit.py" "$far" "$eport" "$dir/unit.log"
+  for _ in $(seq 50); do grep -q connected "$dir/unit.log" 2>/dev/null && break; sleep 0.1; done
+  grep -q connected "$dir/unit.log" || { sudo journalctl -u ff-test-silenced --no-pager; exit 1; }
+  ack '{"v":1,"op":"silence","id":"unit:ff-test-silenced.service","until":null}'
+  for _ in $(seq 100); do grep -q refused "$dir/unit.log" && break; sleep 0.1; done
+  cat "$dir/unit.log"
+  grep -q '^cut ' "$dir/unit.log" && grep -q refused "$dir/unit.log" || { echo "the silenced unit was not cut and refused"; exit 1; }
+  ! grep -q "connect ok" "$dir/unit.log" || { echo "the silenced unit connected"; exit 1; }
+  sudo journalctl -u farfieldd --no-pager -o cat | grep -E "uid [0-9]+: |silencing|close sockets" || true
+  echo "silence (unit): open flow cut ($(grep '^cut' "$dir/unit.log")), new connections refused"
+  sudo systemctl stop ff-test-silenced.service
+
+  # A blocked destination applies to every program.
+  ack "{\"v\":1,\"op\":\"block_dest\",\"cidr\":\"$far/32\"}"
+  [ "$(try "$far")" = 7 ] || { echo "a blocked destination was reached"; exit 1; }
+  ack "{\"v\":1,\"op\":\"unblock_dest\",\"cidr\":\"$far/32\"}"
+  [ "$(try "$far")" != 7 ] || { echo "unblock did not restore"; exit 1; }
+  echo "block destination: refused, then restored"
+
+  # Fail-safe: killing farfieldd leaves nothing enforced; its restart
+  # applies the saved rules again.
+  ack "{\"v\":1,\"op\":\"silence\",\"id\":\"path:$fcurl\",\"until\":null}"
+  sudo systemctl kill -s KILL farfieldd
+  sleep 0.3
+  [ "$(try "$far")" != 7 ] || { echo "a rule outlived farfieldd"; exit 1; }
+  for _ in $(seq 100); do systemctl is-active --quiet farfieldd && op '{"v":1,"op":"hello"}' >/dev/null 2>&1 && break; sleep 0.1; done
+  [ "$(try "$far")" = 7 ] || { echo "the saved rule was not applied after a restart"; exit 1; }
+  ack '{"v":1,"op":"release_all"}'
+  [ "$(try "$far")" != 7 ] || { echo "release_all did not restore"; exit 1; }
+  echo "fail-safe: nothing enforced while down; saved rules back after the restart"
+
   sudo systemctl stop farfieldd
   echo "unit with eBPF: ok"
 else
