@@ -131,11 +131,12 @@ if [ -d /run/systemd/system ]; then
   # 64 datagrams of 1000 B to the discard port on loopback, from a member.
   python3 - "$dir/udp" <<'PY' &
 import socket, sys, time
+# Unconnected: on a connected socket the ICMP "port unreachable" from the
+# discard port fails every other send() before it transmits.
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.connect(("127.0.0.1", 9))
+s.bind(("127.0.0.1", 0))
 for _ in range(64):
-    try: s.send(b"x" * 1000)
-    except OSError: pass  # port unreachable comes back as an error
+    s.sendto(b"x" * 1000, ("127.0.0.1", 9))
 open(sys.argv[1], "w").write(str(s.getsockname()[1]))
 time.sleep(6)
 PY
@@ -155,8 +156,9 @@ for k in ("all_users", "tcp_bytes", "udp_bytes", "passive_dns"):
 mine = [s for s in d["sockets"] if s["local"].endswith(":" + port) and s["proto"] in ("udp", "quic")]
 assert mine, ("no UDP socket on port", port)
 out = mine[0]["bytes_out"]
-assert out is not None and out >= 64 * 1000, mine[0]
-print(f"unit: {d['collector']}; UDP socket :{port} sent {out} B (64 000 B of payload, plus headers)")
+# 64 datagrams of 1000 B payload + 8 B UDP + 20 B IPv4 header.
+assert out == 64 * 1028, mine[0]
+print(f"unit: {d['collector']}; UDP socket :{port} sent exactly {out} B (64 x 1028 B IP packets)")
 PY
   wait "$sender" || true
   sudo systemctl stop farfieldd
