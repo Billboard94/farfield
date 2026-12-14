@@ -92,6 +92,21 @@ Requires Rust 1.88 or newer. Platforms:
 
 farfield refuses to run as root (`--i-know` overrides, for diagnostics only).
 
+### Packages
+
+Releases are built by `.github/workflows/release.yml` from a version tag, as a
+draft for a person to check before publishing. Each one has:
+
+- Linux tarballs, `.deb` and `.rpm` (x86_64, aarch64), with farfieldd, its
+  systemd unit and the `farfield` group. The unit is installed but not
+  enabled.
+- A universal macOS tarball and a Homebrew formula
+  (`contrib/homebrew/farfield.rb`), signed and notarised when the Developer
+  ID secrets are set.
+- The offline ASN table, built from iptoasn at release time.
+- `SHA256SUMS`, signed keyless with Sigstore (SEC-6). The release notes give
+  the `cosign verify-blob` command.
+
 ### Organisation labels (optional)
 
 To show "Google" instead of `142.250.185.78`, build an offline ASN table from
@@ -99,7 +114,7 @@ the public-domain [iptoasn](https://iptoasn.com) dump. farfield never
 downloads it itself:
 
 ```sh
-cargo run -p xtask --release -- asn ip2asn-combined.tsv ~/.local/state/farfield/asn.bin
+cargo run -p xtask --release -- asn ip2asn-combined.tsv ~/.local/share/farfield/asn.bin
 ```
 
 ## CLI
@@ -186,7 +201,7 @@ never write history.
 | M1 watch: collectors, grouping, identity, labels, rules, TUI, CLI, inference watch | done |
 | M2 Farfield Shield (macOS): app, filter extension, bridge, rules sync, `release --all` fallback, uninstall cleanup | code done and tested (`swift test`, unsigned build). Not yet run as an installed extension: that needs a Developer ID with the Network Extension entitlement ([docs/shield.md](docs/shield.md)) |
 | M3 farfieldd (Linux): root helper, group-gated socket, full attribution, systemd unit | done. Tested end to end in CI on Ubuntu (`scripts/farfieldd-integration.sh`) |
-| M4 polish | planned |
+| M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history, `.deb`/`.rpm`/Homebrew packaging, draft releases. Open: passive DNS on Linux, the copy review, the website page. Not yet: a published release |
 
 Differences from the spec (draft v0.2):
 

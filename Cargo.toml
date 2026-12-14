@@ -54,3 +54,42 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# `cargo deb` (cargo-deb). The release workflow builds asn.bin first.
+[package.metadata.deb]
+# TODO before the first release: a real contact address.
+maintainer = "Nearfield"
+section = "net"
+priority = "optional"
+depends = "$auto"
+extended-description = """\
+farfield shows which services on this computer talk to the internet (the far \
+field), with a PRIVATE / NOISY / DANGER gauge and an inference watch for local \
+AI runtimes. It makes no network connections itself. farfieldd, the optional \
+helper (systemd unit, off until enabled), gives full attribution for every user. \
+On Linux farfield watches only; it does not block traffic."""
+assets = [
+    ["target/release/farfield", "usr/bin/", "755"],
+    ["target/release/farfieldd", "usr/bin/", "755"],
+    ["target/asn/asn.bin", "usr/share/farfield/asn.bin", "644"],
+    ["contrib/systemd/farfieldd.service", "usr/lib/systemd/system/farfieldd.service", "644"],
+    ["contrib/systemd/farfield.sysusers", "usr/lib/sysusers.d/farfield.conf", "644"],
+    ["README.md", "usr/share/doc/farfield/README.md", "644"],
+    ["docs/farfieldd.md", "usr/share/doc/farfield/farfieldd.md", "644"],
+]
+maintainer-scripts = "contrib/debian/"
+
+# `cargo generate-rpm` (cargo-generate-rpm).
+[package.metadata.generate-rpm]
+summary = "Shows which services talk to the internet; watch-only on Linux"
+post_install_script = "contrib/rpm/post_install.sh"
+pre_uninstall_script = "contrib/rpm/pre_uninstall.sh"
+assets = [
+    { source = "target/release/farfield", dest = "/usr/bin/farfield", mode = "755" },
+    { source = "target/release/farfieldd", dest = "/usr/bin/farfieldd", mode = "755" },
+    { source = "target/asn/asn.bin", dest = "/usr/share/farfield/asn.bin", mode = "644" },
+    { source = "contrib/systemd/farfieldd.service", dest = "/usr/lib/systemd/system/farfieldd.service", mode = "644" },
+    { source = "contrib/systemd/farfield.sysusers", dest = "/usr/lib/sysusers.d/farfield.conf", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/farfield/README.md", mode = "644", doc = true },
+    { source = "docs/farfieldd.md", dest = "/usr/share/doc/farfield/farfieldd.md", mode = "644", doc = true },
+]

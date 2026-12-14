@@ -1,0 +1,177 @@
+# Release: runs only when a version tag (v*) is pushed. Builds the CLI and
+# farfieldd for Linux (x86_64, aarch64: tarball, .deb, .rpm) and macOS
+# (universal tarball), with the offline ASN table, signs the checksums with
+# Sigstore (keyless, via GitHub OIDC: SEC-6) and opens a *draft* release
+# for a person to check and publish.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  asn:
+    runs-on: ubuntu-latest
+    steps:
+      - name: The tag is a version
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not a version tag: $GITHUB_REF_NAME"; exit 1; }
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the ASN table from iptoasn (PDDL)
+        run: |
+          curl -fsSL https://iptoasn.com/data/ip2asn-combined.tsv.gz | gunzip > ip2asn-combined.tsv
+          mkdir -p target/asn
+          cargo run -p xtask --release -- asn ip2asn-combined.tsv target/asn/asn.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asn
+          path: target/asn/asn.bin
+
+  linux:
+    needs: asn
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: asn
+          path: target/asn
+      - name: Build
+        run: cargo build --release --locked
+      - name: Privacy check
+        run: |
+          scripts/privacy-check.sh target/release/farfield
+          scripts/privacy-check.sh target/release/farfieldd
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - name: Packages
+        run: |
+          cargo deb --no-build --no-strip
+          cargo generate-rpm
+          v="${GITHUB_REF_NAME#v}"
+          root="farfield-$v-linux-${{ matrix.arch }}"
+          mkdir -p "$root/bin" "$root/share/farfield" "$root/contrib"
+          cp target/release/farfield target/release/farfieldd "$root/bin/"
+          cp target/asn/asn.bin "$root/share/farfield/"
+          cp -r contrib/systemd "$root/contrib/"
+          cp README.md LICENSE-* docs/farfieldd.md "$root/"
+          mkdir -p dist
+          tar -czf "dist/$root.tar.gz" "$root"
+          cp target/debian/*.deb target/generate-rpm/*.rpm dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+
+  macos:
+    needs: asn
+    runs-on: macos-latest
+    env:
+      SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: actions/download-artifact@v4
+        with:
+          name: asn
+          path: target/asn
+      - name: Build (universal)
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --bin farfield
+          cargo build --release --locked --target x86_64-apple-darwin --bin farfield
+          mkdir -p target/universal
+          lipo -create -output target/universal/farfield target/aarch64-apple-darwin/release/farfield target/x86_64-apple-darwin/release/farfield
+          scripts/privacy-check.sh target/universal/farfield
+      # Developer ID signing and notarisation, when the secrets are set.
+      # Without them the tarball is unsigned and the draft release says so.
+      - name: Sign and notarise
+        if: env.SIGN_IDENTITY != ''
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPSTORE_CONNECT_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.APPSTORE_CONNECT_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPSTORE_CONNECT_ISSUER }}
+        run: |
+          kc="$RUNNER_TEMP/sign.keychain-db"; kp="$(uuidgen)"
+          security create-keychain -p "$kp" "$kc"
+          security set-keychain-settings -lut 900 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kp" "$kc"
+          security list-keychains -d user -s "$kc"
+          codesign --force --options runtime --timestamp --identifier de.nearfield-hq.farfield --sign "$SIGN_IDENTITY" target/universal/farfield
+          echo "$NOTARY_KEY" > "$RUNNER_TEMP/key.p8"
+          ditto -c -k target/universal/farfield "$RUNNER_TEMP/farfield.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/farfield.zip" --key "$RUNNER_TEMP/key.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
+      - name: Tarball
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          root="farfield-$v-macos-universal"
+          mkdir -p "$root/bin" "$root/share/farfield" dist
+          cp target/universal/farfield "$root/bin/"
+          cp target/asn/asn.bin "$root/share/farfield/"
+          cp README.md LICENSE-* docs/shield.md "$root/"
+          tar -czf "dist/$root.tar.gz" "$root"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+
+  publish:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the draft release
+      id-token: write # Sigstore keyless signing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: sigstore/cosign-installer@v3
+      - name: Checksums, signature, Homebrew formula
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          v="${GITHUB_REF_NAME#v}"
+          mac_sha=$(grep "macos-universal.tar.gz" SHA256SUMS | cut -d' ' -f1)
+          sed -e "s/version \"[^\"]*\"/version \"$v\"/" -e "s/REPLACED_BY_RELEASE_WORKFLOW/$mac_sha/" ../contrib/homebrew/farfield.rb > farfield.rb
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          signed="unsigned"
+          if [ -n "$SIGN_IDENTITY" ]; then signed="signed with Developer ID and notarised"; fi
+          cat > notes.md <<EOF
+          farfield ${GITHUB_REF_NAME}
+
+          - Linux: tarball, .deb, .rpm (x86_64, aarch64). farfieldd is installed but not enabled; see farfieldd.md.
+          - macOS: universal binary, ${signed}. Farfield Shield ships separately.
+          - Verify: \`cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity-regexp 'github.com/${GITHUB_REPOSITORY}' --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS && sha256sum -c SHA256SUMS\`
+
+          farfield makes no network connections itself. Observed, not guaranteed: see \`farfield doctor\`.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "farfield ${GITHUB_REF_NAME}" --notes-file notes.md dist/*

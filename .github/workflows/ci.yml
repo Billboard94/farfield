@@ -50,6 +50,21 @@ jobs:
       - name: farfieldd integration (root helper, group gate, full attribution)
         if: runner.os == 'Linux'
         run: scripts/farfieldd-integration.sh target/release
+      - uses: taiki-e/install-action@v2
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - name: packages build (.deb, .rpm)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p target/asn && printf 'placeholder' > target/asn/asn.bin
+          cargo deb --no-build --no-strip
+          cargo generate-rpm
+          dpkg-deb --contents target/debian/*.deb
+          dpkg-deb --info target/debian/*.deb | grep -E "Package|Depends"
+          for f in usr/bin/farfield usr/bin/farfieldd usr/lib/systemd/system/farfieldd.service usr/lib/sysusers.d/farfield.conf usr/share/farfield/asn.bin; do
+            dpkg-deb --contents target/debian/*.deb | grep -q "./$f" || { echo "missing $f"; exit 1; }
+          done
 
   shield:
     runs-on: macos-latest

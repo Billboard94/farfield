@@ -1,0 +1,11 @@
+#!/bin/sh
+# Creates the `farfield` group. farfieldd is installed but not enabled:
+# `sudo systemctl enable --now farfieldd` and `sudo usermod -aG farfield $USER`.
+set -e
+if [ "$1" = "configure" ]; then
+  systemd-sysusers farfield.conf >/dev/null 2>&1 || getent group farfield >/dev/null || groupadd --system farfield
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  # An already-running farfieldd picks up the new binary.
+  systemctl try-restart farfieldd.service >/dev/null 2>&1 || true
+fi
+exit 0
