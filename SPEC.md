@@ -797,7 +797,7 @@ meaning. Colour falls back to the nearest 256-colour values, and to none with
 |---|---|
 | Empty, all private | "Nothing untrusted is reaching the far field. Your near field is quiet." |
 | Silence confirm | "Silence Spotify? It keeps running, it just can't reach the far field. `u` undoes it." |
-| Helper missing | "Watching only. To silence services, install Farfield Shield: `farfield doctor`." |
+| Helper missing | "Watching only. Silencing on macOS needs Farfield Shield, which this release does not include yet (see docs/shield.md)." |
 | Self row tooltip | "farfield makes no network connections. This row proves it." |
 | DANGER acknowledged | "Acknowledged. Nothing was trusted or silenced." |
 | AI session silent | "Ollama worked for 42 s. Nothing reached the far field." |

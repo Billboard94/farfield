@@ -10,5 +10,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<!-- The bridge's Bundle.main is this embedded plist, not the app's Info.plist. -->
+	<key>FarfieldShieldMachService</key>
+	<string>$(DEVELOPMENT_TEAM).com.nearfield.farfield.shield.filter</string>
 </dict>
 </plist>

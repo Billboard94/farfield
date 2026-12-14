@@ -81,22 +81,30 @@ xcodebuild -project FarfieldShield.xcodeproj -scheme FarfieldShield \
 The unsigned build checks that everything compiles and the bundle is laid out
 right. It cannot be installed.
 
-## What a working install needs
+## Signed build
 
-System extensions only load when signed. Before Farfield Shield can be used:
+System extensions only load when signed, notarised and installed in
+`/Applications`. `project.yml` signs with team `2363CD2MP7` and two
+Developer ID provisioning profiles, made in the developer portal for App IDs
+with the **Network Extensions** capability (and **System Extension** for the
+app); no request to Apple is needed:
 
-1. A Developer ID with the **Network Extension** capability
-   (content filter, system extension) granted by Apple.
-2. `DEVELOPMENT_TEAM` set in `project.yml`. It also names the XPC Mach service
-   (`<TEAM>.com.nearfield.farfield.shield.filter`) and the code-signing
-   requirement the filter checks the bridge against.
-3. Provisioning profiles for the app and the extension carrying those
-   entitlements, a hardened-runtime signature, and notarization.
-4. The app installed in `/Applications`, as macOS requires for system
-   extensions.
+| Target | App ID | Profile |
+|---|---|---|
+| app | `com.nearfield.farfield.shield` | Farfield Shield DevID |
+| filter | `com.nearfield.farfield.shield.filter` | Farfield Shield Filter DevID |
 
-Until then, silencing is not available on macOS and farfield stays in
-watch-only mode, which `farfield doctor` reports.
+The team also names the XPC Mach service
+(`<TEAM>.com.nearfield.farfield.shield.filter`) and the code-signing
+requirement the filter checks the bridge against. The bridge needs no profile.
+
+```sh
+APPLE_ID=<your Apple ID> scripts/shield-macos.sh
+```
+
+builds, checks the signatures, notarises, staples, and writes
+`shield/build/FarfieldShield-<version>.zip`. Without the Shield, farfield
+stays in watch-only mode, which `farfield doctor` reports.
 
 ## Integration checklist (signed build, test Mac or VM)
 

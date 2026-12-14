@@ -218,7 +218,7 @@ never write history.
 |---|---|
 | M0 skeleton, CI, privacy checks, spike (`docs/spike-m0.md`) | done, except the signed Network Extension test build (needs the Developer ID) |
 | M1 watch: collectors, grouping, identity, labels, rules, TUI, CLI, inference watch | done |
-| M2 Farfield Shield (macOS): app, filter extension, bridge, rules sync, `release --all` fallback, uninstall cleanup | code done and tested (`swift test`, unsigned build). Not yet run as an installed extension: that needs a Developer ID with the Network Extension entitlement ([docs/shield.md](docs/shield.md)) |
+| M2 Farfield Shield (macOS): app, filter extension, bridge, rules sync, `release --all` fallback, uninstall cleanup | code done and tested (`swift test`); signed and notarised build (`scripts/shield-macos.sh`) installs and runs, and `farfield doctor` sees it with every cap. The integration checklist in [docs/shield.md](docs/shield.md) is still open |
 | M3 farfieldd (Linux): root helper, group-gated socket, full attribution, systemd unit | done. Tested end to end in CI on Ubuntu (`scripts/farfieldd-integration.sh`) |
 | M4 polish: history and 24 h sparklines, packaging and the release workflow | in progress. Done: history; on Linux with farfieldd, passive DNS and eBPF capture (UDP/QUIC bytes, short flows, event-based verdicts); `.deb`/`.rpm`/Homebrew packaging; releases (v0.1.0) with a Homebrew tap; copy review; the website page at [nearfield-hq.de/farfield](https://nearfield-hq.de/farfield) (its source is in the website repo; `site/farfield/` is the original draft) |
 
@@ -236,6 +236,9 @@ Differences from the spec (draft v0.2):
   now say what was seen: "0 B seen reaching the far field" and "Nothing
   untrusted seen reaching the far field". On Linux, the sampling footnote
   no longer points to Shield, which is macOS only.
+- The "helper missing" line (§13.5) no longer sends you to `farfield doctor`,
+  which reports the Shield but cannot install it. It says the Shield is not in
+  this release yet.
 
 ## Licence
 

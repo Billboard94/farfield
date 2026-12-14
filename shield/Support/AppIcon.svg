@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 100 100" role="img" aria-labelledby="t d">
+  <title id="t">Farfield Shield</title>
+  <desc id="d">The Nearfield mark with a geometric F: the falloff ramp runs hot amber at the stem to cool steel at the far end of the top bar. Faint concentric arcs radiate from the source. Inset from the canvas edge per macOS icon padding, as Meditor's icon is.</desc>
+  <defs>
+    <linearGradient id="falloff" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#FFC96E"/><stop offset=".46" stop-color="#FFAE38"/>
+      <stop offset=".74" stop-color="#C98F52"/><stop offset="1" stop-color="#4C89AE"/>
+    </linearGradient>
+    <clipPath id="sq"><rect x="9" y="9" width="82" height="82" rx="18"/></clipPath>
+  </defs>
+  <g clip-path="url(#sq)">
+    <rect x="9" y="9" width="82" height="82" rx="18" fill="#0D1117"/>
+    <!-- the field itself: arcs radiating from the source, fading with distance -->
+    <g fill="none" stroke="#FFB03A" stroke-linecap="round">
+      <circle cx="40" cy="50" r="26" stroke-width="2.4" opacity=".16"/>
+      <circle cx="40" cy="50" r="40" stroke-width="2.4" opacity=".09"/>
+      <circle cx="40" cy="50" r="55" stroke-width="2.4" opacity=".05"/>
+    </g>
+  </g>
+  <path d="M36 73V27H66V36H45V46H62V55H45V73Z" fill="url(#falloff)"/>
+</svg>

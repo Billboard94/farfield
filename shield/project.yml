@@ -2,8 +2,8 @@
 #   xcodegen generate
 # Build unsigned (CI, local checks):
 #   xcodebuild -project FarfieldShield.xcodeproj -scheme FarfieldShield CODE_SIGNING_ALLOWED=NO build
-# A working install needs a Developer ID with the Network Extension
-# entitlement: set DEVELOPMENT_TEAM (see docs/shield.md).
+# Signed builds use the Developer ID profiles named below (see docs/shield.md);
+# scripts/shield-macos.sh builds, signs, notarises and staples the app.
 name: FarfieldShield
 options:
   bundleIdPrefix: com.nearfield.farfield
@@ -21,18 +21,24 @@ settings:
     ENABLE_HARDENED_RUNTIME: YES
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: Developer ID Application
-    DEVELOPMENT_TEAM: ""
+    DEVELOPMENT_TEAM: 2363CD2MP7
     DEAD_CODE_STRIPPING: YES
+    # Notarisation needs a secure timestamp and no get-task-allow; the
+    # Developer ID profiles do not allow get-task-allow either.
+    OTHER_CODE_SIGN_FLAGS: --timestamp
+    CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
 targets:
   FarfieldShield:
     type: application
     platform: macOS
-    sources: [App]
+    sources: [App, Support/Assets.xcassets]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nearfield.farfield.shield
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: Support/App-Info.plist
         CODE_SIGN_ENTITLEMENTS: Support/App.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: Farfield Shield DevID
     dependencies:
       - target: FarfieldShieldFilter
         embed: true
@@ -45,6 +51,7 @@ targets:
       - name: Embed bridge
         script: |
           set -euo pipefail
+          # Xcode signs the app after this phase, sealing the bridge inside it.
           app="${TARGET_BUILD_DIR}/${WRAPPER_NAME}/Contents"
           mkdir -p "$app/MacOS" "$app/Library/LaunchAgents"
           ditto "${BUILT_PRODUCTS_DIR}/farfield-shield-bridge" "$app/MacOS/farfield-shield-bridge"
@@ -52,8 +59,6 @@ targets:
           if [ "${CODE_SIGNING_ALLOWED:-YES}" = "YES" ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
             codesign --force --options runtime --timestamp --identifier com.nearfield.farfield.shield.bridge \
               --sign "${EXPANDED_CODE_SIGN_IDENTITY}" "$app/MacOS/farfield-shield-bridge"
-            codesign --force --options runtime --timestamp --entitlements "${SRCROOT}/Support/App.entitlements" \
-              --sign "${EXPANDED_CODE_SIGN_IDENTITY}" "${TARGET_BUILD_DIR}/${WRAPPER_NAME}"
           fi
         inputFiles:
           - $(BUILT_PRODUCTS_DIR)/farfield-shield-bridge
@@ -71,6 +76,7 @@ targets:
         PRODUCT_NAME: com.nearfield.farfield.shield.filter
         INFOPLIST_FILE: Support/Filter-Info.plist
         CODE_SIGN_ENTITLEMENTS: Support/Filter.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: Farfield Shield Filter DevID
         OTHER_LDFLAGS: -lbsm
         SKIP_INSTALL: YES
     dependencies:

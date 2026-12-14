@@ -585,7 +585,7 @@ mod tests {
         // F-ACT-7: without a helper nothing claims to be silenced, and no
         // rule is written.
         let err = app.silence(&id, "Spotify", SilenceFor::Always, false).unwrap_err();
-        assert!(err.to_string().contains("farfield"), "{err}");
+        assert!(err.to_string().to_lowercase().contains("farfield"), "{err}");
         assert!(app.store.load_rules().unwrap().silence.is_empty());
         assert!(app.release(&id, "Spotify").is_err());
         assert!(app.release_all().unwrap().contains("No helper"));
