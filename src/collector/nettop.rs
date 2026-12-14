@@ -1,4 +1,4 @@
-//! Parser for `nettop -L 0 -x -n -J state,bytes_in,bytes_out` CSV (§6.2).
+//! Parser for `nettop -L 1 -x -n -J state,bytes_in,bytes_out` CSV (§6.2).
 //!
 //! `nettop`'s output format is undocumented, so this module is the one place
 //! that knows it, and it never panics on malformed input (SEC-5): unknown

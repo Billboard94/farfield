@@ -8,9 +8,9 @@ pub mod iokit;
 pub mod libproc;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -88,7 +88,7 @@ impl MacCollector {
     }
 
     /// The next network sample and when it was taken. Streaming mode is
-    /// paced by nettop: this waits for its next sample (at most a little
+    /// paced by the sampler thread: this waits for its next sample (at most a little
     /// over one interval, longer for the first).
     fn network(&mut self, warnings: &mut Vec<String>) -> (Millis, NettopSample) {
         match &self.stream {
@@ -365,19 +365,17 @@ impl Collector for MacCollector {
     }
 }
 
-fn nettop_command(samples: &str, delay_s: u64) -> Command {
+/// One sample, then nettop exits (so a pipe's buffering costs nothing).
+fn nettop_command() -> Command {
     let mut c = Command::new(NETTOP);
-    c.args(NETTOP_ARGS).arg(samples);
-    if samples == "0" {
-        c.arg("-s").arg(delay_s.to_string());
-    }
+    c.args(NETTOP_ARGS).arg("1");
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env_clear();
     c
 }
 
-/// One synchronous sample (`status --short`): ~15 ms.
+/// One synchronous sample: ~10 ms.
 fn run_once() -> Result<NettopSample> {
-    let mut child = nettop_command("1", 1).spawn().context("starting nettop")?;
+    let mut child = nettop_command().spawn().context("starting nettop")?;
     let mut out = String::new();
     let stdout = child.stdout.take().context("nettop stdout")?;
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -411,61 +409,57 @@ struct Shared {
     stop: bool,
 }
 
-/// nettop prints a sample as one burst of lines; a pause this long ends it.
-const BURST_GAP: Duration = Duration::from_millis(80);
-
-/// A long-running `nettop -L 0`, restarted if it dies.
+/// Network samples taken in the background, one `nettop -L 1` per interval.
+///
+/// A long-running `nettop -L 0` would be the obvious source, but on macOS 26
+/// it spins at ~140 % CPU between samples whatever its interval, while a
+/// one-shot sample costs ~10 ms. Both report each flow's cumulative bytes,
+/// so the samples are the same.
 struct Stream {
     shared: Arc<(Mutex<Shared>, Condvar)>,
-    child: Arc<Mutex<Option<Child>>>,
 }
 
 impl Stream {
     fn start(interval_ms: u64) -> Result<Self> {
-        let delay = interval_ms.div_ceil(1000).max(1);
+        let period = Duration::from_millis(interval_ms.max(250));
         let shared = Arc::new((Mutex::new(Shared { seq: 0, at: 0, sample: NettopSample::default(), error: None, stop: false }), Condvar::new()));
-        let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let (sh, ch) = (shared.clone(), child.clone());
+        let sh = shared.clone();
         std::thread::Builder::new().name("nettop".into()).spawn(move || {
-            let mut backoff = Duration::from_millis(500);
+            let (m, cv) = &*sh;
+            let mut next = Instant::now();
             loop {
-                if sh.0.lock().map(|s| s.stop).unwrap_or(true) {
+                let result = run_once();
+                {
+                    let Ok(mut s) = m.lock() else { return };
+                    if s.stop {
+                        return;
+                    }
+                    match result {
+                        Ok(sample) => {
+                            s.seq += 1;
+                            s.at = probe::now_ms();
+                            s.sample = sample;
+                            s.error = None;
+                        }
+                        Err(e) => s.error = Some(format!("nettop: {e:#}")),
+                    }
+                }
+                cv.notify_all();
+                // Fixed rate; after a stall, start again from now.
+                next += period;
+                let now = Instant::now();
+                if next < now {
+                    next = now;
+                }
+                // Sleep until the next sample, waking at once on drop.
+                let Ok(g) = m.lock() else { return };
+                let Ok((g, _)) = cv.wait_timeout_while(g, next - now, |s| !s.stop) else { return };
+                if g.stop {
                     return;
                 }
-                let started = Instant::now();
-                match spawn_on_pty(delay) {
-                    Ok((c, out)) => {
-                        if let Ok(mut g) = ch.lock() {
-                            *g = Some(c);
-                        }
-                        pump(out, &sh);
-                        if let Ok(mut g) = ch.lock() {
-                            if let Some(mut c) = g.take() {
-                                let _ = c.kill();
-                                let _ = c.wait();
-                            }
-                        }
-                        if let Ok(mut s) = sh.0.lock() {
-                            if s.stop {
-                                return;
-                            }
-                            s.error = Some("nettop exited; restarting".into());
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut s) = sh.0.lock() {
-                            s.error = Some(format!("cannot start nettop: {e}"));
-                        }
-                    }
-                }
-                if started.elapsed() > Duration::from_secs(30) {
-                    backoff = Duration::from_millis(500);
-                }
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(10));
             }
         })?;
-        Ok(Stream { shared, child })
+        Ok(Stream { shared })
     }
 
     /// The first sample newer than `seq`, waiting at most `wait`.
@@ -481,109 +475,12 @@ impl Stream {
     }
 }
 
-/// Starts `nettop -L 0` with its stdout on a pseudo-terminal. Through a pipe
-/// nettop block-buffers its output and samples arrive seconds late; on a
-/// terminal it writes each line as it goes.
-fn spawn_on_pty(delay_s: u64) -> Result<(Child, std::fs::File)> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: openpty writes two descriptors; termios and winsize may be NULL.
-    let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
-    anyhow::ensure!(r == 0, "openpty: {}", std::io::Error::last_os_error());
-    // SAFETY: both descriptors were just created and are owned here.
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    // Raw mode: no echo, no CR/LF translation.
-    // SAFETY: valid fd and termios buffer.
-    unsafe {
-        use std::os::fd::AsRawFd;
-        let mut t: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(slave.as_raw_fd(), &mut t) == 0 {
-            libc::cfmakeraw(&mut t);
-            libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &t);
-        }
-        libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-    }
-    let mut cmd = nettop_command("0", delay_s);
-    cmd.stdout(Stdio::from(slave));
-    let child = cmd.spawn().context("starting nettop")?;
-    // `cmd` (holding our copy of the slave) is dropped here, so reading the
-    // master ends with EIO once nettop exits.
-    drop(cmd);
-    Ok((child, std::fs::File::from(master)))
-}
-
-/// Reads nettop's output; a sample is complete at the next header or when
-/// the output pauses (so it is published without waiting a whole interval).
-fn pump(out: std::fs::File, sh: &Arc<(Mutex<Shared>, Condvar)>) {
-    let (tx, rx) = crossbeam_channel::bounded::<String>(4096);
-    let reader = std::thread::Builder::new().name("nettop-read".into()).spawn(move || {
-        for line in BufReader::new(out).lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    if reader.is_err() {
-        return;
-    }
-    let publish = |text: &str| {
-        let parsed = nettop::parse_sample(text);
-        let (m, cv) = &**sh;
-        if let Ok(mut s) = m.lock() {
-            s.seq += 1;
-            s.at = probe::now_ms();
-            s.sample = parsed;
-            s.error = None;
-        }
-        cv.notify_all();
-    };
-    let mut buf = String::new();
-    loop {
-        match rx.recv_timeout(BURST_GAP) {
-            Ok(line) => {
-                if nettop::is_header(&line) && !buf.is_empty() {
-                    publish(&buf);
-                    buf.clear();
-                }
-                if (buf.is_empty() && !nettop::is_header(&line)) || buf.len() > 16 << 20 {
-                    // Lines before the first header, or a runaway sample.
-                    continue;
-                }
-                buf.push_str(&line);
-                buf.push('\n');
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                if !buf.is_empty() {
-                    publish(&buf);
-                    buf.clear();
-                }
-                if sh.0.lock().map(|s| s.stop).unwrap_or(true) {
-                    return;
-                }
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                if !buf.is_empty() {
-                    publish(&buf);
-                }
-                return;
-            }
-        }
-    }
-}
-
 impl Drop for Stream {
     fn drop(&mut self) {
         if let Ok(mut s) = self.shared.0.lock() {
             s.stop = true;
         }
         self.shared.1.notify_all();
-        if let Ok(mut g) = self.child.lock() {
-            if let Some(mut c) = g.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
     }
 }
 
