@@ -126,7 +126,10 @@ cgroup.
   that program, as on macOS: what it execs is grouped again. farfieldd
   also remembers which services a process and its ancestors had. Airlock
   and the check on who may change rules use that, so a double fork
-  doesn't shake them off.
+  doesn't shake them off. The memory is bounded. Past 16 services, it
+  keeps the rest as hashes, which are still checked against every rule,
+  including rules added later. Past a few hundred it matches every rule
+  (it fails closed), and the process may no longer loosen rules.
 - **Open connections.** A silence takes effect at once. farfieldd then
   closes the silenced sockets with `SOCK_DESTROY`, as `ss -K` does, so
   programs notice at once instead of timing out. Kernels built without

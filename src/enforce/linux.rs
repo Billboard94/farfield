@@ -155,9 +155,13 @@ impl Enforce for LinuxEnforcer {
         // What farfieldd remembers of it counts too: the services it
         // left, and those of ancestors it has lost (a double fork).
         let first = self.lock().remembered(start, first);
-        let unvouched = first.overflow;
+        let unvouched = first.held.lossy() || first.lineage.lossy();
         let mut ids = vec![plan::service_of(&first)];
-        ids.extend(first.held.iter().chain(&first.lineage).cloned());
+        {
+            let g = self.lock();
+            ids.extend(first.held.ruled(&g.rules).chain(first.lineage.ruled(&g.rules)).cloned());
+        }
+        ids.extend(first.held.ids.iter().chain(&first.lineage.ids).cloned());
         let mut cur = first;
         for _ in 0..64 {
             if cur.ppid <= 1 || cur.ppid == cur.tgid {
@@ -276,13 +280,12 @@ impl Inner {
     /// its earlier self (same start time), else from its parent.
     fn remembered(&self, start: u64, mut p: Proc) -> Proc {
         let service = plan::service_of(&p);
-        let ruled = |s: &ServiceId| self.rules.silences.contains_key(s) || self.rules.airlocked.contains(s);
         match self.known.get(&p.tgid) {
-            Some(old) if old.start == start || old.start == 0 => plan::carry(&old.proc_, &old.service, &mut p, &service, &ruled),
+            Some(old) if old.start == start || old.start == 0 => plan::carry(&old.proc_, &old.service, &mut p, &service),
             _ => {
                 if let Some(parent) = self.known.get(&p.ppid).filter(|_| p.ppid != p.tgid) {
-                    let child = plan::forked(&parent.proc_, &parent.service, p.tgid, &ruled);
-                    plan::carry(&child, &parent.service, &mut p, &service, &ruled);
+                    let child = plan::forked(&parent.proc_, &parent.service, p.tgid);
+                    plan::carry(&child, &parent.service, &mut p, &service);
                 }
             }
         }
@@ -391,7 +394,7 @@ impl Inner {
     }
 
     fn ancestors_of(&self, p: &Proc) -> Vec<ServiceId> {
-        let mut out = p.lineage.clone();
+        let mut out = Vec::new();
         let mut ppid = p.ppid;
         let mut cur = p.tgid;
         for _ in 0..64 {
@@ -416,8 +419,7 @@ impl Inner {
             // cgroup until it execs: same service, same rule.
             ProcEvent::Fork { parent_tgid, child_pid, child_tgid } if child_pid == child_tgid => {
                 if let Some(k) = self.known.get(&parent_tgid) {
-                    let ruled = |s: &ServiceId| self.rules.silences.contains_key(s) || self.rules.airlocked.contains(s);
-                    let proc_ = plan::forked(&k.proc_, &k.service, child_tgid, &ruled);
+                    let proc_ = plan::forked(&k.proc_, &k.service, child_tgid);
                     // start 0: unknown, the next scan reads it.
                     let c = Known { start: 0, proc_, service: k.service.clone() };
                     self.known.insert(child_tgid, c);
@@ -431,7 +433,7 @@ impl Inner {
                 self.observe(start, p);
                 let Some(k) = self.known.get(&tgid).cloned() else { return };
                 let anc = if self.rules.airlocked.is_empty() { Vec::new() } else { self.ancestors_of(&k.proc_) };
-                let v = plan::owner_value(&self.rules, &mut self.slots, &k.service, &k.proc_.held, &anc, probe::now_ms());
+                let v = plan::owner_value(&self.rules, &mut self.slots, &k.service, &k.proc_.held, &k.proc_.lineage, &anc, probe::now_ms());
                 self.set_tgid(tgid, v);
             }
             ProcEvent::Exit { pid, tgid } if pid == tgid => {
@@ -468,7 +470,7 @@ impl Inner {
             return;
         }
         if let Some(svc) = plan::cgroup_service(&rel) {
-            let v = plan::owner_value(&self.rules, &mut self.slots, &svc, &[], &[], probe::now_ms());
+            let v = plan::owner_value(&self.rules, &mut self.slots, &svc, &Default::default(), &Default::default(), &[], probe::now_ms());
             if v != 0 && self.guard.cgroups.set(&md.ino().to_ne_bytes(), &v.to_ne_bytes()).is_ok() {
                 self.written.cgroups.insert(md.ino(), v);
             }

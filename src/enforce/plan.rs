@@ -126,68 +126,104 @@ pub struct Proc {
     /// service's cgroup doesn't leave its rule. Kept across exec only for
     /// cgroup identities (units, scopes, sandboxed apps); a path identity
     /// is the program, so exec regroups it (§10.3).
-    pub held: Vec<ServiceId>,
+    pub held: Memory,
     /// Every service this process or its ancestors had while farfieldd
     /// watched: for airlock and for who may change rules, so a process
     /// that execs, moves or loses its parent is still known by them.
-    pub lineage: Vec<ServiceId>,
-    /// Something was forgotten (more than [`MEMORY`] services without a
-    /// rule): farfieldd can't vouch for this process, so it may tighten
-    /// rules but not loosen them.
-    pub overflow: bool,
+    pub lineage: Memory,
 }
 
-/// At most this many remembered services without a rule per process.
-/// Services with a rule are never forgotten.
+/// Services by name, up to [`MEMORY`]; past that by hash, up to
+/// [`FORGOTTEN`], checked against every rule, so a service remembered only
+/// by hash still matches a rule added later. Past that the memory is
+/// saturated and matches every rule: it fails closed. Only a process
+/// that passes through hundreds of services gets there.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Memory {
+    pub ids: Vec<ServiceId>,
+    /// (hash, is a path identity), sorted
+    hashed: Vec<(u64, bool)>,
+    saturated: bool,
+}
+
+/// Services kept by name per process.
 const MEMORY: usize = 16;
+/// Services kept by hash per process.
+const FORGOTTEN: usize = 256;
 
-/// Whether a service has a rule: what memory must never drop.
-pub type Ruled<'a> = &'a dyn Fn(&ServiceId) -> bool;
+fn hash(id: &ServiceId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // Fixed keys: a collision only makes a match stricter.
+    let mut h = std::hash::DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish()
+}
 
-fn remember(list: &mut Vec<ServiceId>, overflow: &mut bool, id: &ServiceId, ruled: Ruled) {
-    if list.contains(id) {
-        return;
-    }
-    if list.len() >= MEMORY {
-        *overflow = true;
-        match list.iter().position(|s| !ruled(s)) {
-            Some(i) => {
-                list.remove(i);
-            }
-            // All ruled: keep them all, and drop an unruled newcomer.
-            None if !ruled(id) => return,
-            None => {}
+impl Memory {
+    pub fn remember(&mut self, id: &ServiceId) {
+        if self.saturated || self.ids.contains(id) {
+            return;
+        }
+        if self.ids.len() < MEMORY {
+            self.ids.push(id.clone());
+            return;
+        }
+        let e = (hash(id), id.scheme() == "path");
+        match self.hashed.binary_search(&e) {
+            Ok(_) => {}
+            Err(_) if self.hashed.len() >= FORGOTTEN => self.saturated = true,
+            Err(at) => self.hashed.insert(at, e),
         }
     }
-    list.push(id.clone());
+
+    /// Whether this memory holds `id`, by name or by hash, or is saturated.
+    pub fn has(&self, id: &ServiceId) -> bool {
+        self.saturated || self.ids.contains(id) || self.hashed.binary_search(&(hash(id), id.scheme() == "path")).is_ok()
+    }
+
+    /// Drops path identities (at exec: the program changed).
+    fn drop_paths(&mut self) {
+        self.ids.retain(|s| s.scheme() != "path");
+        self.hashed.retain(|(_, path)| !path);
+    }
+
+    /// Whether it lost names: then farfieldd can't list what the process
+    /// answers for, so it may tighten rules but not loosen them.
+    pub fn lossy(&self) -> bool {
+        self.saturated
+    }
+
+    /// The services with a rule this memory holds.
+    pub fn ruled<'a>(&'a self, rules: &'a RuleSet) -> impl Iterator<Item = &'a ServiceId> + 'a {
+        rules.silences.keys().chain(rules.airlocked.iter()).filter(move |s| self.has(s))
+    }
 }
 
 /// What a process carries when farfieldd sees it change service: by exec
 /// (`exe` differs) or by moving to another cgroup.
-pub fn carry(old: &Proc, old_service: &ServiceId, new: &mut Proc, new_service: &ServiceId, ruled: Ruled) {
+pub fn carry(old: &Proc, old_service: &ServiceId, new: &mut Proc, new_service: &ServiceId) {
     new.held = old.held.clone();
     new.lineage = old.lineage.clone();
-    new.overflow = old.overflow;
     if old_service == new_service {
         return;
     }
     let exec = old.exe != new.exe;
     if exec {
-        new.held.retain(|s| s.scheme() != "path");
+        new.held.drop_paths();
     }
     if !exec || old_service.scheme() != "path" {
-        remember(&mut new.held, &mut new.overflow, old_service, ruled);
+        new.held.remember(old_service);
     }
-    remember(&mut new.lineage, &mut new.overflow, old_service, ruled);
+    new.lineage.remember(old_service);
 }
 
 /// A child at fork: its parent's program, cgroup and memory, and the
 /// parent in its lineage.
-pub fn forked(parent: &Proc, parent_service: &ServiceId, child_tgid: Pid, ruled: Ruled) -> Proc {
+pub fn forked(parent: &Proc, parent_service: &ServiceId, child_tgid: Pid) -> Proc {
     let mut c = parent.clone();
     c.tgid = child_tgid;
     c.ppid = parent.tgid;
-    remember(&mut c.lineage, &mut c.overflow, parent_service, ruled);
+    c.lineage.remember(parent_service);
     c
 }
 
@@ -244,14 +280,21 @@ impl Slots {
 
 /// The guard's value for an owner: its own silence (with `lan`), else the
 /// silence of a service it still holds, else an airlock on itself, a held
-/// service or an ancestor (far field only), else 0.
-pub fn owner_value(rules: &RuleSet, slots: &mut Slots, own: &ServiceId, held: &[ServiceId], ancestors: &[ServiceId], now: Millis) -> u32 {
-    for id in std::iter::once(own).chain(held) {
-        if let Some(s) = rules.active_silence(id, now) {
-            return slots.slot(id) | if s.lan { LAN } else { 0 };
-        }
+/// service, its lineage or a live ancestor (far field only), else 0.
+pub fn owner_value(rules: &RuleSet, slots: &mut Slots, own: &ServiceId, held: &Memory, lineage: &Memory, ancestors: &[ServiceId], now: Millis) -> u32 {
+    if let Some(s) = rules.active_silence(own, now) {
+        return slots.slot(own) | if s.lan { LAN } else { 0 };
     }
-    std::iter::once(own).chain(held).chain(ancestors).find(|a| rules.airlocked.contains(*a)).map_or(0, |a| slots.slot(a))
+    let silenced = rules.silences.keys().find(|id| held.has(id) && rules.active_silence(id, now).is_some()).cloned();
+    if let Some(id) = silenced {
+        let lan = rules.active_silence(&id, now).is_some_and(|s| s.lan);
+        return slots.slot(&id) | if lan { LAN } else { 0 };
+    }
+    if rules.airlocked.contains(own) {
+        return slots.slot(own);
+    }
+    let airlocked = rules.airlocked.iter().find(|a| held.has(a) || lineage.has(a) || ancestors.contains(a)).cloned();
+    airlocked.map_or(0, |a| slots.slot(&a))
 }
 
 /// What the process and cgroup maps must hold.
@@ -261,10 +304,9 @@ pub struct Owners {
     pub cgroups: BTreeMap<u64, u32>,
 }
 
-/// The services of a process's ancestors, nearest first (at most 64),
-/// then its remembered lineage.
+/// The services of a process's live ancestors, nearest first (at most 64).
 pub fn ancestors(by_tgid: &HashMap<Pid, &Proc>, services: &HashMap<Pid, ServiceId>, p: &Proc) -> Vec<ServiceId> {
-    let mut out = p.lineage.clone();
+    let mut out = Vec::new();
     let mut cur = p;
     for _ in 0..64 {
         match by_tgid.get(&cur.ppid) {
@@ -293,14 +335,14 @@ pub fn plan_owners(rules: &RuleSet, slots: &mut Slots, procs: &[Proc], cgroups: 
     let by_tgid: HashMap<Pid, &Proc> = procs.iter().map(|p| (p.tgid, p)).collect();
     for p in procs {
         let anc = if rules.airlocked.is_empty() { Vec::new() } else { ancestors(&by_tgid, &services, p) };
-        let v = owner_value(rules, slots, &services[&p.tgid], &p.held, &anc, now);
+        let v = owner_value(rules, slots, &services[&p.tgid], &p.held, &p.lineage, &anc, now);
         if v != 0 {
             o.tgids.insert(p.tgid, v);
         }
     }
     for (id, path) in cgroups {
         if let Some(svc) = cgroup_service(path) {
-            let v = owner_value(rules, slots, &svc, &[], &[], now);
+            let v = owner_value(rules, slots, &svc, &Memory::default(), &Memory::default(), &[], now);
             if v != 0 {
                 o.cgroups.insert(*id, v);
             }
@@ -481,40 +523,40 @@ mod tests {
         let a = proc(10, 1, "/system.slice/evil.service", "/usr/bin/evil");
         let mut moved = Proc { cgroup: "/user.slice/user-0.slice/session-1.scope".into(), ..a.clone() };
         let to = service_of(&moved);
-        carry(&a, &service_of(&a), &mut moved, &to, &|_| false);
+        carry(&a, &service_of(&a), &mut moved, &to);
         let evil = slots.slot(&id("unit:evil.service"));
         assert_eq!(value(&moved, &mut slots), evil);
         // ... and then execs curl's neighbour: a unit identity survives exec.
         let mut execd = Proc { exe: Some("/usr/bin/wget".into()), name: "wget".into(), ..moved.clone() };
         let to = service_of(&execd);
-        carry(&moved, &service_of(&moved), &mut execd, &to, &|_| false);
+        carry(&moved, &service_of(&moved), &mut execd, &to);
         assert_eq!(value(&execd, &mut slots), evil);
-        assert!(r.restricts(&execd.lineage, 0), "and it may not change rules");
+        assert!(execd.lineage.ruled(&r).next().is_some(), "and it may not change rules");
 
         // A silenced program that moves into an app scope: still silenced.
         let c = proc(20, 1, "/user.slice/user-1000.slice/session-2.scope", "/usr/bin/curl");
         let mut scoped = Proc { cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-x-9.scope".into(), ..c.clone() };
         let to = service_of(&scoped);
-        carry(&c, &service_of(&c), &mut scoped, &to, &|_| false);
+        carry(&c, &service_of(&c), &mut scoped, &to);
         assert_ne!(service_of(&scoped), id("path:/usr/bin/curl"));
         assert_eq!(value(&scoped, &mut slots), slots.slot(&id("path:/usr/bin/curl")));
         // A path identity is the program: after exec it is grouped again
         // (as on macOS), but it is still known as started by curl.
         let mut after = Proc { exe: Some("/usr/bin/git".into()), name: "git".into(), cgroup: c.cgroup.clone(), ..c.clone() };
         let to = service_of(&after);
-        carry(&c, &service_of(&c), &mut after, &to, &|_| false);
+        carry(&c, &service_of(&c), &mut after, &to);
         assert_eq!(value(&after, &mut slots), 0);
-        assert!(r.restricts(&after.lineage, 0));
+        assert!(after.lineage.ruled(&r).next().is_some());
 
         // An airlocked runtime's grandchild whose parent exited (reparented
         // to init) is still airlocked.
         let o = proc(30, 1, "/user.slice/user-1000.slice/session-2.scope", "/usr/bin/ollama");
-        let child = forked(&o, &service_of(&o), 31, &|_| false);
-        let mut grandchild = forked(&child, &service_of(&child), 32, &|_| false);
+        let child = forked(&o, &service_of(&o), 31);
+        let mut grandchild = forked(&child, &service_of(&child), 32);
         grandchild.ppid = 1;
         let mut tool = Proc { exe: Some("/usr/bin/python3".into()), name: "python3".into(), ..grandchild.clone() };
         let to = service_of(&tool);
-        carry(&grandchild, &service_of(&grandchild), &mut tool, &to, &|_| false);
+        carry(&grandchild, &service_of(&grandchild), &mut tool, &to);
         assert_eq!(value(&tool, &mut slots), slots.slot(&id("path:/usr/bin/ollama")));
     }
 
@@ -579,34 +621,41 @@ mod tests {
     }
 
     #[test]
-    fn memory_never_forgets_a_ruled_service() {
-        let ruled_id = id("unit:evil.service");
-        let ruled = |s: &ServiceId| *s == ruled_id;
-        let mut p = proc(10, 1, "/system.slice/evil.service", "/usr/bin/evil");
-        // Remember the ruled service first, then churn through many others.
+    fn memory_matches_rules_added_later_and_fails_closed() {
+        let target = id("unit:evil.service");
+        let mut m = Memory::default();
+        // A long walk through services, the target among them, then more.
         for i in 0..40 {
-            let old = p.clone();
-            let mut next = Proc { cgroup: format!("/system.slice/junk{i}.service"), ..p.clone() };
-            let (from, to) = (service_of(&old), service_of(&next));
-            carry(&old, &from, &mut next, &to, &ruled);
-            p = next;
+            m.remember(&id(&format!("unit:junk{i}.service")));
         }
-        assert!(p.held.contains(&ruled_id) && p.lineage.contains(&ruled_id));
-        assert!(p.overflow, "it forgot something, and says so");
-        assert!(p.held.len() <= 16 && p.lineage.len() <= 16);
-        // The other way round: a full memory, then the ruled service.
-        let mut q = proc(20, 1, "/system.slice/junk-a.service", "/usr/bin/x");
+        m.remember(&target);
+        for i in 40..60 {
+            m.remember(&id(&format!("unit:junk{i}.service")));
+        }
+        assert!(!m.ids.contains(&target), "kept by hash only");
+        assert!(m.has(&target), "and still matched");
+        assert!(!m.has(&id("unit:other.service")));
+        assert!(!m.lossy());
+        // A rule added afterwards applies.
+        let mut r = RuleSet::default();
+        r.apply(&Op::Silence { id: target.clone(), until: None, lan: false, until_restart: false }).unwrap();
+        let mut slots = Slots::default();
+        let v = owner_value(&r, &mut slots, &id("path:/usr/bin/x"), &m, &Memory::default(), &[], 0);
+        assert_eq!(v, slots.slot(&target));
+        assert_eq!(m.ruled(&r).collect::<Vec<_>>(), vec![&target]);
+        // Past the bound: saturated, matches every rule, and says so.
+        for i in 0..400 {
+            m.remember(&id(&format!("unit:more{i}.service")));
+        }
+        assert!(m.lossy() && m.has(&id("unit:anything.service")));
+        // Exec drops path identities, by name and by hash.
+        let mut p = Memory::default();
         for i in 0..20 {
-            let mut next = Proc { cgroup: format!("/system.slice/more{i}.service"), ..q.clone() };
-            let (from, to) = (service_of(&q), service_of(&next));
-            carry(&q.clone(), &from, &mut next, &to, &ruled);
-            q = next;
+            p.remember(&id(&format!("path:/bin/p{i}")));
         }
-        let parent = proc(30, 1, "/system.slice/evil.service", "/usr/bin/evil");
-        let mut child = forked(&parent, &service_of(&parent), 31, &ruled);
-        child.lineage = q.lineage.clone();
-        let c2 = forked(&child, &ruled_id, 32, &ruled);
-        assert!(c2.lineage.contains(&ruled_id), "a ruled newcomer evicts an unruled entry");
+        p.remember(&target);
+        p.drop_paths();
+        assert!(!p.has(&id("path:/bin/p19")) && !p.has(&id("path:/bin/p0")) && p.has(&target));
     }
 
     #[test]
