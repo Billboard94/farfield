@@ -152,7 +152,7 @@ belong together:
 
 | Platform | Grouping rule (first match wins) |
 |---|---|
-| macOS | 1. Outermost `.app` bundle that contains the executable (all of Chrome's helpers become "Google Chrome"). 2. launchd daemon or agent label, for executables outside bundles. 3. Executable path. |
+| macOS | 1. Outermost `.app` bundle that contains the executable (all of Chrome's helpers become "Google Chrome"). An OS XPC service that works for an app joins that app (§6.5). 2. launchd daemon or agent label, for executables outside bundles. 3. Executable path. |
 | Linux | 1. Flatpak or Snap app ID, read from the cgroup path. 2. systemd unit (`foo.service`, or `app-gnome-firefox-1234.scope` normalised to `firefox`). 3. Executable path. |
 
 Each service has a **stable identity** that persists across restarts and PID changes:
@@ -258,11 +258,25 @@ trait Collector {
 
 ### 6.5 Delegated traffic
 
-Some system daemons make requests on behalf of apps (macOS `nsurlsessiond` for
-background downloads, for example). With the Shield extension installed, farfield
-reads `sourceAppAuditToken` and attributes the flow to the originating app,
-shown as `Photos (via nsurlsessiond)`. Without it, the daemon is shown as the
-talker. `doctor` explains this.
+Some system processes make requests on behalf of apps.
+
+- **OS helpers started for one app.** Safari's network traffic is made by
+  `com.apple.WebKit.Networking`, an XPC service in WebKit.framework that macOS
+  starts for each app using WebKit. It sits outside the app's bundle, so rule 1
+  of §5.1 does not catch it. farfield asks macOS which process is responsible
+  for it (`responsibility_get_pid_responsible_for_pid`, the call Activity
+  Monitor relies on) and the helper joins that app's service. This applies
+  only when the helper is Apple platform code in an XPC bundle on the sealed
+  system volume or an OS cryptex, outside any `.app`, and the responsible
+  process is an app that was already running when the helper started. A shell
+  is "responsible" to its terminal too, which is why the rule is this narrow.
+  The service's identity (trust, D4) comes from the app's own processes,
+  never the helper's. No privileges are needed.
+- **Shared daemons** (macOS `nsurlsessiond` for background downloads, for
+  example) serve many apps at once. With the Shield extension installed,
+  farfield reads `sourceAppAuditToken` and attributes the flow to the
+  originating app, shown as `Photos (via nsurlsessiond)`. Without it, the
+  daemon is shown as the talker. `doctor` explains this.
 
 ### 6.6 Stated limitations (shown in `doctor` and `?` help)
 

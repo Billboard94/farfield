@@ -92,6 +92,11 @@ pub struct ProcessRecord {
     /// out (a process that exited before the collector could inspect it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_hint: Option<crate::model::ServiceId>,
+    /// macOS: the app this OS helper works for (§6.5), such as Safari for
+    /// its `com.apple.WebKit.Networking` process. The process then joins
+    /// that app's service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub works_for: Option<Pid>,
 }
 
 /// Platform facts used for grouping (§5.1), most specific first.

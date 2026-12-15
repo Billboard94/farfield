@@ -781,3 +781,45 @@ fn catalogue_runtime_spanning_services_is_one_runtime() {
     assert_eq!(rt.service, key);
     assert_eq!(rt.services.len(), 2);
 }
+
+/// `com.apple.WebKit.Networking`, working for the app at `app_pid`.
+fn webkit_networking(pid: Pid, app_pid: Option<Pid>) -> ProcessRecord {
+    ProcessRecord {
+        works_for: app_pid,
+        os_component: true,
+        fingerprint: Some("apple".into()),
+        ..cli(
+            pid,
+            "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
+            CodeIdentity::Signed { team: None, ident: "com.apple.WebKit.Networking".into(), platform: true },
+        )
+    }
+}
+
+#[test]
+fn os_helper_traffic_belongs_to_the_app_it_works_for() {
+    // §6.5: Safari's sockets are its WebKit networking process's.
+    let mut w = World::new();
+    let id = ServiceId::new("mac", "com.example.browser");
+    w.policy.trusted.insert(id.clone(), TrustEntry { id: id.clone(), name: "Browser".into(), fingerprint: Some("TEAM123456".into()), since: 0 });
+    // The helper's lower pid would make it the first member.
+    let procs = || vec![app(20, "Browser"), webkit_networking(15, Some(20))];
+    w.tick(procs(), vec![sock(15, LOCAL, FAR, 1000, 1000)]);
+    w.tick(procs(), vec![sock(15, LOCAL, FAR, 1200, 22_000)]);
+    let s = w.svc("mac:com.example.browser");
+    assert_eq!((s.stats.up_bytes, s.stats.down_bytes), (200, 21_000));
+    assert_eq!(s.pids, BTreeSet::from([15, 20]));
+    assert_eq!(s.display_name, "Browser");
+    // The app's own identity, so its trust holds (no D4).
+    assert_eq!(s.fingerprint.as_deref(), Some("TEAM123456"));
+    assert!(!w.rules("mac:com.example.browser").contains(&RuleId::D4));
+    assert!(!w.state.services.contains_key(&ServiceId::new("platform", "com.apple.WebKit.Networking")));
+}
+
+#[test]
+fn os_helper_without_its_app_stays_itself() {
+    // The app's process isn't in this sample: nothing to join.
+    let mut w = World::new();
+    w.tick(vec![webkit_networking(15, Some(20))], vec![sock(15, LOCAL, FAR, 0, 0)]);
+    assert!(w.state.services.contains_key(&ServiceId::new("platform", "com.apple.WebKit.Networking")));
+}

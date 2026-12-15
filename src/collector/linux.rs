@@ -639,6 +639,7 @@ impl Collector for LinuxCollector {
                 os_component: k.os_component,
                 ai,
                 service_hint: None,
+                works_for: None,
             });
         }
 
@@ -667,6 +668,7 @@ impl Collector for LinuxCollector {
                 os_component: false,
                 ai: AiProbe::default(),
                 service_hint: None,
+                works_for: None,
             });
         }
 

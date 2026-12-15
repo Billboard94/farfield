@@ -168,6 +168,7 @@ pub fn frame(i: u64, self_pid: Pid) -> Snapshot {
             os_component: p.os,
             ai,
             service_hint: None,
+            works_for: None,
         });
     }
     Snapshot { at, sockets, processes: procs, process_count: 214, ..Default::default() }

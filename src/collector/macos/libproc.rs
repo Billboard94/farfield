@@ -366,6 +366,24 @@ pub fn exists(pid: Pid) -> bool {
     pid > 0 && (unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
+/// The process macOS holds responsible for `pid` (what TCC and Activity
+/// Monitor use): the app an XPC service was launched for, the terminal for a
+/// shell. The call is private API, so it is looked up at run time and its
+/// absence is `None`.
+pub fn responsible_pid(pid: Pid) -> Option<Pid> {
+    type Responsible = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
+    static FN: std::sync::OnceLock<Option<Responsible>> = std::sync::OnceLock::new();
+    let f = FN.get_or_init(|| {
+        // SAFETY: a NUL-terminated name; RTLD_DEFAULT searches every loaded image.
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"responsibility_get_pid_responsible_for_pid".as_ptr()) };
+        // SAFETY: the symbol has this signature on every macOS that exports it.
+        (!sym.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, Responsible>(sym) })
+    });
+    // SAFETY: takes and returns a pid; fails with -1.
+    let r = unsafe { (*f)?(pid as libc::pid_t) };
+    (r > 0).then_some(r as Pid)
+}
+
 /// Command-line-free process name, for processes we cannot inspect.
 pub fn name(pid: Pid) -> Option<String> {
     let mut buf = [0u8; 256];
@@ -402,5 +420,6 @@ mod tests {
         assert!(cs_team(me).is_none());
         // launchd is Apple platform code.
         assert!(cs_status(1).is_some_and(|f| f & CS_PLATFORM_BINARY != 0));
+        assert!(responsible_pid(me).is_some(), "someone (the terminal, say) is responsible for us");
     }
 }

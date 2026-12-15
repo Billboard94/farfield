@@ -107,7 +107,7 @@ fn trusted_bundle_id<'a>(identity: &CodeIdentity, bundle: &Path, bundle_id: Opti
 /// Paths on the sealed, signed system volume or in Apple's cryptexes.
 /// `/System/Volumes/Data` is the writable data volume and does not count,
 /// nor does any path with `..` in it.
-fn on_sealed_volume(p: &Path) -> bool {
+pub(crate) fn on_sealed_volume(p: &Path) -> bool {
     const SEALED: [&str; 4] = ["/System/Applications/", "/System/Library/", "/System/Cryptexes/", "/System/Volumes/Preboot/Cryptexes/"];
     let s = p.to_string_lossy();
     !p.components().any(|c| matches!(c, std::path::Component::ParentDir)) && SEALED.iter().any(|root| s.starts_with(root))

@@ -17,6 +17,16 @@ pub fn outer_bundle(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+/// An XPC service that ships with the OS and sits outside any app, such as
+/// `WebKit.framework/.../com.apple.WebKit.Networking.xpc` (which may run from
+/// the OS cryptex). macOS starts one for each app that uses it, and it works
+/// for that app (§6.5).
+pub fn system_xpc_service(exe: &Path) -> bool {
+    crate::engine::grouping::on_sealed_volume(exe)
+        && outer_bundle(exe).is_none()
+        && exe.components().any(|c| Path::new(c.as_os_str()).extension().is_some_and(|e| e == "xpc"))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleInfo {
     /// The bundle's signed identity; `None` when it is unsigned, ad-hoc
@@ -158,6 +168,21 @@ mod tests {
         let p = Path::new("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper");
         assert_eq!(outer_bundle(p), Some(PathBuf::from("/Applications/Google Chrome.app")));
         assert_eq!(outer_bundle(Path::new("/usr/bin/curl")), None);
+    }
+
+    #[test]
+    fn system_xpc_services() {
+        let webkit =
+            "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking";
+        assert!(system_xpc_service(Path::new(webkit)));
+        assert!(system_xpc_service(Path::new(&format!("/System/Volumes/Preboot/Cryptexes/Incoming/OS{webkit}"))));
+        // Inside an app: grouped with the app already.
+        assert!(!system_xpc_service(Path::new("/Applications/Safari.app/Contents/XPCServices/x.xpc/Contents/MacOS/x")));
+        // Not on the system volume, or escaping it.
+        assert!(!system_xpc_service(Path::new("/Users/u/x.xpc/Contents/MacOS/x")));
+        assert!(!system_xpc_service(Path::new("/System/Library/../../Users/u/x.xpc/Contents/MacOS/x")));
+        // Not an XPC service.
+        assert!(!system_xpc_service(Path::new("/System/Library/CoreServices/sharingd")));
     }
 
     #[test]

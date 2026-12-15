@@ -356,6 +356,17 @@ pub fn evaluate(mut prev: State, snap: &Snapshot, ctx: &Ctx<'_>) -> State {
         pid_service.insert(p.pid, g.id.clone());
         groups.entry(g.id.clone()).or_insert(g);
     }
+    // An OS helper that works for an app joins the app's service (§6.5):
+    // Safari's `com.apple.WebKit.Networking` is Safari. The helper carries
+    // traffic only: the service's identity stays the app's own.
+    let mut helpers: HashSet<Pid> = HashSet::new();
+    for p in &snap.processes {
+        let app = p.works_for.filter(|&a| a != p.pid && !self_tree.contains(&p.pid)).and_then(|a| pid_service.get(&a)).cloned();
+        if let Some(id) = app {
+            pid_service.insert(p.pid, id);
+            helpers.insert(p.pid);
+        }
+    }
 
     // Listening ports per pid, for direction and the AI local API.
     let mut listen_ports: HashMap<Pid, BTreeSet<u16>> = HashMap::new();
@@ -496,11 +507,12 @@ pub fn evaluate(mut prev: State, snap: &Snapshot, ctx: &Ctx<'_>) -> State {
         // Identity and facts from this sample's processes.
         let members: Vec<&ProcessRecord> = svc.pids.iter().filter_map(|p| lookup(*p)).collect();
         svc.exe_paths = members.iter().filter_map(|p| p.exe.clone()).collect();
-        if let Some(best) = members.iter().find(|p| p.identity != CodeIdentity::Unknown).or(members.first()) {
-            svc.identity = worst_identity(&members).unwrap_or_else(|| best.identity.clone());
+        let own: Vec<&ProcessRecord> = members.iter().copied().filter(|p| !helpers.contains(&p.pid)).collect();
+        if let Some(best) = own.iter().find(|p| p.identity != CodeIdentity::Unknown).or(own.first()) {
+            svc.identity = worst_identity(&own).unwrap_or_else(|| best.identity.clone());
             // This sample's identity only: carrying an earlier fingerprint
             // over a missing one would let replaced code keep the old trust.
-            svc.fingerprint = members.iter().find_map(|p| p.fingerprint.clone());
+            svc.fingerprint = own.iter().find_map(|p| p.fingerprint.clone());
         }
         svc.facts = Facts {
             temp_exe: members.iter().filter_map(|p| p.exe.as_ref()).find(|e| rules::in_temp_location(e, &ctx.downloads)).cloned(),

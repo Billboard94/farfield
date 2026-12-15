@@ -57,6 +57,8 @@ struct Known {
     fingerprint: Option<String>,
     os_component: bool,
     catalogue: bool,
+    /// For an OS XPC service, the process macOS holds responsible for it.
+    responsible: Option<Pid>,
     replaced: bool,
     replaced_checked: Option<Instant>,
 }
@@ -141,9 +143,11 @@ impl MacCollector {
                 }
             }
         }
+        let responsible =
+            exe.as_deref().filter(|e| platform && bundles::system_xpc_service(e)).and_then(|_| libproc::responsible_pid(pid)).filter(|&r| r != pid);
         let exe_name = exe.as_deref().and_then(|e| e.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string());
         let catalogue = AiProber::catalogue_match(&self.catalogue, &exe_name, group.bundle_id.as_deref(), None);
-        let k = Known { exe, group, identity, fingerprint, os_component: platform, catalogue, replaced: false, replaced_checked: None };
+        let k = Known { exe, group, identity, fingerprint, os_component: platform, catalogue, responsible, replaced: false, replaced_checked: None };
         self.known.insert((pid, start), k.clone());
         k
     }
@@ -184,6 +188,23 @@ impl MacCollector {
                 (CodeIdentity::Signed { team, ident, platform }, fp, platform)
             }
         }
+    }
+
+    /// OS helpers among `pids` that work for an app (§6.5), and that app: the
+    /// process macOS holds responsible for the helper, when it is an app
+    /// that was already running when the helper started (so a reused pid
+    /// can't claim it).
+    fn works_for(&mut self, pids: &HashSet<Pid>, infos: &HashMap<Pid, libproc::BsdInfo>) -> HashMap<Pid, Pid> {
+        let mut out = HashMap::new();
+        for &pid in pids {
+            let Some(b) = infos.get(&pid) else { continue };
+            let Some(app) = self.known(pid, b.start, &b.name).responsible else { continue };
+            let Some(a) = infos.get(&app).filter(|a| a.start <= b.start) else { continue };
+            if self.known(app, a.start, &a.name).group.bundle.is_some() {
+                out.insert(pid, app);
+            }
+        }
+        out
     }
 
     /// D2: the file on disk is gone, or was rewritten after the process
@@ -244,6 +265,8 @@ impl Collector for MacCollector {
             }
             w
         };
+        let works_for = self.works_for(&wanted, &infos);
+        let wanted: HashSet<Pid> = wanted.into_iter().chain(works_for.values().copied()).collect();
 
         for (&pid, b) in infos.iter().filter(|(p, _)| wanted.contains(p)) {
             alive.insert((pid, b.start));
@@ -304,6 +327,7 @@ impl Collector for MacCollector {
                 os_component: k.os_component,
                 ai,
                 service_hint: None,
+                works_for: works_for.get(&pid).copied(),
             });
         }
         // Sockets whose process vanished between nettop and our walk, or
