@@ -4,18 +4,30 @@ import os
 
 /// The extension's Mach service for the bridge. Only the bridge signed by
 /// the same team, with its own identifier, may connect.
+///
+/// One per process, for the life of the process: a Mach service can be
+/// checked in only once, so a listener invalidated by `stopFilter` could not
+/// be brought back when NetworkExtension calls `startFilter` again in the
+/// same process (Shield turned off, then on). The bridge's look-ups then
+/// failed and farfield fell back to watch-only. Instead the listener stays,
+/// and `activate`/`deactivate` say whether it serves.
 final class XPCServer: NSObject, NSXPCListenerDelegate, ShieldXPC {
-    private let service: ShieldService
-    private let identities: IdentityResolver
+    static let shared = XPCServer()
+
+    private let lock = NSLock()
     private var listener: NSXPCListener?
+    /// The running filter's state; nil while the filter is stopped.
+    private var active: (service: ShieldService, identities: IdentityResolver)?
     private let logger = Logger(subsystem: ShieldConstants.subsystem, category: "xpc")
 
-    init(service: ShieldService, identities: IdentityResolver) {
-        self.service = service
-        self.identities = identities
-    }
+    private override init() {}
 
-    func start() {
+    /// Serves `service` from now on, checking the Mach service in on first use.
+    func activate(service: ShieldService, identities: IdentityResolver) {
+        lock.lock()
+        defer { lock.unlock() }
+        active = (service, identities)
+        guard listener == nil else { return }
         guard let mach = Self.machServiceName else {
             logger.fault("no NEMachServiceName in Info.plist")
             return
@@ -26,9 +38,18 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, ShieldXPC {
         listener = l
     }
 
-    func stop() {
-        listener?.invalidate()
-        listener = nil
+    /// The filter stopped: answer that it is not active, but keep the
+    /// listener so a later `activate` serves again.
+    func deactivate() {
+        lock.lock()
+        active = nil
+        lock.unlock()
+    }
+
+    private var current: (service: ShieldService, identities: IdentityResolver)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return active
     }
 
     static var machServiceName: String? {
@@ -57,6 +78,10 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, ShieldXPC {
     }
 
     func request(_ line: Data, mayChange: Bool, peerToken: Data?, approved: Bool, reply: @escaping (Data) -> Void) {
+        guard let (service, identities) = current else {
+            reply(Wire.ack("Farfield Shield's filter is not active. Open Farfield Shield and turn it on."))
+            return
+        }
         let requester: Requester
         if case .known(let who) = identities.resolve(token: peerToken) {
             requester = .known(service: who.service, ancestors: who.ancestors)
@@ -67,6 +92,10 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, ShieldXPC {
     }
 
     func events(since: UInt64, reply: @escaping (Data, UInt64, UInt64) -> Void) {
+        guard let (service, _) = current else {
+            reply(Data(), since, 0)
+            return
+        }
         let d = service.log.drain(since: since)
         var out = Data()
         for e in d.events { out.append(Wire.line(e.json)) }

@@ -24,7 +24,6 @@ final class FilterDataProvider: NEFilterDataProvider {
     private let slowVerdict: UInt64 = 20_000
     private let identities: IdentityResolver
     private let flows = FlowTable()
-    private var xpc: XPCServer?
     private var watch: DispatchSourceTimer?
     /// How many bytes may pass before the next data callback. Larger is
     /// cheaper; smaller cuts newly-silenced flows sooner.
@@ -44,8 +43,7 @@ final class FilterDataProvider: NEFilterDataProvider {
 
     override func startFilter(completionHandler: @escaping (Error?) -> Void) {
         let service = Self.service
-        xpc = XPCServer(service: service, identities: identities)
-        xpc?.start()
+        XPCServer.shared.activate(service: service, identities: identities)
         // The rules file can change behind our back (`farfield release
         // --all` while the bridge is down). Check once a second.
         let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
@@ -72,7 +70,7 @@ final class FilterDataProvider: NEFilterDataProvider {
 
     override func stopFilter(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         watch?.cancel()
-        xpc?.stop()
+        XPCServer.shared.deactivate()
         // The configuration goes when Farfield Shield is uninstalled (by its
         // Uninstall button, or by deleting the app): leave no rules behind.
         if reason == .configurationRemoved { Self.service.forgetAll() }
