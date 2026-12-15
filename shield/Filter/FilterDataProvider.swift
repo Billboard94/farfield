@@ -14,13 +14,28 @@ import os
 ///   *counts* are read, never payload (P3). Totals come from filter reports.
 final class FilterDataProvider: NEFilterDataProvider {
     private let logger = Logger(subsystem: ShieldConstants.subsystem, category: "filter")
-    private let identities = IdentityResolver()
+    /// Timing (§10.4): a summary line every `summaryEvery` seconds while
+    /// flows arrive, and a line at once for any flow held past `slowVerdict`.
+    /// `log stream --predicate 'subsystem == "com.nearfield.farfield.shield" AND category == "timing"'`
+    private let timingLog = Logger(subsystem: ShieldConstants.subsystem, category: "timing")
+    private let signposter = OSSignposter(subsystem: ShieldConstants.subsystem, category: "timing")
+    private let timings: FilterTimings
+    private let summaryEvery = 10
+    private let slowVerdict: UInt64 = 20_000
+    private let identities: IdentityResolver
     private let flows = FlowTable()
     private var xpc: XPCServer?
     private var watch: DispatchSourceTimer?
     /// How many bytes may pass before the next data callback. Larger is
     /// cheaper; smaller cuts newly-silenced flows sooner.
     private let peekWindow = 1 << 20
+
+    override init() {
+        let t = FilterTimings()
+        timings = t
+        identities = IdentityResolver(timings: t)
+        super.init()
+    }
 
     static let service: ShieldService = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
@@ -35,7 +50,12 @@ final class FilterDataProvider: NEFilterDataProvider {
         // --all` while the bridge is down). Check once a second.
         let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         t.schedule(deadline: .now() + 1, repeating: 1)
-        t.setEventHandler { service.reloadIfChanged(now: nowMs()) }
+        var tick = 0
+        t.setEventHandler { [weak self] in
+            service.reloadIfChanged(now: nowMs())
+            tick += 1
+            if tick % (self?.summaryEvery ?? 10) == 0 { self?.logTimings() }
+        }
         t.resume()
         watch = t
 
@@ -61,7 +81,18 @@ final class FilterDataProvider: NEFilterDataProvider {
     }
 
     override func handleNewFlow(_ flow: NEFilterFlow) -> NEFilterNewFlowVerdict {
-        switch evaluate(flow, isNew: true) {
+        let start = FilterTimings.now()
+        let signpost = signposter.beginInterval("verdict")
+        var service: ServiceID?
+        let outcome = evaluate(flow, isNew: true, service: &service)
+        signposter.endInterval("verdict", signpost)
+        let took = FilterTimings.micros(since: start)
+        timings.record(.verdict, micros: took)
+        if took >= slowVerdict {
+            // The service only, never the endpoint.
+            timingLog.log("slow verdict: \(FilterTimings.ms(took), privacy: .public) for \(service?.description ?? "an unidentified process", privacy: .public)")
+        }
+        switch outcome {
         case .drop:
             return .drop()
         case .pass:
@@ -76,11 +107,24 @@ final class FilterDataProvider: NEFilterDataProvider {
     }
 
     override func handleInboundData(from flow: NEFilterFlow, readBytesStartOffset offset: Int, readBytes: Data) -> NEFilterDataVerdict {
-        stillAllowed(flow) ? NEFilterDataVerdict(passBytes: readBytes.count, peekBytes: peekWindow) : .drop()
+        dataVerdict(flow, readBytes.count)
     }
 
     override func handleOutboundData(from flow: NEFilterFlow, readBytesStartOffset offset: Int, readBytes: Data) -> NEFilterDataVerdict {
-        stillAllowed(flow) ? NEFilterDataVerdict(passBytes: readBytes.count, peekBytes: peekWindow) : .drop()
+        dataVerdict(flow, readBytes.count)
+    }
+
+    private func dataVerdict(_ flow: NEFilterFlow, _ count: Int) -> NEFilterDataVerdict {
+        let start = FilterTimings.now()
+        defer { timings.record(.data, micros: FilterTimings.micros(since: start)) }
+        return stillAllowed(flow) ? NEFilterDataVerdict(passBytes: count, peekBytes: peekWindow) : .drop()
+    }
+
+    private func logTimings() {
+        let summaries = timings.drain()
+        let counts = identities.drainCounts()
+        guard !summaries.isEmpty else { return }
+        timingLog.log("\(FilterTimings.line(summaries, hits: counts.hits, misses: counts.misses), privacy: .public)")
     }
 
     override func handleInboundDataComplete(for flow: NEFilterFlow) -> NEFilterDataVerdict {
@@ -103,6 +147,12 @@ final class FilterDataProvider: NEFilterDataProvider {
     /// on flows the table doesn't know (evicted, or opened before a restart).
     /// Every doubt resolves towards the rules: fail closed.
     private func evaluate(_ flow: NEFilterFlow, isNew: Bool) -> Outcome {
+        var service: ServiceID?
+        return evaluate(flow, isNew: isNew, service: &service)
+    }
+
+    /// `service` is set to the flow's owner, once known (for the timing log).
+    private func evaluate(_ flow: NEFilterFlow, isNew: Bool, service: inout ServiceID?) -> Outcome {
         guard let sf = flow as? NEFilterSocketFlow else { return .pass }
         let rules = Self.service.current
         let now = nowMs()
@@ -125,6 +175,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         var app: IdentityResolver.Identity?
         if case .known(let a) = identities.resolve(token: sf.sourceAppAuditToken), a.pid != who.pid { app = a }
         let owner = app ?? who
+        service = owner.service
         let ancestors = owner.ancestors + who.ancestors + (app != nil ? [who.service] : [])
 
         if case .drop(let reason) = rules.decide(service: owner.service, ancestors: ancestors, remote: remote?.ip, now: now) {

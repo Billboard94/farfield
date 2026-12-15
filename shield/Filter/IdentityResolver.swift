@@ -25,6 +25,20 @@ final class IdentityResolver: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [Key: (Identity, Date)] = [:]
     private let ttl: TimeInterval = 300
+    private let timings: FilterTimings?
+    private var hits = 0
+    private var misses = 0
+
+    init(timings: FilterTimings? = nil) {
+        self.timings = timings
+    }
+
+    /// Cache hits and misses since the last call, which resets them.
+    func drainCounts() -> (hits: Int, misses: Int) {
+        lock.lock()
+        defer { hits = 0; misses = 0; lock.unlock() }
+        return (hits, misses)
+    }
 
     enum Resolution {
         case known(Identity)
@@ -42,16 +56,23 @@ final class IdentityResolver: @unchecked Sendable {
         guard key.pid > 0 else { return .unknown }
         lock.lock()
         if let (id, at) = cache[key], Date().timeIntervalSince(at) < ttl {
+            hits += 1
             lock.unlock()
             return .known(id)
         }
+        misses += 1
         lock.unlock()
+        let start = FilterTimings.now()
         // Path and parent are read by pid first; the token is validated after
         // (inside `service`), so a pid that was reused or exec'd in between
         // fails the check instead of lending its identity.
         let ppid = Self.parent(of: key.pid)
         guard let service = Self.service(token: data, pid: key.pid) else { return .unknown }
-        let id = Identity(pid: key.pid, ppid: ppid, service: service, ancestors: ancestors(from: ppid))
+        let walk = FilterTimings.now()
+        let chain = ancestors(from: ppid)
+        timings?.record(.ancestors, micros: FilterTimings.micros(since: walk))
+        timings?.record(.identity, micros: FilterTimings.micros(since: start))
+        let id = Identity(pid: key.pid, ppid: ppid, service: service, ancestors: chain)
         lock.lock()
         if cache.count > 8192 { cache.removeAll(keepingCapacity: true) }
         cache[key] = (id, Date())

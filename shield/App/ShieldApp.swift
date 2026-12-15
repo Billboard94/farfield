@@ -31,6 +31,10 @@ struct ShieldView: View {
             Divider()
             row("Filter", model.filterState)
             row("Bridge to farfield", model.bridgeState)
+            Text("Switching the filter on or off resets this Mac's connections for a moment: a call or download in progress may drop.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if let message = model.message {
                 Text(message).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
@@ -106,10 +110,15 @@ final class ShieldModel: NSObject, ObservableObject, OSSystemExtensionRequestDel
             OSSystemExtensionManager.shared.submitRequest(request)
         }
         guard installed else { return await refresh() }
-        // 2. The content filter configuration.
+        // 2. The content filter configuration. Saving it, even unchanged,
+        // makes macOS reinstall the filter, which resets connections
+        // (FaceTime calls drop): leave a filter that is already on alone.
         let mgr = NEFilterManager.shared()
         do {
             try await mgr.loadFromPreferences()
+            if mgr.isEnabled, let c = mgr.providerConfiguration, c.filterSockets, !c.filterPackets {
+                return await startBridge()
+            }
             let config = NEFilterProviderConfiguration()
             config.filterSockets = true
             config.filterPackets = false
@@ -120,7 +129,11 @@ final class ShieldModel: NSObject, ObservableObject, OSSystemExtensionRequestDel
         } catch {
             message = "The filter could not be switched on: \(error.localizedDescription)"
         }
-        // 3. The bridge LaunchAgent.
+        await startBridge()
+    }
+
+    /// 3. The bridge LaunchAgent.
+    private func startBridge() async {
         do {
             if agent.status != .enabled { try agent.register() }
         } catch {
@@ -182,6 +195,11 @@ final class ShieldModel: NSObject, ObservableObject, OSSystemExtensionRequestDel
     }
 
     nonisolated func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
+        // Only we cancel, when the installed extension is this version.
+        if (error as? OSSystemExtensionError)?.code == .requestCanceled {
+            Task { @MainActor in self.finish(true) }
+            return
+        }
         Task { @MainActor in
             self.message = "The extension could not be installed: \(error.localizedDescription)"
             self.finish(false)
@@ -196,7 +214,8 @@ final class ShieldModel: NSObject, ObservableObject, OSSystemExtensionRequestDel
 
     nonisolated func request(_ request: OSSystemExtensionRequest, actionForReplacingExtension existing: OSSystemExtensionProperties,
                              withExtension ext: OSSystemExtensionProperties) -> OSSystemExtensionRequest.ReplacementAction {
-        .replace
+        // Replacing restarts the running filter: only for another version.
+        existing.bundleVersion == ext.bundleVersion && existing.bundleShortVersion == ext.bundleShortVersion ? .cancel : .replace
     }
 
     private func finish(_ ok: Bool) {

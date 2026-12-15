@@ -68,6 +68,32 @@ re-applies any rule the Shield is missing whenever it connects.
   filter configuration, and the filter deletes its rules file. A reinstall
   starts clean.
 
+## Switching on, and what it costs
+
+Switching the filter on or off makes macOS reinstall its network policies,
+which resets open connections for a moment: a FaceTime call in progress
+drops. The app says so. "Turn on" changes only what is off: it leaves a
+filter that is already on (and an extension of the same version) alone, and
+only registers the bridge.
+
+While on, each new far-field flow waits in `handleNewFlow` for its verdict.
+The first flow of a process the filter hasn't seen yet pays for the code
+signature checks of the process and its parent chain; later ones hit the
+cache (5 minutes per process). The filter logs where its time goes, as
+durations only (no endpoints):
+
+```sh
+/usr/bin/log stream --predicate 'subsystem == "com.nearfield.farfield.shield" AND category == "timing"'
+```
+
+- Every 10 s while flows arrive: `verdict`, `identity` (cache misses),
+  `ancestors` (parent-chain walk) and `data` (data callbacks), each with
+  count, p50, p95 and max, plus identity cache hits and misses.
+- At once, any verdict that took 20 ms or more, with the service it was for.
+
+The `verdict` interval is also an `os_signpost`, for Instruments. In zsh,
+`log` is a shell builtin: call `/usr/bin/log`.
+
 ## Build
 
 ```sh
