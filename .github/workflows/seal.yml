@@ -89,8 +89,8 @@ jobs:
           "$bin" --version | grep -qx "farfield ${TAG#v}" || { echo "wrong version"; exit 1; }
       - name: Farfield Shield is signed by the team, notarised and stapled
         run: |
-          mkdir shield && ditto -x -k "dist/$(cat shield.txt)" shield
-          app=shield/FarfieldShield.app
+          mkdir shield-app && ditto -x -k "dist/$(cat shield.txt)" shield-app
+          app=shield-app/FarfieldShield.app
           filter="$app/Contents/Library/SystemExtensions/com.nearfield.farfield.shield.filter.systemextension"
           [ -d "$filter" ] || { echo "the zip holds no FarfieldShield.app with its filter"; exit 1; }
           codesign --verify --deep --strict --verbose=2 "$app"
