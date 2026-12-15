@@ -318,7 +318,7 @@ impl Kind {
     /// What `s` says when the helper cannot silence (F-ACT-7, §13.5).
     pub fn missing_text(self) -> &'static str {
         match self {
-            Kind::Shield => "Watching only. Silencing on macOS needs Farfield Shield, which this release does not include yet (see docs/shield.md).",
+            Kind::Shield => "Watching only. Silencing on macOS needs Farfield Shield, which is not running. Open Farfield Shield to turn it on, or see docs/shield.md to build and install it.",
             Kind::Farfieldd => "Watching only. Silencing on Linux needs farfieldd in its eBPF mode (the farfieldd-ebpf.conf drop-in; see docs/farfieldd.md).",
         }
     }

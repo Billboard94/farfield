@@ -238,8 +238,9 @@ Differences from the spec (draft v0.2):
   untrusted seen reaching the far field". On Linux, the sampling footnote
   no longer points to Shield, which is macOS only.
 - The "helper missing" line (§13.5) no longer sends you to `farfield doctor`,
-  which reports the Shield but cannot install it. It says the Shield is not in
-  this release yet.
+  which reports the Shield but cannot install it. It says the Shield is not
+  running, and to open it or build it (the release packages don't include it
+  yet). When a Shield answers but refuses, farfield shows its reason instead.
 
 ## Licence
 
