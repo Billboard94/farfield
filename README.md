@@ -76,7 +76,7 @@ a **silence receipt** for the sessions so far.
 
 ```sh
 brew install billboard94/tap/farfield     # macOS
-sudo apt install ./farfield_0.1.2-1_amd64.deb   # Linux; .rpm and tarballs too
+sudo apt install ./farfield_0.1.3-1_amd64.deb   # Linux; .rpm and tarballs too
 ```
 
 Downloads are on the [releases page](https://github.com/Billboard94/farfield/releases),
