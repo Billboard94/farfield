@@ -2,7 +2,8 @@
 # offline ASN table and the Linux packages (x86_64, aarch64: tarball, .deb,
 # .rpm), privacy-checks every binary, and opens a *draft* release.
 #   2. scripts/release-macos.sh, on the maintainer's Mac: the universal macOS
-#      binary, signed with the Developer ID and notarised, added to the draft.
+#      binary and Farfield Shield, signed with the Developer ID and
+#      notarised, added to the draft.
 #      (Like Meditor: the signing key never leaves that Mac's keychain.)
 #   3. seal.yml, dispatched from main for the tag: checksums of every asset, signed
 #      keyless with Sigstore (SEC-6), and the Homebrew formula.
@@ -110,5 +111,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          printf 'farfield %s\n\nDraft: macOS binary and signed checksums follow (scripts/release-macos.sh, then seal.yml).\n' "$GITHUB_REF_NAME" > notes.md
+          printf 'farfield %s\n\nDraft: macOS binary, Farfield Shield and signed checksums follow (scripts/release-macos.sh, then seal.yml).\n' "$GITHUB_REF_NAME" > notes.md
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "farfield ${GITHUB_REF_NAME}" --notes-file notes.md dist/*

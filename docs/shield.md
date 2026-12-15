@@ -132,6 +132,12 @@ builds, checks the signatures, notarises, staples, and writes
 `shield/build/FarfieldShield-<version>.zip`. Without the Shield, farfield
 stays in watch-only mode, which `farfield doctor` reports.
 
+Releases run it from `scripts/release-macos.sh` and attach the zip to the
+GitHub release, where `seal.yml` checks its signature, notarisation and
+staple and puts it in `SHA256SUMS`. `MARKETING_VERSION` in `project.yml`
+must match the release tag, and `CURRENT_PROJECT_VERSION` should go up with
+it.
+
 ## Integration checklist (signed build, test Mac or VM)
 
 Hosted CI can't run this, because system extensions need a person to

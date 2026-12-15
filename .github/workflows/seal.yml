@@ -1,10 +1,12 @@
 # Release, step 3 of 3 (see release.yml). Dispatch it from main, naming
-# the tag, once the draft has the Linux packages and the macOS tarball:
+# the tag, once the draft has the Linux packages, the macOS tarball and
+# the Shield zip:
 #   gh workflow run seal.yml -f tag=v0.1.0
 # Before it signs anything it checks that the release is still a draft,
 # that it holds exactly the expected assets, that every Linux asset was
 # built by release.yml at this tag (build provenance), and that the macOS
-# binary is signed by the expected Developer ID team and notarised. Then it
+# binary and Farfield Shield are signed by the expected Developer ID team
+# and notarised (the Shield also stapled). Then it
 # checksums the assets, signs the checksums keyless with Sigstore (SEC-6),
 # fills in the Homebrew formula and writes the release notes. The
 # certificate names this workflow on main, which the notes' verify command
@@ -55,14 +57,16 @@ jobs:
             "farfield-${v}-1.x86_64.rpm" "farfield-${v}-1.aarch64.rpm"
           )
           mac="farfield-$v-macos-universal.tar.gz"
+          shield="FarfieldShield-$v.zip"
           # Earlier seal outputs are replaced; anything else is refused.
           have=$(gh release view "$TAG" --json assets --jq '.assets[].name' | grep -vxE 'SHA256SUMS|SHA256SUMS\.sigstore\.json|farfield\.rb' | sort)
-          want=$(printf '%s\n' "${linux[@]}" "$mac" | sort)
+          want=$(printf '%s\n' "${linux[@]}" "$mac" "$shield" | sort)
           [ "$have" = "$want" ] || { echo "assets differ from the expected set:"; diff <(echo "$want") <(echo "$have"); exit 1; }
           mkdir dist
-          for f in "${linux[@]}" "$mac"; do gh release download "$TAG" --pattern "$f" --dir dist; done
+          for f in "${linux[@]}" "$mac" "$shield"; do gh release download "$TAG" --pattern "$f" --dir dist; done
           printf '%s\n' "${linux[@]}" > linux.txt
           echo "$mac" > mac.txt
+          echo "$shield" > shield.txt
       - name: Linux assets were built by release.yml at this tag
         run: |
           while read -r f; do
@@ -83,11 +87,26 @@ jobs:
           spctl --assess --type open --context context:primary-signature -vv "$bin" 2>&1 | tee spctl.txt
           grep -q "source=Notarized Developer ID" spctl.txt || { echo "not notarised"; exit 1; }
           "$bin" --version | grep -qx "farfield ${TAG#v}" || { echo "wrong version"; exit 1; }
+      - name: Farfield Shield is signed by the team, notarised and stapled
+        run: |
+          mkdir shield && ditto -x -k "dist/$(cat shield.txt)" shield
+          app=shield/FarfieldShield.app
+          filter="$app/Contents/Library/SystemExtensions/com.nearfield.farfield.shield.filter.systemextension"
+          [ -d "$filter" ] || { echo "the zip holds no FarfieldShield.app with its filter"; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$app"
+          for c in "$app" "$filter" "$app/Contents/MacOS/farfield-shield-bridge"; do
+            codesign -dv "$c" 2>&1 | grep -qx "TeamIdentifier=$TEAM_ID" || { codesign -dv "$c"; echo "$c: not signed by team $TEAM_ID"; exit 1; }
+            codesign -dv "$c" 2>&1 | grep -q "flags=.*runtime" || { echo "$c: no hardened runtime"; exit 1; }
+          done
+          xcrun stapler validate "$app"
+          spctl --assess --type exec -vv "$app" 2>&1 | tee spctl-shield.txt
+          grep -q "source=Notarized Developer ID" spctl-shield.txt || { echo "not notarised"; exit 1; }
+          [ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${TAG#v}" ] || { echo "wrong Shield version"; exit 1; }
       - name: Checksums, signature, formula, notes
         run: |
           v="${TAG#v}"
           cd dist
-          shasum -a 256 $(cat ../linux.txt ../mac.txt) > SHA256SUMS
+          shasum -a 256 $(cat ../linux.txt ../mac.txt ../shield.txt) > SHA256SUMS
           cat SHA256SUMS
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
           mac_sha=$(grep "macos-universal.tar.gz" SHA256SUMS | cut -d' ' -f1)
@@ -96,7 +115,8 @@ jobs:
           cat > ../notes.md <<NOTES
           farfield ${TAG}
 
-          - **macOS**: universal binary, signed with Developer ID and notarised. Farfield Shield (silencing) ships separately.
+          - **macOS**: universal binary, signed with Developer ID and notarised.
+          - **Farfield Shield** (macOS silencing): \`FarfieldShield-$v.zip\`, signed, notarised and stapled. Unzip it into /Applications, open it, and approve the extension. See shield.md.
           - **Linux**: tarball, .deb, .rpm (x86_64, aarch64). farfieldd is installed but not enabled; silencing needs its eBPF mode. See farfieldd.md.
 
           Verify the downloads:

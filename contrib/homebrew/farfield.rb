@@ -20,8 +20,9 @@ class Farfield < Formula
   def caveats
     <<~EOS
       farfield watches without privileges. Silencing services needs Farfield
-      Shield, a Network Extension that is not released yet. `farfield doctor`
-      shows what is set up.
+      Shield, a Network Extension: FarfieldShield-#{version}.zip on the
+      release page, unzipped into /Applications. `farfield doctor` shows
+      what is set up.
     EOS
   end
 

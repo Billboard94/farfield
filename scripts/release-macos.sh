@@ -2,7 +2,9 @@
 # Release, step 2 of 3 (see .github/workflows/release.yml), on the
 # maintainer's Mac: builds the universal macOS binary at the tag, signs it
 # with the Developer ID (hardened runtime, secure timestamp), notarises it,
-# and adds the tarball to the draft release. As for Meditor, the signing key
+# builds Farfield Shield with scripts/shield-macos.sh (signed, notarised,
+# stapled), and adds the tarball and FarfieldShield-<version>.zip to the
+# draft release. As for Meditor, the signing key
 # stays in this Mac's keychain and the notary password in a Keychain item.
 #
 #   APPLE_ID=<your Apple ID> scripts/release-macos.sh v0.1.0
@@ -11,6 +13,7 @@
 # keychain, and an app-specific password for the Apple ID, stored under the
 # Keychain service Meditor already uses:
 #   security add-generic-password -a "$APPLE_ID" -s meditor-apple-notary-pw -w
+# and, for the Shield, xcodegen and its provisioning profiles (shield-macos.sh).
 set -euo pipefail
 
 tag=${1:?usage: APPLE_ID=... scripts/release-macos.sh vX.Y.Z}
@@ -27,6 +30,8 @@ cd "$(git rev-parse --show-toplevel)"
 git diff --quiet && git diff --cached --quiet || { echo "the tree has uncommitted changes"; exit 1; }
 [ "$(gh release view "$tag" -R "$repo" --json isDraft --jq .isDraft 2>/dev/null)" = true ] || { echo "no draft release $tag yet: release.yml makes it when the tag is pushed"; exit 1; }
 security find-identity -v -p codesigning | grep -qF "$identity" || { echo "no signing identity: $identity"; exit 1; }
+shield_v=$(sed -n 's/^ *MARKETING_VERSION: *//p' shield/project.yml)
+[ "$shield_v" = "$v" ] || { echo "shield/project.yml has MARKETING_VERSION $shield_v, not $v"; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -62,5 +67,11 @@ cp README.md LICENSE-* docs/shield.md "$work/$root/"
 tar -czf "$work/$root.tar.gz" -C "$work" "$root"
 "$work/$root/bin/farfield" --version
 
-gh release upload "$tag" -R "$repo" "$work/$root.tar.gz" --clobber
-echo "Added $root.tar.gz to the $tag draft. Next: gh workflow run seal.yml -R $repo -f tag=$tag"
+echo "== Farfield Shield"
+shield_zip="shield/build/FarfieldShield-$v.zip"
+rm -f "$shield_zip"
+scripts/shield-macos.sh
+[ -f "$shield_zip" ] || { echo "scripts/shield-macos.sh did not write $shield_zip"; exit 1; }
+
+gh release upload "$tag" -R "$repo" "$work/$root.tar.gz" "$shield_zip" --clobber
+echo "Added $root.tar.gz and FarfieldShield-$v.zip to the $tag draft. Next: gh workflow run seal.yml -R $repo -f tag=$tag"
