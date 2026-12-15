@@ -13,7 +13,7 @@ struct ShieldApp: App {
         WindowGroup("Farfield Shield") {
             ShieldView(model: model)
                 .frame(minWidth: 420, minHeight: 300)
-                .task { await model.refresh() }
+                .task { await model.launch() }
         }
         .windowResizability(.contentSize)
     }
@@ -98,18 +98,38 @@ final class ShieldModel: NSObject, ObservableObject, OSSystemExtensionRequestDel
         active = on && agent.status == .enabled
     }
 
+    /// An installed filter is brought up to the extension in this app, so
+    /// installing a new app updates a filter that is on. For the same
+    /// version this changes nothing (the replacement is cancelled); for
+    /// another, macOS restarts the filter, which resets connections once.
+    func launch() async {
+        let mgr = NEFilterManager.shared()
+        try? await mgr.loadFromPreferences()
+        if mgr.providerConfiguration != nil {
+            busy = true
+            _ = await submitActivation()
+            busy = false
+        }
+        await refresh()
+    }
+
+    /// Activates the system extension (the first time, asks the user to
+    /// allow it). True when it is in place.
+    private func submitActivation() async -> Bool {
+        let request = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: Self.filterID, queue: .main)
+        request.delegate = self
+        return await withCheckedContinuation { c in
+            pending = c
+            OSSystemExtensionManager.shared.submitRequest(request)
+        }
+    }
+
     func activate() async {
         busy = true
         defer { busy = false }
         message = nil
-        // 1. The system extension (asks the user to allow it).
-        let request = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: Self.filterID, queue: .main)
-        request.delegate = self
-        let installed = await withCheckedContinuation { c in
-            pending = c
-            OSSystemExtensionManager.shared.submitRequest(request)
-        }
-        guard installed else { return await refresh() }
+        // 1. The system extension.
+        guard await submitActivation() else { return await refresh() }
         // 2. The content filter configuration. Saving it, even unchanged,
         // makes macOS reinstall the filter, which resets connections
         // (FaceTime calls drop): leave a filter that is already on alone.
