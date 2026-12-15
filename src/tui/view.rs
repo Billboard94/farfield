@@ -1003,8 +1003,8 @@ fn ctx_rules(buf: &mut Buffer, tui: &mut Tui, r: Rect) {
         }
     }
     if !enforced && items.iter().any(|i| !matches!(i, RuleItem::Trust { .. })) {
-        let msg = crate::helper::Kind::for_platform().missing_text();
-        let lines = wrap(msg, (max - x) as usize);
+        let msg = tui.app.helper_missing_text();
+        let lines = wrap(&msg, (max - x) as usize);
         let top = r.bottom().saturating_sub(1 + lines.len() as u16);
         for (yy, l) in (top..).zip(lines) {
             put(buf, x, yy, max, &l, t.fg(AMBER));

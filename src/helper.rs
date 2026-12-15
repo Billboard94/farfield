@@ -343,6 +343,11 @@ impl Client {
     /// Connects and says hello. Fails quickly when no helper is listening.
     pub fn connect(path: &Path, kind: Kind) -> Result<Self> {
         let stream = UnixStream::connect(path).with_context(|| format!("{} is not running ({})", kind.name(), path.display()))?;
+        Self::handshake(stream, path, kind)
+    }
+
+    /// Says hello on a connected stream and checks the protocol version.
+    fn handshake(stream: UnixStream, path: &Path, kind: Kind) -> Result<Self> {
         stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
         let mut c = Client {
@@ -465,12 +470,34 @@ impl Client {
 
 /// Connects to this platform's helper, if one is running.
 pub fn connect(paths: &crate::paths::Paths) -> Option<Client> {
+    try_connect(paths).ok()
+}
+
+/// Connects to this platform's helper. `Err(None)`: nothing listens on its
+/// socket (not installed, or not running). `Err(Some(why))`: something
+/// listens but the handshake failed, and `why` says what went wrong, e.g.
+/// the Shield's bridge answering that its filter is off.
+pub fn try_connect(paths: &crate::paths::Paths) -> std::result::Result<Client, Option<String>> {
     let kind = Kind::for_platform();
     let path = match kind {
         Kind::Shield => paths.shield_socket(),
         Kind::Farfieldd => paths.farfieldd_socket(),
     };
-    Client::connect(&path, kind).ok()
+    try_connect_at(&path, kind)
+}
+
+fn try_connect_at(path: &Path, kind: Kind) -> std::result::Result<Client, Option<String>> {
+    let stream = UnixStream::connect(path).map_err(|_| None)?;
+    Client::handshake(stream, path, kind).map_err(|e| Some(format!("{e:#}")))
+}
+
+/// What to tell the user when no helper can enforce rules: the helper's own
+/// reason when it answered with one, else how to get one.
+pub fn unavailable_text(problem: Option<&str>) -> String {
+    match problem {
+        Some(why) => format!("Watching only: {why}"),
+        None => Kind::for_platform().missing_text().to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -649,5 +676,32 @@ mod tests {
     fn missing_helper_fails_fast() {
         let dir = tempfile::tempdir().unwrap();
         assert!(Client::connect(&dir.path().join("none.sock"), Kind::Shield).is_err());
+        // Nothing listening: no reason to give, only "not running".
+        assert!(matches!(try_connect_at(&dir.path().join("none.sock"), Kind::Shield), Err(None)));
+    }
+
+    /// A helper that listens but refuses (the Shield's bridge with its
+    /// filter off): its reason reaches the user instead of a bare watch-only.
+    #[test]
+    fn refusing_helper_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let mut w = s;
+            let reply = serde_json::to_string(&Ack { v: 1, ok: false, error: Some("the filter is not active".into()) }).unwrap();
+            writeln!(w, "{reply}").unwrap();
+        });
+        let why = match try_connect_at(&sock, Kind::Shield) {
+            Err(Some(why)) => why,
+            Err(None) => panic!("reported as not running"),
+            Ok(_) => panic!("connected"),
+        };
+        assert!(why.contains("the filter is not active"), "{why}");
+        assert!(unavailable_text(Some(&why)).starts_with("Watching only: "));
+        server.join().unwrap();
     }
 }

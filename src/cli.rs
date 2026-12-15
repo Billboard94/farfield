@@ -255,6 +255,7 @@ fn observe(app: &mut App, cli: &Cli, depth: Depth, samples: usize) -> Result<()>
 fn status(paths: crate::paths::Paths, cli: &Cli, short: bool, json: bool) -> Result<i32> {
     let now = crate::collector::probe::now_ms();
     let live = if cli.fixture.is_none() { statefile::read_fresh(&paths, now) } else { None };
+    let probe_paths = paths.clone();
     let st = match live {
         Some(s) => s,
         None if short => {
@@ -272,6 +273,10 @@ fn status(paths: crate::paths::Paths, cli: &Cli, short: bool, json: bool) -> Res
         }
         None => observe_status(paths, cli, Depth::Quick)?.1,
     };
+    // Watching only although a helper listens: say why instead of hiding it
+    // (the Shield's bridge runs but its filter is off, a version mismatch).
+    let helper_problem =
+        if st.mode == crate::model::Mode::WatchOnly.label() && cli.fixture.is_none() { crate::helper::try_connect(&probe_paths).err().flatten() } else { None };
     if json {
         #[derive(serde::Serialize)]
         struct Out<'a> {
@@ -282,6 +287,8 @@ fn status(paths: crate::paths::Paths, cli: &Cli, short: bool, json: bool) -> Res
             far_up_bps: f64,
             far_down_bps: f64,
             mode: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            helper_problem: Option<&'a str>,
             at: Millis,
         }
         println!(
@@ -294,6 +301,7 @@ fn status(paths: crate::paths::Paths, cli: &Cli, short: bool, json: bool) -> Res
                 far_up_bps: st.far_up_bps,
                 far_down_bps: st.far_down_bps,
                 mode: &st.mode,
+                helper_problem: helper_problem.as_deref(),
                 at: st.at
             })?
         );
@@ -310,6 +318,9 @@ fn status(paths: crate::paths::Paths, cli: &Cli, short: bool, json: bool) -> Res
             format::rate(st.far_down_bps),
             st.mode
         );
+        if let Some(why) = &helper_problem {
+            println!("{}", crate::helper::unavailable_text(Some(why)));
+        }
         if st.reasons.is_empty() {
             println!("\n{}", present::EMPTY_PRIVATE);
         } else {
@@ -447,7 +458,10 @@ fn rules(paths: crate::paths::Paths, json: bool) -> Result<i32> {
             println!("✕ silence  {id}  until restart (helper only)");
         }
     } else if !r.silence.is_empty() || !r.block_dest.is_empty() {
-        println!("\nNo helper is running, so these rules are not enforced. {}", crate::helper::Kind::for_platform().missing_text());
+        match app.helper_problem {
+            Some(_) => println!("\nThese rules are not enforced. {}", app.helper_missing_text()),
+            None => println!("\nNo helper is running, so these rules are not enforced. {}", app.helper_missing_text()),
+        }
     }
     Ok(0)
 }

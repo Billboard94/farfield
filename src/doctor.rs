@@ -62,12 +62,7 @@ pub fn run(app: &mut App) -> Result<Report> {
         running: app.helper.is_some(),
         version: app.helper.as_ref().map(|h| h.hello.version.clone()),
         caps: app.helper.as_ref().map(|h| h.hello.caps.iter().map(|c| format!("{c:?}").to_lowercase()).collect()).unwrap_or_default(),
-        problem: match &app.helper {
-            Some(_) => None,
-            // Only worth saying when something is listening.
-            None if std::os::unix::net::UnixStream::connect(&socket).is_ok() => crate::helper::Client::connect(&socket, kind).err().map(|e| format!("{e:#}")),
-            None => None,
-        },
+        problem: if app.helper.is_some() { None } else { app.helper_problem.clone() },
     };
 
     // P1 self-check (§14.1): run the collector against our own PID and

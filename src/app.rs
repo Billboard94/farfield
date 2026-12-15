@@ -37,6 +37,9 @@ pub struct App {
     pub mode: Mode,
     pub capture: CaptureMode,
     pub helper: Option<helper::Client>,
+    /// Why the helper refused us, when one listens but would not connect
+    /// (the Shield's bridge with its filter off, a protocol mismatch).
+    pub helper_problem: Option<String>,
     pub self_pid: Pid,
     policy_loaded: Option<Instant>,
     airlock: AirlockDriver,
@@ -166,7 +169,10 @@ impl App {
         let catalogue = Catalogue::load(&paths.user_catalogue())?;
         let (labels, labels_note) = if with_labels { AsnTable::discover(&paths.home) } else { (AsnTable::default(), None) };
         let store = Store::new(paths.clone());
-        let mut helper = helper::connect(&paths);
+        let (mut helper, helper_problem) = match helper::try_connect(&paths) {
+            Ok(h) => (Some(h), None),
+            Err(why) => (None, why),
+        };
         if let Some(h) = helper.as_mut() {
             // The Shield classifies flows itself; give it our zones. An old
             // helper without the op keeps its defaults.
@@ -201,6 +207,7 @@ impl App {
             mode,
             capture,
             helper,
+            helper_problem,
             self_pid: std::process::id(),
             policy_loaded: None,
             airlock: AirlockDriver::default(),
@@ -340,13 +347,23 @@ impl App {
             self.helper = None;
         }
         if self.helper.is_none() {
-            self.helper = helper::connect(&self.paths);
+            match helper::try_connect(&self.paths) {
+                Ok(h) => {
+                    self.helper = Some(h);
+                    self.helper_problem = None;
+                }
+                Err(why) => self.helper_problem = why,
+            }
         }
-        let kind = helper::Kind::for_platform();
-        match self.helper.as_mut() {
-            Some(h) if h.can(&cap) => Ok(h),
-            _ => bail!("{}", kind.missing_text()),
+        if !self.helper.as_ref().is_some_and(|h| h.can(&cap)) {
+            bail!("{}", self.helper_missing_text());
         }
+        Ok(self.helper.as_mut().expect("checked above"))
+    }
+
+    /// Why nothing enforces rules: the helper's own reason if it gave one.
+    pub fn helper_missing_text(&self) -> String {
+        helper::unavailable_text(self.helper_problem.as_deref())
     }
 
     pub fn silence(&mut self, id: &ServiceId, name: &str, how: SilenceFor, lan: bool) -> Result<String> {

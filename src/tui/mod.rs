@@ -599,7 +599,7 @@ impl Tui {
         }
         // F-ACT-7: explain first when nothing could enforce it.
         if self.app.helper.as_ref().is_none_or(|h| !h.can(&crate::helper::Cap::Silence)) {
-            self.overlay = Overlay::Message { title: "Silence needs a helper".into(), text: crate::helper::Kind::for_platform().missing_text().into() };
+            self.overlay = Overlay::Message { title: "Silence needs a helper".into(), text: self.app.helper_missing_text() };
             return;
         }
         self.overlay = Overlay::Silence { id, name, choice: 3, lan: false };
