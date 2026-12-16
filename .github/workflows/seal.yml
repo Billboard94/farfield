@@ -110,13 +110,15 @@ jobs:
           cat SHA256SUMS
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
           mac_sha=$(grep "macos-universal.tar.gz" SHA256SUMS | cut -d' ' -f1)
+          # Homebrew formula template: the tap's Formula/farfield.rb, with
+          # the version and checksum left as placeholders.
           sed -e "s/@VERSION@/$v/g" -e "s/@SHA256@/$mac_sha/" ../contrib/homebrew/farfield.rb > farfield.rb
           grep -q "$mac_sha" farfield.rb && ! grep -q "@[A-Z0-9]*@" farfield.rb
           cat > ../notes.md <<NOTES
           farfield ${TAG}
 
           - **macOS**: universal binary, signed with Developer ID and notarised.
-          - **Farfield Shield** (macOS silencing): \`FarfieldShield-$v.zip\`, signed, notarised and stapled. Unzip it into /Applications, open it, and approve the extension. See shield.md.
+          - **Farfield Shield** (macOS silencing): \`FarfieldShield-$v.zip\`, signed, notarised and stapled. Install it with \`brew install --cask billboard94/tap/farfield-shield\` or unzip it into /Applications, then open it and approve the extension. See shield.md.
           - **Linux**: tarball, .deb, .rpm (x86_64, aarch64). farfieldd is installed but not enabled; silencing needs its eBPF mode. See farfieldd.md.
 
           Verify the downloads:

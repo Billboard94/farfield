@@ -1,7 +1,5 @@
-# Homebrew formula template for the tap at github.com/Billboard94/homebrew-tap
-# (`brew install billboard94/tap/farfield`). seal.yml fills in @VERSION@ and
-# @SHA256@ for each release and attaches the result as farfield.rb; copy it
-# to the tap's Formula/farfield.rb.
+# farfield, from https://github.com/Billboard94/farfield.
+# Copied from each release's farfield.rb asset.
 class Farfield < Formula
   desc "Shows which services talk to the internet, how much, and where"
   homepage "https://nearfield-hq.de/farfield"
@@ -20,8 +18,9 @@ class Farfield < Formula
   def caveats
     <<~EOS
       farfield watches without privileges. Silencing services needs Farfield
-      Shield, a Network Extension: FarfieldShield-#{version}.zip on the
-      release page, unzipped into /Applications. `farfield doctor` shows
+      Shield, a Network Extension:
+        brew install --cask billboard94/tap/farfield-shield
+      then open it once and approve the extension. `farfield doctor` shows
       what is set up.
     EOS
   end

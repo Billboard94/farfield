@@ -75,7 +75,9 @@ a **silence receipt** for the sessions so far.
 ## Install and build
 
 ```sh
-brew install billboard94/tap/farfield     # macOS
+brew trust billboard94/tap                # macOS: Homebrew asks you to trust the tap first
+brew install billboard94/tap/farfield
+brew install --cask billboard94/tap/farfield-shield   # optional: Farfield Shield, for silencing
 sudo apt install ./farfield_0.1.3-1_amd64.deb   # Linux; .rpm and tarballs too
 ```
 
@@ -121,9 +123,11 @@ A release is a draft until a person checks and publishes it. Four steps:
    Then it writes `SHA256SUMS`, signs it keyless with Sigstore (SEC-6), and
    adds the Homebrew formula (`contrib/homebrew/farfield.rb`) and the
    release notes, which give the `cosign verify-blob` command.
-4. A person checks the draft and publishes it, then copies its
-   `farfield.rb` to `Formula/farfield.rb` in
-   [Billboard94/homebrew-tap](https://github.com/Billboard94/homebrew-tap).
+4. A person checks the draft and publishes it, then updates
+   [Billboard94/homebrew-tap](https://github.com/Billboard94/homebrew-tap):
+   the release's `farfield.rb` goes to `Formula/farfield.rb`, and in
+   `Casks/farfield-shield.rb` the `version` and `sha256` are set to the new
+   release and the `FarfieldShield-X.Y.Z.zip` line of `SHA256SUMS`.
 
 ### Organisation labels (optional)
 
