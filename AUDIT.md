@@ -5,6 +5,13 @@
 - **Date:** 2026-12-16. **Toolchain:** Rust 1.97.1.
 - **Nature:** read-only audit. No source was modified. Every `file:line` cited was read in this audit session (or a prior session of the same audit); none are invented.
 
+> **Post-verification status (2026-12-18).** This audit was independently re-verified
+> against the same tree; results are in `AUDIT-VERIFICATION.md` and summarized in §11.
+> Each High/Medium below carries a **Post-verification** line. Adjudicated: 1 High,
+> 6 Medium (M1, M3*, M4*, M9, M12, M13* — *deployment-conditional), 8 demoted to Low
+> (M2, M5, M6, M8, M10, M14, M15, M16), M7 hardening-only, **M11 retracted**. Original
+> text is kept as written; corrected citations are marked inline.
+
 ## 1. Methodology
 
 Four review passes over disjoint slices, then parent verification of every Medium-or-higher and every corrected finding:
@@ -26,6 +33,8 @@ Perspectives applied per slice: correctness/logic & boundary, security (source-t
 | `cargo-deny` | configured (`deny.toml`), run in CI; bans network/TLS/DNS/pcap/telemetry crates, transitive |
 | fuzz | 5 targets (`nettop`, `linux_proc`, `sock_diag`, `helper_request`, `asn_table`), CI runs 60 s each |
 
+**Post-verification:** the strict-lint row is not reproducible — no lint set or command is recorded — and every cited `panic!` site is in test code. Grep counts are the right order of magnitude (455 `.unwrap()/.expect(` in `src/`, 15 `panic!` sites).
+
 The strict-lint counts are **density observations, not confirmed defects**: the codebase recovers mutex poisoning via `into_inner`, and parsers do not `unwrap` on untrusted input. They are listed for completeness, not as findings.
 
 ## 3. Severity summary
@@ -35,7 +44,7 @@ The strict-lint counts are **density observations, not confirmed defects**: the 
 | Critical | 0 |
 | High | 1 (H1 — Shield silencing fail-open / misleading state) |
 | Medium | 16 (all parent-verified; M13–M16 surfaced by fresh-eyes cross-check) |
-| Low | 52 (51 findings + 1 informational) |
+| Low | 52 (51 findings + 1 informational; §5 also has one unnumbered dead-code note, not counted) |
 | Unverified candidate | 0 (the prior candidate was investigated and resolved — see §8) |
 
 No Critical findings; one High (H1 — macOS Shield silencing fails open while every surface claims it is on). Mediums cluster around **pid-reuse misattribution**, **fail-open enforcement paths**, **whole-address-space rule bypass**, **unbounded work under adversarial input**, **misleading enforcement state**, and **privacy-gate under-claims**.
@@ -50,6 +59,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** the user silenced an updater yesterday; the extension crashes and cannot restart (e.g., a signing/approval problem after an update). NE content-filter providers are not guaranteed to remain in the data path, so the persisted rules stop being enforced — the updater's traffic flows freely while the app window says "On" and the TUI says watch+shield. **[INFERENCE]** the fail-open consequence is macOS NE platform behavior, not executed here; the misleading-state mechanism (no liveness probe in UI/TUI/CI) is verified from source. Even without the fail-open, the verified misleading state alone is a Medium; the fail-open makes it a High.
 - **Fix:** (a) have `refresh()` also probe the bridge socket (connect + `hello`) and show "On (not enforced)" when it fails; (b) move `XPCServer.shared.activate` after `apply` succeeds; (c) Rust side: demote the mode to watch-only when a helper call fails mid-session.
 - **Verification:** parent-verified this session (ScoutShield #1). Misleading-state mechanism verified; fail-open consequence is platform behavior (marked).
+- **Post-verification:** **Retained High.** Mechanism confirmed (`ShieldApp.swift:89-90` prefs-only; XPC activated `FilterDataProvider.swift:46` before `apply` :64). Citation: the session mode freeze is `src/app.rs:188-192,265`; `cli.rs:277-279` is the one-shot CLI path. Fail-open half remains platform inference. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M1 — Engine: `worst_identity` never downgrades `Unsigned`
 - **Component:** `src/engine/mod.rs:642-644, 510-515`
@@ -57,6 +67,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** A service group contains one Signed process (protected bundle) and one Unsigned process in a user-writable path. Whichever wins the identity slot depends on pid order; an unsigned binary in a user-writable bundle can escape the D3 ("unsigned in writable location") verdict, or the verdict flips across ticks as pid order changes.
 - **Fix:** Make the downgrade order-independent: `Invalid > Unsigned`, so the weakest identity in the group always decides.
 - **Verification:** parent-verified.
+- **Post-verification:** **Medium, execution-confirmed** (X6). Live route is service-hint / systemd-unit co-grouping (Linux farfieldd); macOS bundle grouping splits Signed (`mac:`) from Unsigned (`path:`) into separate services, so that route is refuted. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M2 — Engine: AppTranslocation exclusion is path-agnostic
 - **Component:** `src/engine/rules.rs:14-21`
@@ -64,6 +75,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** Malware stages a binary under `/tmp/AppTranslocation/evil`. D1 (the strongest malware-location signal: running from a translocated/temp location) is suppressed because the path merely contains the substring.
 - **Fix:** Require the real AppTranslocation location — a `/private/var/folders/` or `/var/folders/` prefix — not a bare substring match.
 - **Verification:** parent-verified.
+- **Post-verification:** **Demoted to Low.** Only D1 / exit code 2 is suppressed; D3/N3 still fire. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M3 — Engine: catalog-match nondeterminism  *(CORRECTED — see §7)*
 - **Component:** `src/engine/ai.rs:226-235` (slot logic), `src/engine/ai.rs:200` (`classify` returns `Option<Option<&Entry>>`)
@@ -71,13 +83,15 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** A service group contains processes matching two different AI-runtime catalog entries. HashMap iteration order picks one nondeterministically; the runtime identity — and therefore the D8 ("unknown AI runtime reaching the far field") verdict and the receipt — flips between ticks.
 - **Fix:** Deterministic tie-break among matching catalog entries (e.g., most-specific match, or sorted order), not HashMap iteration order.
 - **Verification:** parent-verified; mechanism corrected (see §7).
+- **Post-verification:** **Medium (deployment-conditional).** Mechanism confirmed in source; reachability (two catalogue entries in one service) not executed. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M4 — Engine: `spawned_pids` stores no start time; pid reuse + unbounded growth
-- **Component:** `src/engine/ai.rs:84, 497-521` (the guarded usage path is `ai.rs:572`)
+- **Component:** `src/engine/ai.rs:84, 497-521` (the guarded usage path is `ai.rs:572` [corrected: :342; :572 stores start])
 - **Flaw:** `spawned_pids: HashSet<Pid>` stores no process start time, so pid reuse attributes an unrelated process's traffic into the session. The set also grows unbounded (`far_flows` is capped at 64; this is not).
 - **Failure scenario:** A spawned pid exits and is reused by an unrelated process; the session credits the new process's traffic → false "Sending" / D8. Over a long run the set grows without bound.
 - **Fix:** Store `(Pid, start)`, skip entries whose start no longer matches, and cap the set.
 - **Verification:** parent-verified.
+- **Post-verification:** **Medium (deployment-conditional).** Requires pid reuse within a session. Citation: the guarded usage path is `ai.rs:342`; `:572` is where start is stored. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M5 — Collectors: nettop stream errors reuse `last_net` indefinitely
 - **Component:** `src/collector/macos/mod.rs:104-117, 337-353`
@@ -85,6 +99,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** nettop fails (permissions, crash). The collector keeps reporting the last known network data with fresh timestamps; stale bytes are attributed to whatever pid now owns that pid.
 - **Fix:** Cap staleness (~30 s); on expiry emit an empty sample plus a warning instead of recycling stale data.
 - **Verification:** parent-verified.
+- **Post-verification:** **Demoted to Low.** A warning is emitted per stale sample (`src/collector/macos/mod.rs:113`); display staleness only. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M6 — Collectors: EventMerger trusts Shield-supplied pids
 - **Component:** `src/collector/events.rs:133-159, 223, 233-241`
@@ -92,6 +107,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** A Shield flow event arrives after the original pid exited and was reused; the merger credits the traffic to the wrong application.
 - **Fix:** Validate pid lifetime (start time) before crediting, as the other pid paths do.
 - **Verification:** parent-verified.
+- **Post-verification:** **Demoted to Low.** Needs late delivery plus pid reuse; display attribution only. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M7 — Enforce: group auth trusts a stale pid (supplementary-group check)
 - **Component:** `src/daemon.rs:64-68, 75-81` (auth), `src/daemon.rs:325-337` (serve), `src/daemon.rs:344`
@@ -99,6 +115,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** Non-member user A connects, forks child B, exits; B keeps the socket. If A's pid is reused by a farfield-group process (plausible on busy systems / small `pid_max` via wraparound), B is admitted with **full authority**: every user's socket attribution, silencing arbitrary services (system-wide DoS), `ReleaseAll`. The window is widenable by delaying the daemon's accept (busy daemon / connection backlog).
 - **Fix:** In `supplementary_groups`, also read `/proc/<pid>/stat` field 22 (start_ticks) and refuse when the process started after the connection was accepted (record boot-relative time at accept). A reused pid always starts after accept.
 - **Verification:** parent-verified this session.
+- **Post-verification:** **Not sustained as written — hardening only.** The socket is 0660 group-gated (`daemon.rs:449`), so a non-member cannot `connect()`; auth runs once at serve entry (`daemon.rs:337`). Recording start time remains reasonable hardening. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M8 — Enforce: sock_diag dump cap wipes the guard's socket map (fail-open)
 - **Component:** `src/collector/linux.rs:859-879` (`Diag::dump`), `src/enforce/linux.rs:345-371` (`Inner::sockets`)
@@ -106,6 +123,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** A busy server silences service S; S's **already-open** far-field connections keep flowing indefinitely (new connects are still refused by the tgid/cgroup hooks, and `destroy_all` gets an empty list, so existing flows are never cut). Packet-level silencing fails open for the daemon's lifetime. Attribution snapshots degrade the same way.
 - **Fix:** On dump error, keep the prior entries for that family (skip the cookie rewrite) and log — or make `sync` fail so the mismatch is surfaced. Raising the cap alone leaves the same cliff higher.
 - **Verification:** parent-verified this session.
+- **Post-verification:** **Demoted to Low.** Threshold misstated: the cap is 10,000 `recv` iterations of 64 KiB buffers (`src/collector/linux.rs:864-878`), not 10,000 sockets; the wipe is per-family and the cgroup-connect fallback still drops. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M9 — Enforce: `dest_table` is O(n²·prefix) per sync (repeatable DoS)
 - **Component:** `src/enforce/plan.rs:73-105`
@@ -113,6 +131,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** A group member blocks ~4096 destinations + 256 near networks (~4.4k entries): ~4.4k × ~2k candidates × ~24–120 bit iterations ≈ hundreds of millions of ops per tick, held under the `rules` mutex (`src/daemon.rs:271-295`) → all clients and the event thread stall. Repeatable DoS by a member; self-healing only when rules are removed.
 - **Fix:** Compute flags in one pass over keys sorted by (domain, prefix, addr), OR-ing ancestors' flags into each entry (or build the trie directly); alternatively cap near+blocked well below 4096.
 - **Verification:** parent-verified this session (code read).
+- **Post-verification:** **Medium, measured** (X10): 4,366 entries → 1.39 s (adversarial) / 1.11 s (benign) per call in a release build, every 1 s tick under the `rules` mutex. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M10 — Enforce: whole-address-space check bypassable with two /1 rules
 - **Component:** `src/helper.rs:104-116` (`Request::validate`), `src/enforce/mod.rs:67-92` (`apply`); mirrored in `shield/Sources/ShieldCore/Protocol.swift:100, 109`
@@ -120,20 +139,23 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** A farfield-group member sends `block_dest 0.0.0.0/1` + `block_dest 128.0.0.0/1` (or `::/1` + `8000::/1`): every far-field destination is BLOCKED for every owner — system-wide traffic DoS, defeating the stated invariant. Same for `zones`: `near: ["::/1","8000::/1"]` declares the whole internet near, making every silence a no-op (exactly what the check exists to prevent). **Applies to both** the Rust daemon and the Swift Shield protocol (both only check `prefix == 0`).
 - **Fix:** Reject CIDRs with prefix ≤ 12 on `BlockDest`/`Zones` (forbids legitimate /8 blocks — trade-off), or on apply check the blocked set's actual coverage (merge sorted ranges; refuse if the union covers `0.0.0.0/0` or `::/0`).
 - **Verification:** parent-verified this session.
+- **Post-verification:** **Demoted to Low.** A group member already holds machine-wide silence/block/zones authority (`enforce/mod.rs:51-91`); two /1 rules add no new authority class. The prefix-0 check is an accident guard. (see `AUDIT-VERIFICATION.md` §2)
 
-### M11 — TUI/runner: collector thread killed silently on UI stall
+### M11 — TUI/runner: collector thread killed silently on UI stall *(RETRACTED — see Post-verification)*
 - **Component:** `src/runner.rs:38-56`
 - **Flaw:** The collector thread uses a `bounded(4)` channel and does `if !p.load() && tx.send(ev).is_err() { return; }`. A UI stall longer than 4× the interval makes `send` fail and **kills the collector thread silently** — no error event is emitted, and `tui.error` is reset to `None` per sample in `src/tui/mod.rs` ingest.
 - **Failure scenario:** (a) A blocking `osascript` admin prompt in `release_all` → `clear_shield_rules_file` (`src/app.rs:66-75`) runs on the UI thread — macOS auth dialogs routinely exceed 4 s. (b) Slow `ingest` (see L-E5, D6 blocklist scan) with big blocklists. The collector dies and monitoring silently stops while the UI keeps rendering.
 - **Fix:** Use `send_timeout` respecting the stop flag, or drop-oldest instead of aborting the thread.
 - **Verification:** parent-verified.
+- **Post-verification:** **RETRACTED — wrong mechanism.** Crossbeam bounded `send` blocks when full and errors only when the receiver is dropped (`src/runner.rs:51-53`). The `osascript` scenario is CLI `release --all`-only (`cli.rs:161`), where no collector thread exists. Do not implement the fix. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M12 — TUI/app: `release()` / `unblock_dest()` report success without enforcement
-- **Component:** `src/app.rs:390-403` (`release`), `src/app.rs:405-420` (`unblock_dest`); contrast `src/app.rs:421-434` (`release_all`)
+- **Component:** `src/app.rs:390-403` (`release`), `src/app.rs:405-420` [corrected: 441-454] (`unblock_dest`); contrast `src/app.rs:421-434` [corrected: 407-429] (`release_all`)
 - **Flaw:** `release()` removes `session_silences[id]` **before** `h.release(id)?`. With no helper connected (bridge down), `helper_for` fails → `in_session` is true → the "not silenced" bail is skipped → the function returns **"Released" success** while the Shield's rules file still enforces. `release_all` differs: it falls back to `clear_shield_rules_file` (deletes the rules file with an auth prompt), actually releasing. Additionally (ScoutTui #8): even with a helper connected, if `h.release` fails the session entry is already gone → momentarily inconsistent.
 - **Failure scenario:** macOS, bridge down, user releases a single silence → told "Released" but traffic stays blocked (Shield rules file intact) until `release_all` or a later change. Misleading success; traffic stays blocked.
 - **Fix:** Call `h.release` first (or restore the entry on the error path); add the `clear_shield_rules_file` fallback to `release()`/`unblock_dest()` like `release_all`.
 - **Verification:** parent-verified (code read) + ScoutTui #8.
+- **Post-verification:** **Medium, execution-confirmed** (X12). Citations corrected: `unblock_dest` is `src/app.rs:441-454`, `release_all` is `:407-429`. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M13 — TUI/demo: demo mode connects to the real `farfieldd` on Linux  *(cross-check-confirmed)*
 - **Component:** `src/paths.rs:70-73` (`farfieldd_socket` ignores `for_root`), `src/app.rs:162, 172, 180-187` (`load` → `try_connect` → `zones`), `src/app.rs:476-520` (`drive_airlock`), `src/tui/mod.rs:900-908` (demo → `App::load`), `src/helper.rs:480-487` (`try_connect`)
@@ -141,6 +163,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** Linux, `farfieldd` active, user runs `--demo` → the real daemon's zones are rewritten; worst case a demo-triggered airlock-off/silence against the real enforcement path.
 - **Fix:** Skip `helper::try_connect` when `demo || cli.fixture.is_some()`, or make `farfieldd_socket()` root-scoped under `for_root`, mirroring `shield_socket`.
 - **Verification:** parent-verified this session (ScoutTui #1, confirmed by me). **This corrects an earlier "demo is clean" assessment**, which only covered macOS isolation and state-write suppression, not the Linux farfieldd socket scoping.
+- **Post-verification:** **Medium only with the eBPF drop-in daemon; Low otherwise.** Silence/airlock/zones paths gate on `Cap::Silence`/`Cap::Airlock`, which watch-only farfieldd does not advertise (`daemon.rs:215-220`); with the packaged default unit the impact is a mode mislabel. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M14 — doctor self-check only detects far-field connections *(cross-check-confirmed)*
 - **Component:** `src/doctor.rs:70-85` (esp. line 78); gates that assert it: `.github/workflows/ci.yml` ("doctor self-check"), `contrib/homebrew/farfield.rb` (`"far": 0`), `scripts/farfieldd-integration.sh`
@@ -148,20 +171,23 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 - **Failure scenario:** a future change opens a local debug listener or a LAN socket; `doctor` prints ✓, CI stays green, and the Homebrew test passes — the privacy invariant is silently violated while every gate reports clean. **No live vulnerability:** the current tree is verified clean (no `AF_INET` socket creation in `src/`; farfield opens only `AF_UNIX`/`AF_NETLINK`, which never appear in the sampled tcp/udp tables).
 - **Fix:** fail on *any* self-owned connection — count `mine.iter().filter(|s| s.remote.is_some()).count()` and require 0 (keep the far count for the message); ideally also treat `mine.len() > 0` as suspicious, since farfield should hold zero sockets in the sampled tables on both platforms.
 - **Verification:** parent-verified this session (ScoutPlumbing, confirmed by me). A control/invariant over-claim, not a live defect.
+- **Post-verification:** **Demoted to Low.** Confirmed (`doctor.rs:78-80`, `ok: far == 0`); no live violation. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M15 — Flow ids restart at 1 on every extension launch; farfield keys tracked flows on the bare id *(cross-check-confirmed)*
 - **Component:** `shield/Filter/FilterDataProvider.swift:222` (`FlowTable.next` per-process) · `src/collector/events.rs:138, 40, 93`
-- **Flaw:** `FlowTable.next` restarts at 1 in each extension process, so after a Shield restart new flows reuse ids 1..N. Farfield's tracker merges by `self.flows.entry(flow).or_insert_with` (`events.rs:138`) and is never cleared when the subscription drops (only `sub.take()` at `:93`); open entries survive up to `STALE_MS` = 15 min (`:40`). The protocol carries no restart/generation discriminator for flow ids (the EventLog handles restart via `since >= next`, `Events.swift:73`, but flow ids don't).
+- **Flaw:** `FlowTable.next` restarts at 1 in each extension process, so after a Shield restart new flows reuse ids 1..N. Farfield's tracker merges by `self.flows.entry(flow).or_insert_with` (`events.rs:138`) and is never cleared when the subscription drops (only `sub.take()` at `:93`); open entries survive up to `STALE_MS` = 15 min (`:40`). The protocol carries no restart/generation discriminator for flow ids (the EventLog handles restart via `since >= next`, `Events.swift:73` [corrected: :102], but flow ids don't).
 - **Failure scenario:** Shield restarts (update/crash) while farfield runs; a new flow's bytes max-merge into an old open entry and display under the *old* flow's service/remote/pid; short-lived new flows can be dropped early. Attribution — the tool's core output — is corrupted for the stale window.
 - **Fix:** clear `self.flows` when the subscription dies/reconnects (`events.rs:93` area), or seed `FlowTable.next` with a boot epoch in the Shield.
 - **Verification:** parent-verified this session (ScoutShield #2, confirmed by me). Attribution/display correctness, not enforcement.
+- **Post-verification:** **Demoted to Low.** Citation: `since >= next` handling is `Events.swift:102`, not :73. (see `AUDIT-VERIFICATION.md` §2)
 
 ### M16 — Privacy invariant is not enforced against the Shield binaries *(cross-check-confirmed)*
-- **Component:** `scripts/privacy-check.sh:30, 35`; `deny.toml` (cargo-only)
+- **Component:** `scripts/privacy-check.sh:30, 35` [corrected: 30, 32]; `deny.toml` (cargo-only)
 - **Flaw:** The source grep covers only `find src -name '*.rs'` (`:30`); the symbol check covers only the given binary (`bin="${1:-target/release/farfield}"`, `:35`); `deny.toml` is cargo-only. The three Shield binaries (bridge, `.systemextension`, app) are exempt from every privacy gate; CI runs `privacy-check.sh` on `farfield` and `farfieldd` only.
 - **Failure scenario:** a future `URLSession`/`NWConnection` in the bridge or extension passes CI silently, violating the "farfield makes no network connections" invariant on the very components that are network-adjacent (a content filter). **No live violation:** all Shield sources verified clean (only AF_UNIX; zero outbound connections).
 - **Fix:** extend the grep to `shield/Sources`, `shield/Filter`, `shield/App` for `URLSession|NWConnection|getaddrinfo|CFStreamCreatePairWithSocket|socket(AF_INET`, and run `nm` over the built `.systemextension`/bridge/app binaries.
 - **Verification:** parent-verified this session (ScoutShield #3; `privacy-check.sh` re-read). A gate-coverage gap, consistent with M14.
+- **Post-verification:** **Demoted to Low.** Citation: `bin=` is `privacy-check.sh:32`, not :35. No live violation. (see `AUDIT-VERIFICATION.md` §2)
 
 ---
 
@@ -211,7 +237,7 @@ No Critical findings; one High (H1 — macOS Shield silencing fails open while e
 ### Plumbing (scripts / CI / packaging)
 - **L-P1** — `scripts/release-macos.sh:51-53`, `scripts/shield-macos.sh:48-50`: the notary app-specific password is pulled from the keychain into a variable and passed as `--password "$password"` on the `xcrun notarytool` command line; `--wait` can run for minutes, during which the secret is visible in the process table (`ps`) to any local user. Fix: `notarytool store-credentials` once, then submit with `--keychain-profile <name>` and no password argument.
 - **L-P2** — `.github/workflows/release.yml` (asn job): the iptoasn TSV is downloaded via `curl -fsSL … | gunzip` with **no checksum/integrity pinning** → supply-chain gap for the ASN table. Release-time only; a corrupted dump yields wrong labels, not a security hole; the table is user-rebuildable via `xtask`.
-- **L-P3** — privacy/dependency gates have coverage gaps. `scripts/privacy-check.sh`'s source-grep pattern (line 11) covers std high-level APIs and a few libc names but **misses raw `libc::socket(AF_INET,…)`/`connect()`** in source, and the `nm` gate only catches resolver/pcap *imports*, not a hardcoded-IP `connect()` from an unlisted crate. `deny.toml` blocks ~40 named crates but not `quinn`, `socket2`, `postgres`, `redis`, `aws-config`, etc., and cargo-deny never sees the separate `fuzz/` workspace (own `[workspace]` at `fuzz/Cargo.toml:17`, not a root member — root `Cargo.toml:2` is `members = [".", "xtask"]`). Current tree is clean (verified: no network-capable crate in Cargo.lock, no `AF_INET` socket creation in `src/`); this is a gate-coverage gap, not a live violation.
+- **L-P3** — privacy/dependency gates have coverage gaps. `scripts/privacy-check.sh`'s source-grep pattern (line 11) covers std high-level APIs and a few libc names but **misses raw `libc::socket(AF_INET,…)`/`connect()`** in source, and the `nm` gate only catches resolver/pcap *imports*, not a hardcoded-IP `connect()` from an unlisted crate. `deny.toml` blocks ~40 [corrected: 31] named crates but not `quinn`, `socket2`, `postgres`, `redis`, `aws-config`, etc., and cargo-deny never sees the separate `fuzz/` workspace (own `[workspace]` at `fuzz/Cargo.toml:17`, not a root member — root `Cargo.toml:2` is `members = [".", "xtask"]`). Current tree is clean (verified: no network-capable crate in Cargo.lock, no `AF_INET` socket creation in `src/`); this is a gate-coverage gap, not a live violation.
 - **L-P4** — `contrib/systemd/farfieldd.service`: `RuntimeDirectoryMode=0755` makes the socket directory world-listable; `0710` would be tighter (the socket itself is group-permissioned). Minor hardening.
 - **L-P5** — `src/statefile.rs:108-133`: two gaps. (a) `read()` checks `symlink_metadata` ("never follow a symlink") but then does a separate `std::fs::read(path)` (line 128), which *does* follow symlinks — a same-user attacker can swap the path for a symlink between check and read (TOCTOU). (b) `remove()` deletes the file unconditionally when `read()` returns `None` (lines 108-116) — the "only if it is ours" pid check applies only on the parse-success path, so a corrupted/planted file gets deleted anyway. Threat is same-user only (runtime dir is user-owned 0700). Fix: open once with `O_NOFOLLOW` + `fstat` the fd; in `remove()`, delete only when `read()` confirmed our pid.
 - **L-P6** — `src/app.rs:405-431` (`release_all`): the rules file is cleared and saved *before* the helper result is honored — `helper_result` is computed, then `r.silence.clear(); r.block_dest.clear(); save_rules(...)`, then `Ok(Err(e)) => Err(e)`. If the helper exists but refuses `release_all` (e.g., the Shield's loosen-rule confirmation prompt times out / is cancelled — `helper.rs` `RULE_CHANGE_TIMEOUT` = 150 s), the command errors, rules.toml is empty, and the helper still enforces everything; `sync_rules` (app.rs:96-113) only ever *adds*, so the divergence persists. Fix: clear the file only in the `Ok(Ok(()))` branch, or restore it on error. (Distinct from M12, which is `release()` reporting *success*.)
@@ -316,3 +342,25 @@ These focus areas were examined and found sound; cited so the audit's coverage i
 | Shield (Swift) | self + ScoutShield | parent (this session) | yes (H1, M15, M16; protocol parity verified clean) |
 
 **Bottom line:** 1 High, 16 Medium, 52 Low findings; no Critical. The High (H1) is a macOS Shield silencing fail-open / misleading-state issue. Mediums cluster around pid-reuse misattribution (M4–M6), fail-open enforcement (M8), rule-validation bypass (M10), unbounded work under adversarial input (M9), misleading enforcement state (M12, M13), privacy-gate under-claims (M14, M16), and flow-id misattribution after a Shield restart (M15). All are parent-verified against source except H1's fail-open consequence, which is macOS NE platform behavior marked [INFERENCE] (its misleading-state mechanism is verified). The prior unverified candidate (systemd eBPF drop-in) was resolved as a false positive (§8).
+
+---
+
+## 11. Post-verification summary (2026-12-18)
+
+Independent re-verification (`AUDIT-VERIFICATION.md`, executed experiments X1–X14) adjudicates this audit as follows.
+
+| ID | Original | Adjudicated |
+|---|---|---|
+| H1 | High | High (retained) |
+| M1 | Medium | Medium (execution-confirmed; hint/unit grouping route) |
+| M3, M4 | Medium | Medium, deployment-conditional |
+| M9 | Medium | Medium (measured) |
+| M12 | Medium | Medium (execution-confirmed; citations corrected) |
+| M13 | Medium | Medium with eBPF daemon only; Low otherwise |
+| M2, M5, M6, M8, M10, M14, M15, M16 | Medium | Low |
+| M7 | Medium | Hardening only (attack chain unreachable) |
+| M11 | Medium | **Retracted** (wrong channel semantics) |
+
+Other corrections: the §2 strict-lint row is not reproducible as documented; L-E2's trigger value is `i64::MAX` (TOML rejects `u64::MAX`), mechanism correct (X8); L-P3 deny list is 31 crates. Spot-checked Lows were otherwise accurate; individual Low line citations carry small drift risk.
+
+Not in this audit and added by the verification pass: NEW-1 (`execve` cache staleness, Medium) and NEW-2…NEW-21 (Low/Info) — see `AUDIT-VERIFICATION.md` §4. The deep run's `audit/` artifacts also missed M12 and M14.

@@ -1,5 +1,10 @@
 # Non-material line corrections (Phase-5 verifier-noted)
 
+> **Post-verification (2026-12-18):** these corrections were **never applied** to
+> `findings.json` (29/30 records identical to `findings.pre-phase6.json`). About 20 were
+> spot-checked against source; most are right, but the entries marked **[WRONG]** below
+> would introduce an error. Apply only per-entry after re-checking against source.
+
 All corrections below are NON-MATERIAL: they change only cited line numbers /
 anchor precision, NOT verdict, severity, root cause, trace logic, observed
 result, or impact. Apply directly to findings.json in the final batch (no
@@ -22,8 +27,8 @@ Phase 5. Fingerprint -> corrections.
 - None. All line numbers verified exact.
 
 ## cli.rs/fixture-mode-actions-write-real-state (FaintTiglon)
-- paths.rs socket override is at :28 (record cites 29-31).
-- Transient first-sample line is view.rs:1178 (record cites 1179).
+- paths.rs socket override is at :28 (record cites 29-31). **[LABEL]** :28 is the `FARFIELD_CONFIG_DIR` override, not a socket; the location is right.
+- Transient first-sample line is view.rs:1178 (record cites 1179). **[WRONG]** the line is :1179; the record is right.
 - macOS helper socket is `FARFIELD_SHIELD_SOCKET` (paths.rs:65); `FARFIELDD_SOCKET` is Linux-only.
 - Remediation demo-isolation clause must also cover `tui::run` (main.rs dispatches cmd=None to tui::run).
 
@@ -32,7 +37,7 @@ Phase 5. Fingerprint -> corrections.
 - `counters_never_go_backwards` at :432 (cited :415).
 - `synthetic_flows_stay_synthetic` at :395 (cited :393).
 - `short_lived` fn at :357 (cited :356).
-- D5 rule starts rules.rs:70 (cited 78-91).
+- D5 rule starts rules.rs:70 (cited 78-91). **[WRONG]** the D5 exfil condition is at :69.
 - Harness payload omits `inbound`/`opened` fields of `Event::Flow` (helper.rs:195-208).
 
 ## collector-linux-blocked-service-id-unvalidated (AttractiveShark)
@@ -46,7 +51,7 @@ Phase 5. Fingerprint -> corrections.
 
 ## engine/ai.rs/by_service-slot/hashmap-order-nondeterminism (SocialOwl)
 - `session_reason` None return at ai.rs:639 (cited 638).
-- `verdict()` Shared return at ai.rs:622 (cited 620-621).
+- `verdict()` Shared return at ai.rs:622 (cited 620-621). **[WRONG]** `return Verdict::Shared` is at :621; the record is right.
 - `Catalogue::lookup` at catalogue.rs:102-108; `load`/`merge` at 79-100 (cited :97 and :76-94).
 - "service_pids is a BTreeSet" is really `HashMap<ServiceId, BTreeSet<Pid>>` (mod.rs:488-491).
 - "table-testable" documented at engine/mod.rs:5 (not ai.rs:1-5).
@@ -88,10 +93,10 @@ Phase 5. Fingerprint -> corrections.
 - `RulesTests.swift` lives at `shield/Tests/ShieldCoreTests/RulesTests.swift` (record cites by basename only); lines 37-46 = `testUnknownRemoteFailsClosed` exact.
 
 ## shield-nonsocket-traffic-unfiltered (DisastrousBobolink)
-- Evidence item `src/app.rs:387` should be :388 (the quoted silence sentence "It keeps running, it just can't reach the far field" is on :388; :387 is `self.reload_policy(now)?;`). All other anchors verified.
+- Evidence item `src/app.rs:387` should be :388 (the quoted silence sentence "It keeps running, it just can't reach the far field" is on :388; :387 is `self.reload_policy(now)?;`). All other anchors verified. **[WRONG]** the silence sentence is on :387 (`reload_policy` is :386); the record is right.
 
 ## shield-reported-liveness-vs-enforcement (MathematicalOx)
-- doctor.rs liveness lines are :63-65 (not :62-64; caps is :65).
+- doctor.rs liveness lines are :63-65 (not :62-64; caps is :65). **[WRONG]** `running` is :62, `caps` is :64; the record's 62-64 is right.
 - Trace item 2: main.swift:55 default ack surfaces when the bridge cannot reach the extension's Mach service (proxy error returns it immediately); the 3s non-answer produces the distinct :65 "did not answer in time" ack. Both lines cited are real and support the liveness claim.
 
 ## shield-xpc-approved-assertion-clause-only-requirement (ElatedPrawn)

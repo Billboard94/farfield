@@ -12,3 +12,12 @@ All seven `confirmed` records in `findings.json` carry `overall_severity: low` a
 The complete confirmed set — seven low findings, each with repository source location, lower-trust principal, target-native bounded reproduction, conditions, actual result, impact, priority rationale, and smallest source fix — is in `REPORT.md` under **Confirmed findings**.
 
 The 23 `needs_validation` records are **not** confirmed vulnerabilities. They are listed, without severity, in `NEEDS-VALIDATION.md`.
+
+## Post-verification note (2026-12-18)
+
+The independent re-verification (`AUDIT-VERIFICATION.md`) adjudicates several Medium-level
+issues that this run either left as `needs_validation` or missed: NV6 / AUDIT.md M1
+(execution-confirmed Medium), NV23 / M9 (measured Medium), NV3 / M3 and NV5 / M4
+(deployment-conditional Medium), NV9 / M13 (Medium with the eBPF daemon only), AUDIT.md
+M12 (execution-confirmed Medium, missed by this run), and NEW-1 (`execve` cache staleness,
+Medium). `findings.json` itself is unchanged; see `AUDIT-VERIFICATION.md` §3–§5.

@@ -1,5 +1,13 @@
 # Farfield — deep-profile security audit report (run-1)
 
+> **Post-verification status (2026-12-18).** Re-verified in `AUDIT-VERIFICATION.md`. All 7
+> confirmed findings are real (#2, #4, #7 now execution-confirmed). This run **missed**
+> AUDIT.md M12 (`release()`/`unblock_dest()` false success, Medium, executed) and M14
+> (doctor counts only far-field). NV7 is a false lead (closed); NV1/2/6/21/23 were settled
+> — see the per-lead dispositions in `NEEDS-VALIDATION.md`. Phase-5 line corrections were
+> never applied to `findings.json`, and several of them are wrong (see
+> `bookkeeping/line-corrections.md`). The verification pass added NEW-1…NEW-21.
+
 ## 1. Run profile, scope, and execution boundary
 
 - **Run:** `run-1` · **Mode:** full · **Profile:** `deep` · **Budget:** none set (no strict agent budget; all candidates validated).
@@ -286,4 +294,4 @@ Retained by the 17 hunter agents: 94 hardening notes, grouped by agent below (fu
 - **Final critic:** the clean-coverage critic (`bookkeeping/critic-wave1.json`) flagged 7 surfaces as missing after wave 1 (macOS libproc/codesign/IORegistry identity collection, systemd-resolved varlink monitor, remote.rs farfieldd snapshot sampling, history.rs JSONL state, ebpf.rs hand-assembled programs, paths.rs env overrides, enforce/plan.rs Slots bookkeeping). These were re-assigned and covered in subsequent waves; the final ledger holds all 49 units dispositioned with 0 blocked and 0 deferred, so the clean-coverage claim stands.
 - **Verification limits:** platform/runtime/race facts not settleable in the sandbox are `needs_validation`, not findings. The prior external `AUDIT.md` is not a carried ledger.
 
-_Verifier-noted minor line corrections are consolidated in `bookkeeping/line-corrections.md` (non-material; substance, verdict, severity, and observed results unchanged)._
+_Verifier-noted minor line corrections are listed in `bookkeeping/line-corrections.md` (non-material; substance, verdict, severity, and observed results unchanged). **They were not applied to `findings.json`**, and post-verification found several of them wrong; check each against source before use._
