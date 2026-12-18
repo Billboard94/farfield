@@ -4,7 +4,7 @@
 
 These 23 records are source-grounded candidates whose decisive fact could not be settled within the sandboxed source-and-local-only execution boundary. They are **prioritized leads, not confirmed vulnerabilities**. No severity is assigned; none may be presented as a live test guidance or as an assumed deployment fact. Each lead lists the source trace, the exact blocker, the affected boundary, and the bounded local / owner-observed resolution plan.
 
-> **Post-verification (2026-12-18):** each lead below now carries a disposition from `AUDIT-VERIFICATION.md` §3 (executed experiments X1–X14). Leads 1, 2, 6, 21 and 23 were settled locally; lead 7 is closed as a false lead.
+> **Post-verification (2026-12-18):** each lead below now carries a disposition from `AUDIT-VERIFICATION.md` §3 (executed experiments X1–X14). Leads 1, 2, 6, 21 and 23 were settled locally; lead 7 is closed as a false lead. In `findings.json`, leads 6 and 23 are now `confirmed` (medium), leads 7 and 21 are `rejected`, and three new leads from the verification pass were added (`collector/events.rs/socket-match-many-to-one`, `daemon.rs/bind-chmod-by-path`, `shield/mid-flow-cut-duplicate-attempts`), for 22 `needs_validation` records in total.
 
 ---
 

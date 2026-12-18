@@ -1,6 +1,210 @@
 [
   {
     "verdict": "confirmed",
+    "fingerprint": "SPEC.md/identity-and-platform-drift",
+    "title": "Two SPEC.md claims contradict the code",
+    "description": "SPEC.md:162 says unsigned macOS binaries fall back to 'path + cdhash' identity, but the Shield derives path-only ids (shield/Sources/ShieldCore/ServiceID.swift:75-84) and SPEC itself says the opposite at :688. SPEC.md:7 declares macOS 14+, but shipped targets are macOS 13 (shield/Package.swift:11, project.yml:10-11) with a legacy-endpoint path for 13/14.",
+    "root_cause": "Specification not updated with implementation decisions.",
+    "intended_behavior": "SPEC.md describes the shipped identity scheme and platform floor.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "SPEC.md",
+        "line": 162,
+        "scope": "identity table",
+        "description": "claims path + cdhash"
+      },
+      {
+        "kind": "sink",
+        "file": "shield/Sources/ShieldCore/ServiceID.swift",
+        "line": 83,
+        "scope": "ServiceID.derive",
+        "description": "path-only id for unsigned code"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "SPEC.md",
+        "line": 7,
+        "description": "macOS 14+ declared; Package.swift targets macOS 13"
+      }
+    ],
+    "conditions": [],
+    "execution": {
+      "attacker_perspective": "None; documentation drift.",
+      "payloads": [
+        "n/a"
+      ],
+      "instructions": [
+        "Compare SPEC.md with ServiceID.derive and the package targets."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): both contradictions verified. No security effect."
+    },
+    "remediation": {
+      "strategy": "Update SPEC.md:162 and :7 to the implemented behaviour."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "informational",
+        "reason": "Documentation only."
+      },
+      "impact": {
+        "score": "informational",
+        "reason": "No security effect."
+      },
+      "overall_severity": "informational"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Read at source."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "app.rs/airlock-cli-no-seal",
+    "title": "`farfield airlock` reports the runtime sealed without sending any airlock op to the helper",
+    "description": "set_airlock (src/app.rs:553-572) checks that the helper advertises Cap::Airlock, writes config.toml and prints 'Airlock on for {name}: it can never reach the far field.', but never calls the helper's airlock op. Seals are sent only by drive_airlock during live ingest (src/app.rs:276, :476), which the CLI path (src/cli.rs:210-218) never reaches. Until a TUI session runs and detects the runtime, nothing is sealed.",
+    "root_cause": "The CLI airlock command persists configuration and reports success without driving the enforcement it describes.",
+    "intended_behavior": "`farfield airlock <runtime> --always` either seals the runtime in the helper or says that sealing happens only while farfield is running.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/cli.rs",
+        "line": 210,
+        "scope": "Cmd::Airlock",
+        "description": "dispatches to App::set_airlock and prints the returned text"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/app.rs",
+        "line": 557,
+        "scope": "App::set_airlock",
+        "description": "helper_for(Cap::Airlock) is a capability check only"
+      },
+      {
+        "kind": "sink",
+        "file": "src/app.rs",
+        "line": 564,
+        "scope": "App::set_airlock",
+        "description": "'Airlock on for {name}: it can never reach the far field.' returned after only saving config"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/app.rs",
+        "line": 276,
+        "description": "drive_airlock, the only caller of the helper airlock op, runs from live ingest"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "user_interaction",
+        "description": "The user runs `farfield airlock` from the CLI without a TUI session running afterwards."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "The local user relying on the CLI success message.",
+      "payloads": [
+        "fake Shield helper advertising all caps; `farfield airlock Ollama --always`"
+      ],
+      "instructions": [
+        "Run a python unix-socket fake helper, point FARFIELD_SHIELD_SOCKET at it, run the command, log received ops."
+      ],
+      "observed_result": "Executed (X11, AUDIT-VERIFICATION.md): helper received only hello, zones, rules; no airlock op. stdout 'Airlock on for Ollama: it can never reach the far field.', exit 0."
+    },
+    "remediation": {
+      "strategy": "Send the airlock op for currently running matches (or reconcile once) from set_airlock, or word the message so it says sealing happens while farfield runs."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "Every CLI use of the command hits it."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "The runtime is not sealed although the user is told it can never reach the far field; nothing loosens existing rules."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Executed against a fake helper."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "app.rs/drive-airlock-no-reconnect",
+    "title": "Airlock driver never reconnects a broken helper connection",
+    "description": "drive_airlock (src/app.rs:476-519) uses self.helper directly. Once a call fails, the client is marked broken (src/helper.rs:382-402) and every later call fails immediately, but the driver only schedules a 5 s retry and never goes through helper_for, the sole reconnect path. A helper restart mid-session wedges airlock driving until an unrelated action reconnects.",
+    "root_cause": "The airlock driver bypasses the reconnecting helper accessor.",
+    "intended_behavior": "Airlock driving recovers by itself after a helper restart.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/app.rs",
+        "line": 476,
+        "scope": "App::drive_airlock",
+        "description": "runs every ingest with self.helper"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/helper.rs",
+        "line": 382,
+        "scope": "Client::call_limited",
+        "description": "a broken client bails immediately on every call"
+      },
+      {
+        "kind": "sink",
+        "file": "src/app.rs",
+        "line": 478,
+        "scope": "App::drive_airlock",
+        "description": "retry timer only; no reconnect, so seals are never sent again"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/helper.rs",
+        "line": 395,
+        "description": "an I/O error marks the client broken permanently"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "environmental_dependency",
+        "description": "The helper restarts or the connection breaks during a TUI session."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "None; availability defect in the user's own session.",
+      "payloads": [
+        "helper restart during a TUI session with an airlocked runtime"
+      ],
+      "instructions": [
+        "Trace drive_airlock's error path and the broken flag in helper::Client."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): the broken flag is never cleared and drive_airlock has no reconnect path. Not executed."
+    },
+    "remediation": {
+      "strategy": "Obtain the client through helper_for (or reconnect on a broken client) in drive_airlock."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Needs a helper restart mid-session."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "Session airlocks stop being applied or lifted until an unrelated action reconnects."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "medium",
+      "reason": "Deterministic from source; not executed."
+    }
+  },
+  {
+    "verdict": "confirmed",
     "fingerprint": "app.rs/release-all-rules-file-clear-vs-helper-outcome",
     "title": "release --all clears and persists rules.toml even when the helper release fails, leaving permanent enforcement/source-of-truth divergence",
     "description": "App::release_all (src/app.rs:407-427) computes the helper release first (:410, helper_for(Cap::Silence).map(release_all)), then unconditionally clears r.silence/r.block_dest/session_silences (:411-413), persists via save_rules (:414) and reloads policy (:415), and only then matches the helper result (:416). On Ok(Err(e)) (:418) the bare helper error is returned without mentioning that rules.toml was already cleared and saved, so the user's mental model ('release failed, rules intact') is wrong while the file \u2014 the documented source of truth (src/app.rs:181, \u00a711/F-ACT-8) \u2014 contradicts the helper's retained enforcement. Source-visible failure triggers: on macOS the Shield treats ReleaseAll as a loosening op (src/enforce/mod.rs:118) and the ack read carries RULE_CHANGE_TIMEOUT = 150 s (src/helper.rs:340, :426), so a confirmation-prompt timeout or cancellation fails the release while the Shield keeps enforcing; on Linux farfieldd's ReleaseAll never refuses (src/enforce/mod.rs:62-66 clears unconditionally), so its failure comes from connection/protocol errors while farfieldd keeps enforcing its persisted rules.json, which it re-applies at start (src/daemon.rs:171; test saved_rules_are_enforced_at_start, src/daemon.rs:663). When helper_for fails and no Shield rules file exists to clear (Linux, or Shield absent), clear_shield_rules_file returns false (src/app.rs:69-72) and the message 'Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced.' (:423) is asserted from unreachability rather than observed absence \u2014 false for an installed-but-unreachable-enforcing helper. sync_rules never removes (src/app.rs:79-96; test :768 pins 'sync never removes'), so nothing reconciles helper-held rules back into the file and the divergence persists until manual repair; the only surface revealing it is `farfield rules`, which prints helper-only silences when the helper is reachable (src/cli.rs:455-458). Enforcement is never loosened by the failure (fail-safe direction); the impact is state-of-truth divergence plus misdescription.",
@@ -124,6 +328,232 @@
   },
   {
     "verdict": "confirmed",
+    "fingerprint": "app.rs/release-unblock-dest-false-success",
+    "title": "release()/unblock_dest() report success and empty rules.toml when no helper is reachable, while enforcement continues",
+    "description": "App::release (src/app.rs:390-404) removes the rule from rules.toml and the session map, then only calls the helper `if let Ok(h) = self.helper_for(Cap::Silence)`; when the helper is unreachable and the rule was in the file or session, the 'not silenced' bail is skipped, the emptied file is saved and 'Released {name}. It can reach the far field again.' is returned. unblock_dest (src/app.rs:441-454) has the same shape. Unlike release_all (src/app.rs:407-429), neither falls back to clear_shield_rules_file, so on macOS the Shield keeps enforcing its own rules file while the user is told the service was released. Reported in AUDIT.md M12; absent from the deep run.",
+    "root_cause": "release()/unblock_dest() treat an unreachable helper as 'nothing to release' and report success from the file edit alone, without the Shield rules-file fallback that release_all has.",
+    "intended_behavior": "Releasing a rule either releases it in the enforcing component or reports that it could not, and rules.toml is only emptied when enforcement was actually lifted (or the Shield rules file was cleared).",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/cli.rs",
+        "line": 158,
+        "scope": "Cmd::Release",
+        "description": "`farfield release <name>` resolves the service and calls App::release"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/app.rs",
+        "line": 394,
+        "scope": "App::release",
+        "description": "helper call happens only `if let Ok(h) = self.helper_for(Cap::Silence)`; otherwise the bail at :397 is skipped when the rule was in file or session"
+      },
+      {
+        "kind": "sink",
+        "file": "src/app.rs",
+        "line": 403,
+        "scope": "App::release",
+        "description": "returns 'Released {name}. It can reach the far field again.' after saving the emptied rules.toml (:400) and reloading policy (:402)"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/app.rs",
+        "line": 394,
+        "description": "helper release is conditional on reachability; no else-branch fallback"
+      },
+      {
+        "file": "src/app.rs",
+        "line": 448,
+        "description": "unblock_dest likewise calls the helper only if reachable, then saves and returns 'Unblocked {cidr}.'"
+      },
+      {
+        "file": "src/app.rs",
+        "line": 419,
+        "description": "contrast: release_all falls back to clear_shield_rules_file when the helper is unreachable"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "environmental_dependency",
+        "description": "The helper (Shield bridge or farfieldd) is down or unreachable while it, or the Shield extension, still enforces the rule."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "The local user acting on a misleading success message; no attacker needed.",
+      "payloads": [
+        "rules.toml seeded with a silence for EvilSvc; dead helper socket"
+      ],
+      "instructions": [
+        "Seed rules.toml in a temp root, point the helper socket at a dead path, run `farfield release EvilSvc`, inspect stdout, exit code and rules.toml."
+      ],
+      "observed_result": "Executed (X12, AUDIT-VERIFICATION.md): stdout 'Released EvilSvc. It can reach the far field again.', exit 0, rules.toml emptied, no Shield rules-file fallback attempted."
+    },
+    "remediation": {
+      "strategy": "Call the helper first and propagate its failure, or apply the clear_shield_rules_file fallback that release_all uses; only save rules.toml after enforcement was lifted."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "A stopped bridge or unreachable daemon is a routine state (bridge not running, after updates)."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "The user is told traffic is allowed while the Shield keeps blocking it, and rules.toml no longer records the rule, so later reconciliation cannot find it."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Executed end to end with a dead helper."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "app.rs/silence-enforce-before-persist",
+    "title": "silence/block_dest enforce before persisting; a save failure reports failure while the rule is live",
+    "description": "App::silence calls the helper (src/app.rs:375) before load/save of rules.toml (:381-383); block_dest has the same order (:432, :436). If the save fails, the error propagates after machine-wide enforcement is live: the user is told it failed while the service is blocked, the helper's own rules.json keeps the rule across restarts, and `release <name>` (which consults only file and session) can no longer resolve it.",
+    "root_cause": "Enforcement and persistence are independent steps without rollback.",
+    "intended_behavior": "A silence or block either succeeds fully or leaves no rule in force.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/app.rs",
+        "line": 369,
+        "scope": "App::silence",
+        "description": "silence request"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/app.rs",
+        "line": 375,
+        "scope": "App::silence",
+        "description": "helper silence applied first"
+      },
+      {
+        "kind": "sink",
+        "file": "src/app.rs",
+        "line": 383,
+        "scope": "App::silence",
+        "description": "save_rules failure returned as an error after enforcement"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/app.rs",
+        "line": 436,
+        "description": "block_dest saves after the helper call at :432"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "environmental_dependency",
+        "description": "Writing rules.toml fails (disk full, permissions, read-only home)."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "None; consistency defect.",
+      "payloads": [
+        "rules.toml unwritable during `farfield silence <name>`"
+      ],
+      "instructions": [
+        "Trace the order of helper call and save in silence/block_dest."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): the helper call precedes persistence with no rollback. Not executed."
+    },
+    "remediation": {
+      "strategy": "Persist first (or roll back the helper rule on save failure) and report the actual state."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Needs a write failure."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "The user is told the action failed while the rule is enforced and hard to release."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Deterministic from source."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "app.rs/sync-rules-lan-blind",
+    "title": "sync_rules ignores the lan flag, so edits to it in rules.toml never reach the helper",
+    "description": "sync_rules (src/app.rs:82-90) treats a file rule as held when the helper reports the same id and until. RulesReply.silenced carries only (ServiceId, Option<Millis>) (src/helper.rs:146-154) and RuleSet::reply drops lan (src/enforce/mod.rs:133-140); the Shield's Wire.rules drops it too (Protocol.swift:155-162). Changing lan in the documented plain-text rules.toml, in either direction, never converges to the helper until restart or re-add.",
+    "root_cause": "The rules reply omits the lan flag, so reconciliation cannot see a lan-only difference.",
+    "intended_behavior": "Any change to a rule in rules.toml, including lan, is reconciled to the helper.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/app.rs",
+        "line": 82,
+        "scope": "sync_rules",
+        "description": "reconciles file rules to the helper"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/enforce/mod.rs",
+        "line": 136,
+        "scope": "RuleSet::reply",
+        "description": "silenced entries carry id and until only"
+      },
+      {
+        "kind": "sink",
+        "file": "src/app.rs",
+        "line": 86,
+        "scope": "sync_rules",
+        "description": "same id+until counts as held; lan never compared"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/helper.rs",
+        "line": 149,
+        "description": "RulesReply.silenced: Vec<(ServiceId, Option<Millis>)>"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "user_interaction",
+        "description": "The user edits the lan flag of an existing rule in rules.toml."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "The local user editing rules.toml.",
+      "payloads": [
+        "flip lan on an existing silence in rules.toml"
+      ],
+      "instructions": [
+        "Trace sync_rules' comparison against the RulesReply shape."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): lan is absent from the reply on both helpers, so the comparison cannot differ. Not executed."
+    },
+    "remediation": {
+      "strategy": "Carry lan in RulesReply (and the Shield wire) and compare it in sync_rules."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Needs a manual lan edit of an existing rule."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "LAN traffic is blocked or allowed contrary to the file until restart or re-add."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Deterministic from source."
+    }
+  },
+  {
+    "verdict": "confirmed",
     "fingerprint": "cli.rs/fixture-mode-actions-write-real-state",
     "title": "--fixture replay mode lets fixture-controlled service identities write the real trust.toml and push machine-wide enforcement",
     "description": "--fixture (src/cli.rs:24-27, documented for demos and bug reports) replaces only the collector (src/cli.rs:238-239; FixtureCollector::load deserializes frames verbatim, src/collector/mod.rs:101), and the only fixture checks in the whole source are observation reads \u2014 statefile skip, pacing, history, status (src/cli.rs:227,243,248,257,265,279,525; src/tui/mod.rs:909,923). No command or TUI action gates on fixture mode. App::load still connects to the real helper and pushes the real rules.toml even under --fixture (src/app.rs:167-187: try_connect at :172, sync_rules at :183-185), and uses real config/state paths (src/paths.rs:24-33). Fixture frames carry attacker-chosen service_hint ids consumed as ServiceIds when they parse (src/engine/grouping.rs:32; ServiceId::parse accepts any of the 7 schemes, src/model.rs:35,61-79). Attack chain: an attacker sends a victim a fixture file (the documented bug-report workflow); the victim replays it and trusts a service shown in it \u2014 `farfield --fixture f.jsonl trust <name>` (src/cli.rs:180-194: pick() resolves the query against fixture-derived services, src/cli.rs:391-395, with no check that the service exists on the real machine) or TUI `t` (src/tui/mod.rs:669-690) \u2014 and App::trust persists the fixture-chosen id/name/fingerprint to the real trust.toml (src/app.rs:321-328; no helper needed). A trust entry with no fingerprint keeps TrustState::Trusted \u2014 the suspend branches require a Some entry fingerprint (src/engine/mod.rs:676-692) \u2014 so the entry suppresses D5/N1/N2/N3 for any real service with that id (src/engine/rules.rs:69,83,96); D1-D4 and D6 still apply. With a live helper, `--fixture ... silence <name>` instead pushes the fixture-chosen id machine-wide (src/app.rs:369-383). Contrast: --demo isolates into a fresh 0700 mkdtemp removed on exit (src/tui/mod.rs:901-907), while --fixture uses real paths; the TUI header shows the normal live line in fixture mode and the 'fixture (N frames)' marker appears only on the transient first-sample line (src/tui/view.rs:345-352, :1179).",
@@ -217,7 +647,7 @@
         "a one-frame fixture JSONL whose process record carries service_hint 'path:/tmp/evil' (any known scheme) with a matching name and no fingerprint field"
       ],
       "instructions": [
-        "Sandboxed, offline, owner-observed: point FARFIELD_CONFIG_DIR at a temp root (src/paths.rs:29-31) so nothing real is touched",
+        "Sandboxed, offline, owner-observed: point FARFIELD_CONFIG_DIR at a temp root (src/paths.rs:28) so nothing real is touched",
         "Write a one-frame fixture JSONL with service_hint 'path:/tmp/evil' and a name",
         "Run `farfield --fixture f.jsonl trust <name>` and assert the temp trust.toml gains that ServiceId with the fixture's name and (no) fingerprint",
         "Enforcement variant (owner-observed, isolated machine): run a fake helper socket using the src/app.rs:615-647 pattern at FARFIELDD_SOCKET and run `farfield --fixture f.jsonl silence <name>`; observe the Silence op carrying the fixture-chosen id"
@@ -251,9 +681,81 @@
   },
   {
     "verdict": "confirmed",
+    "fingerprint": "cli.rs/rules-watch-only-presented-enforced",
+    "title": "A watch-only farfieldd is presented as enforcing in `farfield rules` and the TUI rules view",
+    "description": "A watch-only farfieldd (the packaged default unit, without --ebpf) advertises only Attribution but still answers Op::Rules with an empty set (src/daemon.rs:226). cli::rules (src/cli.rs:432-466) treats any successful reply as enforced: it prints file rules with \u2715 and suppresses the 'not enforced' caveat, which fires only when the reply is None. The TUI rules view keys 'enforced' on helper presence (src/tui/view.rs:945). Neither checks can(&Cap::Silence).",
+    "root_cause": "Rules views equate 'a helper answered' with 'rules are enforced' instead of checking the advertised capabilities.",
+    "intended_behavior": "Rules are shown as enforced only when the connected helper advertises the silence/block capabilities.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/cli.rs",
+        "line": 432,
+        "scope": "cli::rules",
+        "description": "`farfield rules`"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/daemon.rs",
+        "line": 226,
+        "scope": "Daemon op dispatch",
+        "description": "Op::Rules is answered even with no enforcer"
+      },
+      {
+        "kind": "sink",
+        "file": "src/cli.rs",
+        "line": 460,
+        "scope": "cli::rules",
+        "description": "the 'not enforced' caveat runs only when enforced is None"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/tui/view.rs",
+        "line": 945,
+        "description": "TUI: let enforced = tui.app.helper.is_some()"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "system_configuration",
+        "description": "Linux with the packaged watch-only farfieldd and rules present in rules.toml."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "The local user reading the rules view.",
+      "payloads": [
+        "rules.toml with a silence; watch-only farfieldd running"
+      ],
+      "instructions": [
+        "Trace cli::rules with a Some(RulesReply) from a daemon without an enforcer."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): Op::Rules is answered unconditionally and cli::rules prints \u2715 rows with no caveat. Not executed."
+    },
+    "remediation": {
+      "strategy": "Treat rules as enforced only when the helper advertises Cap::Silence / Cap::BlockDest; otherwise print the existing caveat."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "This is the default Linux install."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "The user believes silences are in force while nothing is enforced."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Deterministic from source."
+    }
+  },
+  {
+    "verdict": "confirmed",
     "fingerprint": "collector-events-delegation-pid-recount",
     "title": "Delegated-flow pid re-attribution re-counts cumulative bytes in the engine's per-socket deltas",
-    "description": "With a Shield that streams events, app.collector() wraps the macOS collector in EventMerger whenever the helper offers Cap::Events at Depth::Full (src/app.rs:225-228). For a delegated flow (e.g. nsurlsessiond downloading for an app), when the Shield flow event reaches the merger at least one sample after the sampler first saw the socket, merge() rewrites the sampled socket's pid from the daemon to the Shield-claimed originating app (src/collector/events.rs:208, Tracked::owner at :64-67). The engine's per-socket delta accounting keys FlowKey on pid (src/engine/mod.rs:186-192, key built at :404) and carries counters across samples (src/engine/mod.rs:216, :629; first-sample guard :328): the changed pid is a key miss, so prev.counters.get returns None and the socket's full cumulative byte counter is counted as new traffic (src/engine/mod.rs:411, `None => (cin, cout)`) while is_new re-increments new_conns (:406, :433, :440). The daemon-side delta already recorded at the pre-rewrite sample is retained in that service's lifetime totals (src/engine/mod.rs:537-538), so the flow's cumulative bytes are counted once under the old pid and again in full under the new pid, and the connection is counted twice. The module's own invariant is violated: dedup exists 'so the engine's per-socket deltas stay correct ... nothing is counted twice' (src/collector/events.rs:12-15), and apply() explicitly contemplates 'a late or reordered event' (src/collector/events.rs:138-140) \u2014 the counter-growth guard has no accounting migration for the pid rewrite. The same-sample case (event arrives with or before the socket's first sample) is handled correctly \u2014 the rewrite lands before the engine ever sees the daemon pid, and the existing test delegated_flow_is_credited_to_the_app (src/collector/events.rs:374-382) demonstrates that path; no test drives the event arriving one sample late. This is deterministic in-repo logic: every link (rewrite, pid-keyed FlowKey, key-miss full-cumulative delta, is_new, lifetime accumulation) is source-verified, and no runtime/platform/deployment fact is decisive.",
+    "description": "With a Shield that streams events, app.collector() wraps the macOS collector in EventMerger whenever the helper offers Cap::Events at Depth::Full (src/app.rs:225-228). For a delegated flow (e.g. nsurlsessiond downloading for an app), when the Shield flow event reaches the merger at least one sample after the sampler first saw the socket, merge() rewrites the sampled socket's pid from the daemon to the Shield-claimed originating app (src/collector/events.rs:208, Tracked::owner at :64-67). The engine's per-socket delta accounting keys FlowKey on pid (src/engine/mod.rs:186-192, key built at :404) and carries counters across samples (src/engine/mod.rs:216, :629; first-sample guard :328): the changed pid is a key miss, so prev.counters.get returns None and the socket's full cumulative byte counter is counted as new traffic (src/engine/mod.rs:411, `None => (cin, cout)`) while is_new re-increments new_conns (:406, :433, :440). The daemon-side delta already recorded at the pre-rewrite sample is retained in that service's lifetime totals (src/engine/mod.rs:537-538), so the flow's cumulative bytes are counted once under the old pid and again in full under the new pid, and the connection is counted twice. The module's own invariant is violated: dedup exists 'so the engine's per-socket deltas stay correct ... nothing is counted twice' (src/collector/events.rs:12-15), and apply() explicitly contemplates 'a late or reordered event' (src/collector/events.rs:154) \u2014 the counter-growth guard has no accounting migration for the pid rewrite. The same-sample case (event arrives with or before the socket's first sample) is handled correctly \u2014 the rewrite lands before the engine ever sees the daemon pid, and the existing test delegated_flow_is_credited_to_the_app (src/collector/events.rs:374-382) demonstrates that path; no test drives the event arriving one sample late. This is deterministic in-repo logic: every link (rewrite, pid-keyed FlowKey, key-miss full-cumulative delta, is_new, lifetime accumulation) is source-verified, and no runtime/platform/deployment fact is decisive.",
     "root_cause": "The merger's delegation pid rewrite has no accounting migration: nothing moves the socket's previously counted delta from the old pid key, and the engine treats any pid change as a brand-new flow (FlowKey includes pid; key miss counts the full cumulative counter). A delegation event that arrives after the socket was already sampled therefore causes the flow's cumulative bytes to be counted once under the old pid and again in full under the new pid.",
     "intended_behavior": "The module-stated invariant (src/collector/events.rs:9-15): merging keeps the engine's per-socket deltas correct and 'nothing is counted twice'; delegated traffic is credited to the originating app without duplicating the kernel's cumulative counters.",
     "trace": [
@@ -295,12 +797,12 @@
       {
         "file": "src/collector/events.rs",
         "line": 208,
-        "description": "merge() rewrites a sampled socket's pid to t.owner() when a delegated flow event matches a non-synthetic tracked flow (:199-208); apply() explicitly handles 'late or reordered' events for counters (:138-140) but the rewrite carries no accounting migration"
+        "description": "merge() rewrites a sampled socket's pid to t.owner() when a delegated flow event matches a non-synthetic tracked flow (:199-208); apply() explicitly handles 'late or reordered' events for counters (:154) but the rewrite carries no accounting migration"
       },
       {
         "file": "src/collector/events.rs",
         "line": 374,
-        "description": "Existing test delegated_flow_is_credited_to_the_app (:374-382) demonstrates the rewrite with the event fed before the first sample (kernel counters kept, no duplicate); no test covers the event arriving one sample late \u2014 short_lived (:356), exited_process (:385), synthetic_flows_stay_synthetic (:393) and counters_never_go_backwards (:415) all take other paths"
+        "description": "Existing test delegated_flow_is_credited_to_the_app (:374-382) demonstrates the rewrite with the event fed before the first sample (kernel counters kept, no duplicate); no test covers the event arriving one sample late \u2014 short_lived (:357), exited_process (:385), synthetic_flows_stay_synthetic (:395) and counters_never_go_backwards (:432) all take other paths"
       },
       {
         "file": "src/engine/mod.rs",
@@ -320,7 +822,7 @@
       {
         "file": "src/collector/events.rs",
         "line": 41,
-        "description": "Source::Live reconnects a dropped subscription at most every 10 s (RECONNECT) \u2014 a reconnect burst or delivery lag is a concrete route to an event arriving after the socket was already sampled; apply()'s 'late or reordered event' comment (:138-140) shows late events are an expected input"
+        "description": "Source::Live reconnects a dropped subscription at most every 10 s (RECONNECT) \u2014 a reconnect burst or delivery lag is a concrete route to an event arriving after the socket was already sampled; apply()'s 'late or reordered event' comment (:154) shows late events are an expected input"
       }
     ],
     "conditions": [
@@ -361,7 +863,7 @@
     "severity": {
       "likelihood": {
         "score": "low",
-        "reason": "Requires the Shield flow event to reach the merger at least one sample after the socket's first sample; the Shield sees flows as they open (src/collector/events.rs:9-11) so the same-sample case dominates and is handled, but delivery lag and subscription reconnect bursts (src/collector/events.rs:41, RECONNECT 10 s) produce late events, and apply() explicitly contemplates them (:138-140)."
+        "reason": "Requires the Shield flow event to reach the merger at least one sample after the socket's first sample; the Shield sees flows as they open (src/collector/events.rs:9-11) so the same-sample case dominates and is handled, but delivery lag and subscription reconnect bursts (src/collector/events.rs:41, RECONNECT 10 s) produce late events, and apply() explicitly contemplates them (:154)."
       },
       "impact": {
         "score": "low",
@@ -378,7 +880,7 @@
     "verdict": "needs_validation",
     "fingerprint": "collector-linux-blocked-service-id-unvalidated",
     "title": "farfieldd blocked-attempt service ids bypass ServiceId validation and the snapshot sanitize backstop; raw ids reach the TUI detail view, `list --all` output (process-less rows), and the resolve error",
-    "description": "On Linux, when the user has at least one blocked destination, any local process whose executable path or comm contains control/bidi/invisible bytes (Linux filenames allow any byte except NUL and '/') that is refused by the eBPF guard gets an AttemptRecord attributed to a ServiceId built from raw /proc facts: the deny path writes the record (src/collector/ebpf.rs:528-551), LinuxEnforcer::attempts attributes it via the enforcer's known map or read_proc \u2014 root reads /proc/<pid>/exe and stat comm verbatim (src/enforce/linux.rs:144-159, :527-538) \u2014 then plan::service_of (src/enforce/plan.rs:231-240) returns grouping::group(&rec, false).id, which cleans only display_name (src/engine/grouping.rs:21) while exe_id keeps the raw path (src/engine/grouping.rs:124-131). Nothing on the producer side validates the resulting id, and Daemon::snapshot ships it unvalidated (src/daemon.rs:311) \u2014 unlike the sibling macOS event path, which drops attempts whose service fails ServiceId::parse (src/collector/events.rs:162; Flow events at :135), and Request::validate, which parses ids on every rule request (src/helper.rs:94,102). The designated client backstop (Snapshot::is_clean/sanitize, src/snapshot.rs:167-220) omits blocked[].service from its field list (contrast service_hint, validated at :178/:214), so a tainted id survives to the engine. Verified rendering surfaces: (a) a process-less blocked service (the blocked binary exited before the daemon's process enumeration) gets display_name = raw id.value() via the engine fallback (src/engine/mod.rs:499) and is visible via last_far_activity (src/engine/mod.rs:541) \u2014 `farfield list --all` prints it raw (src/cli.rs:338 bypasses the default filter; format::truncate, src/format.rs:180-191, strips nothing); (b) the TUI detail view renders the raw ServiceId (src/tui/view.rs:736) \u2014 ratatui passthrough unsettled; (c) the resolve ambiguity error prints raw ids to stderr (src/cli.rs:386). Corrected versus the hunter's claim: default `farfield list`/`status` do NOT print raw bytes \u2014 for a process-backed blocked service the display name goes through grouping::group's clean_name (src/engine/grouping.rs:21, unsafe characters replaced with '?'), and a process-less blocked service fires no rule on its own (attempts alone do not feed N1 \u2014 src/engine/rules.rs:78-83; D3 requires Unsigned/Invalid identity \u2014 :59-60; N3 requires AdHoc \u2014 :96; a process-less service has identity Unknown), so it is filtered out of the default list (src/cli.rs:338) and status shows no reason (src/cli.rs:330).",
+    "description": "On Linux, when the user has at least one blocked destination, any local process whose executable path or comm contains control/bidi/invisible bytes (Linux filenames allow any byte except NUL and '/') that is refused by the eBPF guard gets an AttemptRecord attributed to a ServiceId built from raw /proc facts: the deny path writes the record (src/collector/ebpf.rs:528-551), LinuxEnforcer::attempts attributes it via the enforcer's known map or read_proc \u2014 root reads /proc/<pid>/exe and stat comm verbatim (src/enforce/linux.rs:144-158, :527-538) \u2014 then plan::service_of (src/enforce/plan.rs:231-240) returns grouping::group(&rec, false).id, which cleans only display_name (src/engine/grouping.rs:21) while exe_id keeps the raw path (src/engine/grouping.rs:124-131). Nothing on the producer side validates the resulting id, and Daemon::snapshot ships it unvalidated (src/daemon.rs:311) \u2014 unlike the sibling macOS event path, which drops attempts whose service fails ServiceId::parse (src/collector/events.rs:162; Flow events at :135), and Request::validate, which parses ids on every rule request (src/helper.rs:94,102). The designated client backstop (Snapshot::is_clean/sanitize, src/snapshot.rs:167-220) omits blocked[].service from its field list (contrast service_hint, validated at :178/:214), so a tainted id survives to the engine. Verified rendering surfaces: (a) a process-less blocked service (the blocked binary exited before the daemon's process enumeration) gets display_name = raw id.value() via the engine fallback (src/engine/mod.rs:499) and is visible via last_far_activity (src/engine/mod.rs:541) \u2014 `farfield list --all` prints it raw (src/cli.rs:339 bypasses the default filter; format::truncate, src/format.rs:180-191, strips nothing); (b) the TUI detail view renders the raw ServiceId (src/tui/view.rs:736) \u2014 ratatui passthrough unsettled; (c) the resolve ambiguity error prints raw ids to stderr (src/cli.rs:386). Corrected versus the hunter's claim: default `farfield list`/`status` do NOT print raw bytes \u2014 for a process-backed blocked service the display name goes through grouping::group's clean_name (src/engine/grouping.rs:21, unsafe characters replaced with '?'), and a process-less blocked service fires no rule on its own (attempts alone do not feed N1 \u2014 src/engine/rules.rs:83-90; D3 requires Unsigned/Invalid identity \u2014 :59-60; N3 requires AdHoc \u2014 :96; a process-less service has identity Unknown), so it is filtered out of the default list (src/cli.rs:339) and status shows no reason (src/cli.rs:330).",
     "claimed_root_cause": "The service-id validity rule (ServiceId::parse, src/model.rs:61-79, rejecting control/invisible/bidi characters) is applied on the request path (src/helper.rs:94,102) and the macOS event path (src/collector/events.rs:135,162) but not on the Linux farfieldd blocked-attempt path (LinuxEnforcer::attempts -> plan::service_of -> grouping::group), and the designated client backstop (Snapshot::is_clean/sanitize) omits blocked[].service from its field list \u2014 so ids built from raw /proc facts (which may carry control bytes) ship in SnapshotReply unvalidated and uncleaned.",
     "trace": [
       {
@@ -428,7 +930,7 @@
         "file": "src/tui/view.rs",
         "line": 736,
         "scope": "TUI detail view identity row",
-        "description": "The raw ServiceId is rendered via s.id.as_str() (:736) and the raw display_name in list rows (:573); whether ratatui 0.29/crossterm 0.28 pass control characters through is library/runtime behavior, but the `farfield list --all` println! surface (src/cli.rs:338,352-360; format::truncate strips nothing, src/format.rs:180) and the resolve ambiguity error (src/cli.rs:386, stderr) do not depend on it"
+        "description": "The raw ServiceId is rendered via s.id.as_str() (:736) and the raw display_name in list rows (:573); whether ratatui 0.29/crossterm 0.28 pass control characters through is library/runtime behavior, but the `farfield list --all` println! surface (src/cli.rs:339,355-363; format::truncate strips nothing, src/format.rs:180) and the resolve ambiguity error (src/cli.rs:386, stderr) do not depend on it"
       }
     ],
     "evidence": [
@@ -465,18 +967,19 @@
       {
         "file": "src/engine/rules.rs",
         "line": 36,
-        "description": "Corrected sink analysis: attempts_blocked counts toward reaches_far (:36), but a process-less blocked service fires no rule \u2014 N1 needs window bytes/new_conns (:78-83), D3 needs Unsigned/Invalid identity (:59-60), N3 needs AdHoc (:96), and a process-less service has identity Unknown \u2014 so default `farfield list` filters it out (src/cli.rs:338) and `status` shows no reason (src/cli.rs:330)"
+        "description": "Corrected sink analysis: attempts_blocked counts toward reaches_far (:36), but a process-less blocked service fires no rule \u2014 N1 needs window bytes/new_conns (:83-90), D3 needs Unsigned/Invalid identity (:59-60), N3 needs AdHoc (:96), and a process-less service has identity Unknown \u2014 so default `farfield list` filters it out (src/cli.rs:339) and `status` shows no reason (src/cli.rs:330)"
       },
       {
         "file": "src/format.rs",
         "line": 180,
-        "description": "truncate() clips by char count only and strips no control characters, so the `list --all` println! surface (src/cli.rs:352-360) passes raw bytes through"
+        "description": "truncate() clips by char count only and strips no control characters, so the `list --all` println! surface (src/cli.rs:355-363) passes raw bytes through"
       }
     ],
     "blockers": [
       "Whether ratatui 0.29/crossterm 0.28 pass control characters through on the TUI path (src/tui/view.rs:573,736) is dependency behavior not settled from repo source; the TUI detail view is the primary raw-id surface for a running (process-backed) blocked service.",
       "The eBPF producer runs only on Linux >=5.7 with cgroup v2 and CAP_BPF (src/bin/farfieldd.rs:65-68); this audit host is macOS arm64, so no end-to-end producer observation is possible here \u2014 the producer chain is verified from source but its end-to-end rendering was not observed.",
-      "Source-first run: no fixture replay or harness was permitted, so the source-determined CLI surfaces (`farfield list --all` for a process-less blocked service; the resolve ambiguity error at src/cli.rs:386) were not observed. The hunter's original claim \u2014 raw control bytes printed by default `farfield list`/`status` \u2014 is source-refuted: process-backed names are cleaned (src/engine/grouping.rs:21) and process-less services fire no rule (src/engine/rules.rs:59-60,78-83,96) so they are filtered out of the default list (src/cli.rs:338)."
+      "Source-first run: no fixture replay or harness was permitted, so the source-determined CLI surfaces (`farfield list --all` for a process-less blocked service; the resolve ambiguity error at src/cli.rs:386) were not observed. The hunter's original claim \u2014 raw control bytes printed by default `farfield list`/`status` \u2014 is source-refuted: process-backed names are cleaned (src/engine/grouping.rs:21) and process-less services fire no rule (src/engine/rules.rs:59-60,83-90,96) so they are filtered out of the default list (src/cli.rs:339).",
+      "Post-verification: the sink half is settled by execution (X3, AUDIT-VERIFICATION.md): a fixture blocked service id carrying ESC[31m reaches `farfield list --all` stdout raw; that sink is covered by the confirmed src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity record. Only the Linux eBPF producer remains unexecuted."
     ],
     "validation_plan": {
       "local": "Owner-local, non-destructive: (1) unit assertion that Snapshot::is_clean returns false for a snapshot whose only unsafe field is blocked[0].service and that sanitize() leaves it untouched (currently true \u2014 the gap); (2) replay a one-frame --fixture JSONL whose blocked[0].service is \"path:/tmp/\\u001b[31mx\" (escaped form in the file, no processes) with FARFIELD_CONFIG_DIR pointed at a temp root, run `farfield list --all --fixture f.jsonl` and capture stdout (e.g. `| cat -v`) \u2014 source predicts raw ESC bytes appear because the engine fallback (src/engine/mod.rs:499) yields the raw display_name and format::truncate strips nothing; also run the TUI with pty capture for the ratatui surface; (3) producer side on a Linux host with cgroup v2: farfieldd --ebpf with one block destination, run a binary whose path contains ESC bytes (and a prctl-ESC comm variant) from a session scope, connect to the blocked CIDR, then let it exit before the next daemon sample to exercise the process-less path; observe the snapshot line, `farfield list --all` stdout, and the TUI detail view.",
@@ -568,11 +1071,364 @@
     "blockers": [
       "Source-first run: no signing experiment, harness, or TUI/pty observation was permitted.",
       "Platform fact not settled from source: whether codesign --identifier acceptance and the kernel's csops CS_OPS_IDENTITY output preserve control characters in the signing identifier \u2014 decisive for whether an attacker-chosen ident can actually carry ESC bytes.",
-      "Whether ratatui 0.29/crossterm 0.28 pass control characters through on the TUI path is library/runtime behavior not settled from repo source; unlike the blocked-attempt candidate, no source-determined CLI println surface prints identity strings."
+      "Whether ratatui 0.29/crossterm 0.28 pass control characters through on the TUI path is library/runtime behavior not settled from repo source; unlike the blocked-attempt candidate, no source-determined CLI println surface prints identity strings.",
+      "Post-verification: split by execution (AUDIT-VERIFICATION.md): the CLI `list` identity-derived name emits raw ESC (X4), while the TUI detail sink is refuted as framed because the renderer strips ESC and only literal '[8m' text remains (X5). Whether csops/codesign preserve control bytes in a real signing identifier remains unexecuted."
     ],
     "validation_plan": {
       "local": "Owner-local on macOS, non-destructive: (1) ad-hoc sign a small test binary with a control-byte identifier (codesign -s - --identifier with an ESC byte in a temp dir) and observe what libproc::cs_identity returns via the existing libproc.rs test harness \u2014 settles the platform fact; (2) unit assertion: a Snapshot whose only unsafe field is processes[0].identity makes is_clean() currently return true (the gap) \u2014 settles the backstop omission; (3) run farfield at Full depth in a pty and open the service detail view for that process \u2014 observe whether the 'identity' row (src/tui/view.rs:736) / describe line (:739) shows raw escapes.",
       "deployment": "None beyond a normal macOS host with the unprivileged CLI; no Shield/approval facts required for the local-collector path."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "collector/events.rs/socket-match-many-to-one",
+    "title": "EventMerger can match several Shield flows to the same sampled socket",
+    "description": "The per-flow match in src/collector/events.rs:195-209 never records which sampled sockets were already claimed. Two Shield flows to the same remote with local == None (realistic for .name endpoints, FilterDataProvider.swift:266-271) both claim the first matching socket, and the pid rewrite is last-writer-wins in HashMap order.",
+    "claimed_root_cause": "Socket matching has no one-to-one bookkeeping.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/collector/events.rs",
+        "line": 195,
+        "scope": "EventMerger::apply",
+        "description": "iterates flows"
+      },
+      {
+        "kind": "sink",
+        "file": "src/collector/events.rs",
+        "line": 208,
+        "scope": "EventMerger::apply",
+        "description": "snap.sockets[i].pid = t.owner(); i may be claimed by several flows"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/collector/events.rs",
+        "line": 202,
+        "description": "local == None matches any local endpoint"
+      }
+    ],
+    "blockers": [
+      "How often NetworkExtension reports flows without a local endpoint to the same remote at once is platform behaviour not settled here."
+    ],
+    "validation_plan": {
+      "local": "Unit test with two Flow events (same remote, local None, different pids) against one sampled socket; assert which pid wins across HashMap seeds.",
+      "deployment": "Observe on a macOS host with the Shield how often flows arrive with no local endpoint."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "collector/known-cache-no-execve-invalidation",
+    "title": "(pid, start) identity caches never invalidate on execve: an exec'd payload inherits the previous image's service, identity and fingerprint",
+    "description": "MacCollector::known (src/collector/macos/mod.rs:122-153) returns the cached Known on a (pid, start) hit without re-reading the executable or code identity; the Linux collector's known (src/collector/linux.rs:316-327) does the same and refreshes the fingerprint from the stale cached exe. execve replaces image, signature and bundle but not pid or start time (start retention verified empirically on macOS; Linux stat field 22). check_replaced (src/collector/macos/mod.rs:212-235) only re-checks the cached old path. A signed or trusted program sampled once can exec an unsigned payload (e.g. a shell `exec ./payload`) and keep the old service, identity and fingerprint for life: D3 suppressed, trust persists, grouping and AI classification describe the wrong binary. Distinct from every pid-reuse finding (new start time).",
+    "root_cause": "Identity caches are keyed on (pid, start) only; an exec in place changes the image without changing the key.",
+    "intended_behavior": "A process's identity, fingerprint and grouping always describe its current image; an exec in place is detected and the cache entry rebuilt.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/collector/macos/mod.rs",
+        "line": 122,
+        "scope": "MacCollector::known",
+        "description": "cache lookup by (pid, start)"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/collector/macos/mod.rs",
+        "line": 124,
+        "scope": "MacCollector::known",
+        "description": "returns the cached clone without re-reading exe/identity"
+      },
+      {
+        "kind": "sink",
+        "file": "src/collector/macos/mod.rs",
+        "line": 150,
+        "scope": "MacCollector::known",
+        "description": "the stale Known (exe, identity, fingerprint, group) feeds grouping and rules for the life of the pid"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/collector/linux.rs",
+        "line": 317,
+        "description": "Linux known() also returns the cached entry on a (pid, start) hit; the fingerprint refresh uses the cached k.exe"
+      },
+      {
+        "file": "src/collector/macos/mod.rs",
+        "line": 219,
+        "description": "check_replaced inspects only the cached exe path, so an exec to a different path is not detected"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "data_state",
+        "description": "The process is sampled once before it execs, i.e. it has run for at least one sample interval."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Local code running inside, or launched as, a trusted/signed process that execs an unsigned payload in place.",
+      "payloads": [
+        "signed process sampled once, then `exec ./unsigned-payload` in the same pid"
+      ],
+      "instructions": [
+        "Trace the cache-hit paths in both collectors and the D2 replaced check against an exec in place."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): both known() implementations return the cached entry on (pid, start) hit (macos/mod.rs:123-124, linux.rs:317-327); check_replaced re-stats only the cached old path. Not executed."
+    },
+    "remediation": {
+      "strategy": "Re-read the exe link (and on macOS the cdhash) on every sample for known pids and rebuild the cache entry when it changes."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "An exec in place is ordinary shell behaviour and needs no privilege."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "The unsigned payload inherits the trusted identity: D3 is suppressed and trust/grouping/AI classification describe the wrong binary for the life of the pid."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Deterministic cache logic on both platforms; exec start-time retention verified."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "collector/linux.rs/udp-carrier-flip-recount",
+    "title": "Linux UDP carrier flips and close rows re-key flows, recounting cumulative bytes and connections",
+    "description": "The Linux collector picks a UDP socket's carrier per sample (connected peer, else the first global peer, else the first; src/collector/linux.rs:450). Close rows are keyed by short_flow_key (:550-560) while open rows use the inode key. When the key changes, the engine misses the previous entry (src/engine/mod.rs:404-441) and counts the full cumulative counters and new_conns again. Ordinary trigger: a reused DNS socket talking to a LAN resolver first and a public one later.",
+    "root_cause": "Flow identity for UDP sockets depends on a per-sample carrier choice and differs between open and close rows.",
+    "intended_behavior": "A socket keeps one engine key for its lifetime, so cumulative counters are counted once.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/collector/linux.rs",
+        "line": 450,
+        "scope": "LinuxCollector sample",
+        "description": "carrier recomputed per sample"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/collector/linux.rs",
+        "line": 559,
+        "scope": "close rows",
+        "description": "key: short_flow_key(cookie) instead of the open row's key"
+      },
+      {
+        "kind": "sink",
+        "file": "src/engine/mod.rs",
+        "line": 404,
+        "scope": "engine::evaluate",
+        "description": "key miss counts the full cumulative counters and a new connection"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/collector/linux.rs",
+        "line": 540,
+        "description": "close-row carrier is the first global peer, else index 0"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "data_state",
+        "description": "A UDP socket talks to several peers across samples, or closes."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Any local process using UDP to several peers.",
+      "payloads": [
+        "reused UDP socket: LAN resolver, then a public resolver"
+      ],
+      "instructions": [
+        "Trace the key used for the same socket across samples and at close."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): carrier and key change between samples and at close; the engine treats each as new. Not executed (eBPF only)."
+    },
+    "remediation": {
+      "strategy": "Key UDP sockets by inode/cookie only and keep the carrier stable once chosen."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "Common UDP behaviour."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "Over-counted bytes and connections can push N1/D5 thresholds; display and alert accuracy only."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "medium",
+      "reason": "Source-verified; Linux eBPF runtime not executed."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "collector/nettop.rs/comma-name-row-drop",
+    "title": "A comma in a process name makes that process invisible to the macOS sampling collector",
+    "description": "nettop -x prints a comma-bearing, ~16-char-truncated process name unquoted. collector::nettop::parse_sample (src/collector/nettop.rs:63) splits on commas, fails to parse that row and drops it together with its flow rows. A process whose executable name contains a comma hides its traffic from the sampling collector (watch-only mode; the Shield event path still synthesizes flows). Variant of the rejected src/collector/nettop.rs:parse_sample-structural-trust-of-names lead.",
+    "root_cause": "CSV parsing of nettop output assumes process names contain no commas.",
+    "intended_behavior": "Every process with network activity appears in the sample, whatever its name.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/collector/nettop.rs",
+        "line": 63,
+        "scope": "parse_sample",
+        "description": "parses nettop -x CSV"
+      },
+      {
+        "kind": "sink",
+        "file": "src/collector/nettop.rs",
+        "line": 155,
+        "scope": "parse_process",
+        "description": "a comma-split name no longer parses; the row and its flows are dropped"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/collector/nettop.rs",
+        "line": 3,
+        "description": "the module notes nettop's output format is undocumented"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "system_configuration",
+        "description": "macOS watch-only mode (no Shield event stream)."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "A local unprivileged process that renames its executable to include a comma.",
+      "payloads": [
+        "executable named 'weird,name with spaces'"
+      ],
+      "instructions": [
+        "Run the renamed binary with network traffic, capture real `nettop -x` output, feed it to parse_sample."
+      ],
+      "observed_result": "Executed (X13, AUDIT-VERIFICATION.md): nettop printed `weird,name with.86022,,0,0,`; parse_sample dropped the row and its flows. No misattribution occurred."
+    },
+    "remediation": {
+      "strategy": "Parse the process column from the known field count (rsplit from the right) so commas in names survive, or count unparseable rows as a warning."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "Renaming a binary needs no privilege."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "Evasion of the sampling monitor in watch-only mode; the Shield path still sees flows."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Executed against real nettop."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "daemon.rs/bind-chmod-by-path",
+    "title": "farfieldd bind() applies chown/chmod by path after binding",
+    "description": "After UnixListener::bind, src/daemon.rs:442-449 sets group and mode through the path, which follows symlinks. With a custom --socket in an attacker-writable directory, a path swapped between bind and chmod could get an arbitrary file chowned to the farfield group and set to 0660. The packaged /run/farfield is root-owned.",
+    "claimed_root_cause": "Ownership and mode are applied by path instead of on the bound descriptor.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/daemon.rs",
+        "line": 420,
+        "scope": "bind",
+        "description": "binds the socket path"
+      },
+      {
+        "kind": "sink",
+        "file": "src/daemon.rs",
+        "line": 449,
+        "scope": "bind",
+        "description": "set_permissions(path, 0660) follows the path"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/daemon.rs",
+        "line": 445,
+        "description": "libc::chown by path"
+      }
+    ],
+    "blockers": [
+      "Only reachable with a non-default --socket in an attacker-writable directory; whether any deployment does that is unknown."
+    ],
+    "validation_plan": {
+      "local": "Race harness: bind in a temp dir writable by a second user and swap the path for a symlink between bind and chmod."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "doctor.rs/self-check-far-only-scope",
+    "title": "doctor P1 self-check counts only far-field sockets, so LAN, listener and unconnected sockets pass",
+    "description": "doctor's self-check (src/doctor.rs:76-80) filters farfield's own sockets and sets `ok: far == 0`, counting only sockets whose remote classifies as Far. LAN connections, listeners and unconnected sockets of farfield itself pass the gate; the CI doctor step, the Homebrew test (`\"far\": 0`) and the farfieldd integration script assert only that count. The deep run's ledger noted the classification as sound and did not record this scope gap (its confirmed doctor record is a different, vacuous-pass defect). Reported in AUDIT.md M14.",
+    "root_cause": "The P1 privacy self-check asserts only the absence of far-field connections, not the absence of any network activity by farfield itself.",
+    "intended_behavior": "farfield's own self-check fails on any socket farfield opens that P1 forbids, not only on far-field ones.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/doctor.rs",
+        "line": 77,
+        "scope": "doctor::run self-check",
+        "description": "collects farfield's own sockets from one sample"
+      },
+      {
+        "kind": "sink",
+        "file": "src/doctor.rs",
+        "line": 80,
+        "scope": "SelfCheck",
+        "description": "ok: far == 0; LAN/listener/unconnected sockets never fail the check"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/doctor.rs",
+        "line": 78,
+        "description": "far counts only sockets whose remote classifies as Zone::Far"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "data_state",
+        "description": "farfield opens a non-far socket (LAN, listener) through a regression or dependency."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "A regression or dependency inside farfield that opens a LAN connection or listener.",
+      "payloads": [
+        "farfield's own socket to a LAN address"
+      ],
+      "instructions": [
+        "Read doctor::run's self-check computation and the CI/Homebrew assertions that consume it."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): `ok: far == 0` at src/doctor.rs:80 is the only condition; all three gates assert only `far`. No live violation exists in the current tree."
+    },
+    "remediation": {
+      "strategy": "Fail the self-check on any socket owned by farfield (or on any non-loopback one), and assert that count in CI and the Homebrew test."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Requires a regression that opens a non-far socket."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "False assurance from the privacy self-check and its CI gates; no current violation."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Single-line condition read at source."
     }
   },
   {
@@ -667,6 +1523,78 @@
     "confidence": {
       "score": "high",
       "reason": "vacuous-pass logic and degraded-sample path both source-deterministic at cited lines; AUDIT.md L-C3/M5 document nettop failure as a real scenario; warnings-discard verified by reading doctor::run end to end"
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "enforce/linux.rs/scan-procs-start-skip-exec",
+    "title": "Non-full process scans skip known pids by start time, missing exec and cgroup moves for up to 10 s",
+    "description": "scan_procs (src/enforce/linux.rs:264-284) skips read_proc when a pid's start ticks match the cached entry. exec and cgroup migration do not change start time, so a known pid that execs into a silenced-by-path program keeps its stale identity until the 10 s RESCAN (:29). This bites when proc-connector events are unavailable (the Exec event normally fixes it), contradicting the 'matched within a second' caveat printed for that state (:199).",
+    "root_cause": "The fast path assumes a (pid, start) match means the process is unchanged.",
+    "intended_behavior": "A process that execs or changes cgroup is re-identified within the documented one-second window.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/enforce/linux.rs",
+        "line": 264,
+        "scope": "Inner::scan_procs",
+        "description": "periodic non-full scan"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/enforce/linux.rs",
+        "line": 272,
+        "scope": "Inner::scan_procs",
+        "description": "start ticks equal -> continue, read_proc skipped"
+      },
+      {
+        "kind": "sink",
+        "file": "src/enforce/linux.rs",
+        "line": 29,
+        "scope": "RESCAN",
+        "description": "full re-read only every 10 s"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/enforce/linux.rs",
+        "line": 199,
+        "description": "caveat claims new processes are matched within a second when process events are missing"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "system_configuration",
+        "description": "Linux eBPF enforcement without proc-connector process events."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "A local process of a silenced program that starts under another program's identity and execs into it.",
+      "payloads": [
+        "process started as an allowed binary, then exec into a path-silenced binary"
+      ],
+      "instructions": [
+        "Trace scan_procs' fast path against an exec in place."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): exec keeps start ticks, so the skip applies. Not executed (Linux only)."
+    },
+    "remediation": {
+      "strategy": "Also compare /proc/<pid>/exe (or comm and cgroup) on the fast path, or treat Exec/cgroup changes as cache misses."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Requires missing process events plus an exec in place."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "Up to 10 s of unenforced far-field traffic for a silenced program."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "medium",
+      "reason": "Source-verified; Linux runtime not executed."
     }
   },
   {
@@ -820,6 +1748,71 @@
     }
   },
   {
+    "verdict": "confirmed",
+    "fingerprint": "engine/ai.rs/recent-sessions-take-while-before-filter",
+    "title": "AI recent-session scan applies take_while before the runtime filter, hiding in-window sessions",
+    "description": "src/engine/ai.rs:559-563 iterates finished sessions newest-first with take_while(in window) and then filter(runtime == id), over all runtimes' sessions. Session end times are not monotonic in push order (a long-idle session is pushed late with an old `ended`), so an expired entry at the head truncates the scan and hides another runtime's in-window Sending session; D8/N4 is lost after the 10-minute latch.",
+    "root_cause": "take_while is applied to a sequence that is neither filtered to the runtime nor sorted by end time.",
+    "intended_behavior": "Every in-window finished session of the runtime is considered.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/engine/ai.rs",
+        "line": 557,
+        "scope": "AI step 7",
+        "description": "D8/N4 from current and recently finished sessions"
+      },
+      {
+        "kind": "sink",
+        "file": "src/engine/ai.rs",
+        "line": 562,
+        "scope": "recent",
+        "description": "take_while before filter truncates at the first expired entry of any runtime"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/engine/ai.rs",
+        "line": 562,
+        "description": "self.sessions.iter().rev().take_while(..).filter(|s| s.runtime == id)"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "data_state",
+        "description": "Two runtimes with interleaved session ends, one ended long ago but pushed late."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "None needed; ordering defect.",
+      "payloads": [
+        "sessions: runtime A ended 20 min ago (pushed last), runtime B Sending ended 2 min ago"
+      ],
+      "instructions": [
+        "Trace the iterator chain on the example ordering."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): the chain stops at A's expired entry before reaching B. Not executed."
+    },
+    "remediation": {
+      "strategy": "Filter by runtime first, then take_while; or scan without take_while."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Needs interleaved multi-runtime sessions."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "A D8/N4 warning for a Sending session can be lost."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Deterministic from source."
+    }
+  },
+  {
     "verdict": "needs_validation",
     "fingerprint": "engine/ai.rs/spawned-pids/pid-reuse-without-start-binding",
     "title": "Spawned-pid accounting has no start-time binding: PID reuse misattributes far-field traffic to inference sessions",
@@ -845,7 +1838,7 @@
         "file": "src/engine/ai.rs",
         "line": 619,
         "scope": "verdict / session_reason",
-        "description": "Inflated s.far_up crosses cfg.sending_bytes (default 65_536, src/config.rs:59) -> Verdict::Sending (ai.rs:622-624) -> D8 DANGER (ai.rs:639) against the runtime, or N4; the user may silence or airlock a wrongly accused runtime"
+        "description": "Inflated s.far_up crosses cfg.sending_bytes (default 65_536, src/config.rs:59) -> Verdict::Sending (ai.rs:623-624) -> D8 DANGER (ai.rs:639) against the runtime, or N4; the user may silence or airlock a wrongly accused runtime"
       }
     ],
     "evidence": [
@@ -895,11 +1888,77 @@
     }
   },
   {
-    "verdict": "needs_validation",
+    "verdict": "confirmed",
+    "fingerprint": "engine/mod.rs/unchecked-counter-addition",
+    "title": "Unchecked u64 additions on crafted counters panic in debug and wrap in release",
+    "description": "src/engine/mod.rs:436 (`orgs += cin + cout + 1`) overflows on bytes_in = u64::MAX: a panic in debug builds and a silent wrap in release. Sibling unchecked sums exist at mod.rs:443,447,527,537-538,653-657, ai.rs:393-395,484-486,598-601, and in history/report aggregation over JSONL files (history.rs:69,89-94; report.rs:121-138,155). Reachable via --fixture and history files. Same family as AUDIT.md L-E2/L-C4 on the addition side.",
+    "root_cause": "Counters from untrusted inputs are summed with plain + instead of saturating arithmetic.",
+    "intended_behavior": "Aggregations saturate (or reject absurd counters) instead of panicking or wrapping.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/collector/mod.rs",
+        "line": 101,
+        "scope": "FixtureCollector::load",
+        "description": "fixture frames deserialized verbatim"
+      },
+      {
+        "kind": "sink",
+        "file": "src/engine/mod.rs",
+        "line": 436,
+        "scope": "engine::evaluate",
+        "description": "cin + cout + 1 overflows"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/engine/mod.rs",
+        "line": 436,
+        "description": "*a.orgs.entry(..).or_default() += cin + cout + 1"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "data_state",
+        "description": "A fixture or history file with counters near u64::MAX."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Someone who gets the user to replay a crafted fixture or places a crafted history file.",
+      "payloads": [
+        "fixture socket with bytes_in = 18446744073709551615"
+      ],
+      "instructions": [
+        "Replay the fixture with a debug build."
+      ],
+      "observed_result": "Executed (AUDIT-VERIFICATION.md): debug build panics at the addition at src/engine/mod.rs:436; release wraps silently."
+    },
+    "remediation": {
+      "strategy": "Use saturating_add on all counter aggregation, or reject counters above a sane bound at ingestion."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Needs crafted input."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "Crash (debug) or wrong totals (release); no privilege impact."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Executed."
+    }
+  },
+  {
+    "verdict": "confirmed",
     "fingerprint": "engine/mod.rs/worst_identity/unsigned-member-not-downgraded",
     "title": "worst_identity downgrades only Invalid: unsigned/ad-hoc members hide behind signed ones (D3/N3 suppressed)",
     "description": "The service identity is meant to be the least trustworthy identity among a service's non-helper member processes, so that 'one invalid or unsigned helper inside a signed bundle must not hide behind it' (src/engine/mod.rs:640-641). worst_identity (mod.rs:642-644) implements only the Invalid half: it returns Some(Invalid) when any member is Invalid and otherwise None, falling back to best = the first non-Unknown member in pid order (mod.rs:511-512; own is ordered by pid via the BTreeSet svc.pids). An Unsigned member (D3, src/engine/rules.rs:58-60) or an AdHoc member (N3, rules.rs:96-98) therefore never lowers svc.identity when a signed member precedes it in pid order \u2014 the normal case, since the main executable starts before its bundled helpers. For a trusted mixed-identity service (N1 suppressed, rules.rs:83; no D1/D2 location facts) the unsigned member's far-field traffic produces no reason at all. Linux is unaffected: identity is always Unknown there ('Linux has no code signatures; D3 is macOS-only', src/collector/linux.rs:635-636), so the gap is macOS-specific. works_for OS helpers are excluded from identity by design (mod.rs:359-361,510), so the affected members are non-works_for bundle/unit companions (e.g. embedded tools, XPC services without attribution).",
-    "claimed_root_cause": "worst_identity checks only CodeIdentity::Invalid (src/engine/mod.rs:643) and never downgrades Unsigned or AdHoc members, half-implementing the documented least-trustworthy-identity invariant; the fallback 'best' selects by pid order, not by trust order.",
+    "root_cause": "worst_identity checks only CodeIdentity::Invalid (src/engine/mod.rs:643) and never downgrades Unsigned or AdHoc members, half-implementing the documented least-trustworthy-identity invariant; the fallback 'best' selects by pid order, not by trust order.",
+    "intended_behavior": "A service's identity is its least trustworthy member identity, independent of pid order: one Invalid, Unsigned or AdHoc member makes the whole service carry that identity so D3/N3 fire.",
     "trace": [
       {
         "kind": "entrypoint",
@@ -960,13 +2019,42 @@
         "description": "'Linux has no code signatures; D3 is macOS-only' \u2014 identity always Unknown on Linux, so the gap is macOS-only."
       }
     ],
-    "blockers": [
-      "Reachability of a mixed-identity service (a signed member plus an unsigned/ad-hoc non-works_for member, with the signed member first in pid order) is a deployment fact about real app bundles; the suppression logic itself is source-determined.",
-      "No local harness was run (source-only audit), so the absence of D3/N3 was not observed."
+    "conditions": [
+      {
+        "kind": "data_state",
+        "description": "A service groups a Signed member with a lower pid and an Unsigned or AdHoc member with a higher pid. Executed route: service-hint / systemd-unit co-grouping (Linux farfieldd snapshots). macOS bundle grouping splits Signed (mac:) and Unsigned (path:) members into separate services, so that route is refuted (X6)."
+      }
     ],
-    "validation_plan": {
-      "local": "World-harness unit test in the src/engine/tests.rs style: two ProcessRecords sharing one bundle GroupHint \u2014 pid 20 Signed {team, ident, platform:false} and pid 30 Unsigned \u2014 tick with a far socket on pid 30; assert svc.identity == Signed and rules lack D3 today (the defect). After the fix (worst_identity also downgrades Unsigned, and optionally AdHoc), expect D3.",
-      "deployment": "On a macOS host, locate a real app bundle containing a signed main executable plus an unsigned or ad-hoc bundled helper that runs as a separate process without works_for attribution, have the helper reach the far field, and observe farfield's displayed identity and D3 behaviour."
+    "execution": {
+      "attacker_perspective": "A local process that is grouped into the same service as a signed program and runs unsigned code alongside it.",
+      "payloads": [
+        "fixture: service_hint-grouped Signed pid 100 + Unsigned pid 101 with far-field traffic",
+        "fixture: same pair with pids swapped (Unsigned 100, Signed 101)",
+        "fixture: bundle-grouped Signed + Unsigned members"
+      ],
+      "instructions": [
+        "Replay each fixture with `farfield --fixture f.jsonl status` (temp FARFIELD_CONFIG_DIR) and compare levels/reasons.",
+        "Repeat the bundle-grouped fixture 12 times."
+      ],
+      "observed_result": "Executed (X6, AUDIT-VERIFICATION.md): Signed pid 100 + Unsigned pid 101 -> service PRIVATE with no D3; flipping pids -> DANGER with D3. Bundle-grouped pair -> split services, D3 on the unsigned one in 12/12 runs. The verdict depends on pid order exactly as the source predicts."
+    },
+    "remediation": {
+      "strategy": "Make worst_identity order-independent: rank Invalid > Unsigned > AdHoc > Signed and return the weakest member identity, so the selected identity never depends on pid order."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "Needs a co-grouped mixed-identity service; the hint/unit grouping route is ordinary on Linux farfieldd hosts and pid order is attacker-influenceable by start order."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "Suppresses the D3 DANGER rule (and N3) for unsigned code, the primary warning for untrusted binaries; monitoring only, no enforcement bypass."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Mechanism executed both ways (pid order flip) and the refuted bundle route was executed too."
     }
   },
   {
@@ -1085,7 +2173,7 @@
     }
   },
   {
-    "verdict": "needs_validation",
+    "verdict": "rejected",
     "fingerprint": "farfieldd-ebpf-dropin-capability-bounding-set-replacement",
     "title": "Opt-in eBPF drop-in replaces farfieldd's capability bounding set, silently dropping the caps cross-user attribution needs",
     "description": "The documented opt-in eBPF drop-in (contrib/systemd/farfieldd-ebpf.conf) assigns CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN (line 14). Under systemd's drop-in semantics a scalar assignment in a drop-in replaces the base unit's value (the drop-in itself demonstrates awareness of this for ExecStart with its empty-then-set pattern at lines 12-13), so installing the drop-in exactly as documented (farfieldd-ebpf.conf:8-10, into /etc/systemd/system/farfieldd.service.d/ebpf.conf) leaves farfieldd with only CAP_BPF and CAP_NET_ADMIN \u2014 dropping CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH, which the base unit (contrib/systemd/farfieldd.service:20-23) and docs/farfieldd.md:196-198 state are what the daemon needs to read other users' /proc/<pid>/fd, fdinfo and /proc/<pid>/exe \u2014 the core of the 'attributes every user's sockets' guarantee (src/daemon.rs:3-4). With those caps gone, scan_fds silently skips /proc/<pid>/fd read failures (src/collector/linux.rs:270, 'else { continue }'), and /proc/<pid>/exe, fdinfo and maps reads fail the same way with silent fallbacks (linux.rs:305, :329, :604), so non-root users' long-lived sockets lose pid/exe attribution and are served ownerless, while the all_users capability flag is computed from geteuid()==0 alone (src/collector/linux.rs:696-698) and doctor keeps printing 'can see \u2713 every user's sockets' (src/doctor.rs:207). Nothing in src verifies effective capabilities (grep for capget/CapEff found none), so the degradation fails open and invisible \u2014 precisely in the mode that enables silencing. eBPF-tracked flows still carry owner info in-kernel (FlowRecord tgid/uid/comm, src/collector/ebpf.rs:696-713), so the degradation is partial; the repo's own CI integration script exercises this exact configuration (scripts/farfieldd-integration.sh:130-137) but asserts only the euid-derived flag (line 172) and pid attribution for eBPF-record-backed flows (:168-182, :223-261), so it can neither refute nor confirm the degradation from source. The decisive facts \u2014 systemd replacement semantics, kernel capability gating of /proc reads, and the runtime effect \u2014 are platform behavior this source-only macOS host cannot settle.",
@@ -1169,21 +2257,13 @@
         "description": "CI installs the base unit plus the drop-in under systemd (:130-137, into /run/systemd/system) and asserts the all_users flag (:172) and pid attribution only for eBPF-record-backed flows (:168-182, :223-261); FlowRecord carries tgid/uid/comm in-kernel (src/collector/ebpf.rs:696-713), so CI passing would not prove /proc-based cross-user attribution still works"
       }
     ],
-    "blockers": [
-      "systemd's drop-in semantics for the scalar CapabilityBoundingSet assignment (the drop-in value replaces the base unit's value; capabilities have no cross-file append syntax) \u2014 platform behavior, not observable from this source-only macOS host",
-      "the kernel's gating of /proc/<pid>/fd, /proc/<pid>/fdinfo and /proc/<pid>/exe for a root caller without CAP_SYS_PTRACE against a different-uid process \u2014 platform behavior; the repo's own unit comment and docs assert the dependency, but the runtime effect on the daemon is not observable here",
-      "the actual runtime behavior of farfieldd under the installed drop-in (whether non-root users' untracked long-lived sockets are served ownerless while all_users still reports true, and whether scripts/farfieldd-integration.sh's pid assertions pass under the reduced caps) \u2014 requires a Linux host with kernel >= 5.7, cgroup v2 and systemd; this audit host is macOS arm64 and execution is prohibited"
-    ],
-    "validation_plan": {
-      "local": "On an isolated Linux host: install contrib/systemd/farfieldd.service and farfield.sysusers per docs/farfieldd.md, then the drop-in exactly as farfieldd-ebpf.conf:8-10 documents. Run 'systemctl show farfieldd -p CapabilityBoundingSet' (expect CAP_BPF CAP_NET_ADMIN only, i.e. CAP_SYS_PTRACE/CAP_DAC_READ_SEARCH dropped) and read /proc/<farfieldd-pid>/status CapEff. Start a dummy listener and an unconnected UDP sender as a second non-root user on loopback/TEST-NET only, then as a farfield member request one snapshot over /run/farfield/farfieldd.sock and run 'farfield doctor --json': check whether the dummy user's sockets appear without process attribution (ownerless rows) while capabilities.all_users is still true. Bounded: dummy loopback traffic, one snapshot, no production hosts.",
-      "deployment": "Owner-observed in the existing CI: scripts/farfieldd-integration.sh already runs this exact configuration on ubuntu-latest (installs unit+drop-in at :130-137, asserts all_users at :172, pid attribution for eBPF-tracked flows at :168-182 and :223-261). Check whether that job is green: green means eBPF records carry tgid for the tested flows and the degradation is limited to untracked long-lived sockets plus /proc-derived exe/fdinfo/AI probing; red or skipped means cross-user attribution is broken in the shipped eBPF mode. No publication or live target needed."
-    }
+    "reason": "False premise (post-verification X14, AUDIT-VERIFICATION.md): systemd.exec(5) states that CapabilityBoundingSet \"may appear more than once, in which case the bounding sets are merged by OR\". The eBPF drop-in therefore adds CAP_BPF/CAP_NET_ADMIN to the base unit's set instead of replacing it; no capability is lost. AUDIT.md section 8 / U1 reached the same conclusion."
   },
   {
     "verdict": "needs_validation",
     "fingerprint": "farfieldd-requester-pid-namespace-identity",
     "title": "Requester identity resolved from SO_PEERCRED pid via /proc without pid-namespace handling can evaluate the wrong process's rule chain",
-    "description": "The restrict/loosen gate calls enforcer.requester(peer.pid) (src/daemon.rs:250). LinuxEnforcer::requester resolves that pid by reading /proc/<pid> in farfieldd's own pid namespace (src/enforce/linux.rs:160-161 -> read_proc src/enforce/linux.rs:527-538). The code comments anticipate 'another pid namespace' (src/enforce/mod.rs:211) but only fail closed when the pid is ABSENT (Requester::Unknown, src/enforce/linux.rs:161). If a peer lives in a different pid namespace and the ucred.pid number collides with a live host process, read_proc succeeds for the WRONG process, so Requester::Known carries that process's service chain; restricts() (src/enforce/mod.rs:111-114) then sees a non-silenced chain and the gate's Known arm does not refuse, so the loosen passes for a peer whose true service is silenced or airlocked (the loosens arm at src/daemon.rs:251 only refuses Unknown/Unvouched). Because the eBPF guard hooks only IPv4/IPv6 connect/sendmsg and IP packets (src/collector/ebpf.rs:14-17, :21-23), AF_UNIX connects from silenced processes are not refused, so such a peer can reach the socket at all. This is the only source-visible path where the gate can evaluate an identity other than the connecting process's; it is blocked on a kernel platform fact (which namespace ucred.pid is reported in) and a deployment fact, so it stays needs_validation.",
+    "description": "The restrict/loosen gate calls enforcer.requester(peer.pid) (src/daemon.rs:250). LinuxEnforcer::requester resolves that pid by reading /proc/<pid> in farfieldd's own pid namespace (src/enforce/linux.rs:160-161 -> read_proc src/enforce/linux.rs:527-538). The code comments anticipate 'another pid namespace' (src/enforce/mod.rs:211) but only fail closed when the pid is ABSENT (Requester::Unknown, src/enforce/linux.rs:161). If a peer lives in a different pid namespace and the ucred.pid number collides with a live host process, read_proc succeeds for the WRONG process, so Requester::Known carries that process's service chain; restricts() (src/enforce/mod.rs:111-114) then sees a non-silenced chain and the gate's Known arm does not refuse, so the loosen passes for a peer whose true service is silenced or airlocked (the loosens arm at src/daemon.rs:252 only refuses Unknown/Unvouched). Because the eBPF guard hooks only IPv4/IPv6 connect/sendmsg and IP packets (src/collector/ebpf.rs:14-17, :21-23), AF_UNIX connects from silenced processes are not refused, so such a peer can reach the socket at all. This is the only source-visible path where the gate can evaluate an identity other than the connecting process's; it is blocked on a kernel platform fact (which namespace ucred.pid is reported in) and a deployment fact, so it stays needs_validation.",
     "claimed_root_cause": "requester() treats the SO_PEERCRED pid as meaningful in farfieldd's namespace and reads /proc/<pid> directly, with no check that the pid belongs to the peer's namespace or that the resolved process is the connecting process. The 'another pid namespace' case is handled only when the pid is absent, not when the pid number collides with an unrelated live process.",
     "trace": [
       {
@@ -1253,7 +2333,7 @@
     "verdict": "needs_validation",
     "fingerprint": "paths-farfieldd-socket-unscoped-demo-connect",
     "title": "Demo/fixture sessions connect to and operate the real farfieldd: for_root does not scope the farfieldd socket and no synthetic-mode gate exists on the helper connect",
-    "description": "`farfield --demo` is documented as a synthetic scenario 'instead of this machine' (src/cli.rs:30-33) and isolates its state in an exclusive tempfile dir via Paths::for_root (src/tui/mod.rs:903-907). That isolation covers config/state/runtime and the Shield socket (shield_socket() is home-relative, src/paths.rs:62-67, so macOS demo cannot reach the real bridge), but farfieldd_socket() ignores the root entirely: it returns $FARFIELDD_SOCKET or the absolute /run/farfield/farfieldd.sock (src/paths.rs:70-71), which is exactly where the systemd listener binds (contrib/systemd/farfieldd.service:16). App::load/load_opts calls helper::try_connect unconditionally with no demo or fixture parameter (src/app.rs:162-175; src/tui/mod.rs:908 runs it for both demo and --fixture; src/helper.rs:480-487 picks paths.farfieldd_socket() on Linux), and on connect sends Op::Zones with the demo's default config (lan=Near, near=[], src/app.rs:180, src/config.rs:100-101,119-122) plus sync_rules of the demo rules.toml (src/app.rs:183-184, no-op on a fresh dir since missing rules default, src/policy.rs:204-209). Every TUI enforcement key (s/u/b/A, src/tui/mod.rs:497-502; action functions :594-730 carry no demo check) then operates on that live connection with no demo gate, sending machine-wide silence/block_dest/airlock ops for demo-derived targets \u2014 real public IPs from the demo frames (src/demo.rs:90-125) and mac:-scheme ids (src/engine/grouping.rs:114-120). drive_airlock reconciles against the real daemon's seal list on every ingest and can lift seals matching demo-detected liftable runtimes (mac:ollama from src/demo.rs:42-43 via src/engine/grouping.rs:117; src/app.rs:476-520), and release_session_airlocks runs on exit (src/app.rs:543-551, src/tui/mod.rs:996). The daemon treats the demo client as an ordinary authenticated peer: Zones is acknowledged even without an enforcer (src/daemon.rs:240-243), and with an enforcer ops apply to the machine-wide RuleSet, persist, and log (src/daemon.rs:250-264, src/enforce/mod.rs:88-91). Net effect: a session whose advertised contract excludes the machine reaches and mutates machine-wide enforcement state on Linux whenever farfieldd is running; the header also reports the WatchFarfieldd mode label for synthetic frames (src/app.rs:188-192, src/tui/view.rs:346-352, mitigated only by a '\u00b7 demo' suffix). The same root cause applies to `--fixture` ('for demos and bug reports', src/cli.rs:24-27), which shares tui::run's ungated App::load.",
+    "description": "`farfield --demo` is documented as a synthetic scenario 'instead of this machine' (src/cli.rs:30-33) and isolates its state in an exclusive tempfile dir via Paths::for_root (src/tui/mod.rs:903-907). That isolation covers config/state/runtime and the Shield socket (shield_socket() is home-relative, src/paths.rs:62-67, so macOS demo cannot reach the real bridge), but farfieldd_socket() ignores the root entirely: it returns $FARFIELDD_SOCKET or the absolute /run/farfield/farfieldd.sock (src/paths.rs:70-71), which is exactly where the systemd listener binds (contrib/systemd/farfieldd.service:16). App::load/load_opts calls helper::try_connect unconditionally with no demo or fixture parameter (src/app.rs:162-175; src/tui/mod.rs:908 runs it for both demo and --fixture; src/helper.rs:480-487 picks paths.farfieldd_socket() on Linux), and on connect sends Op::Zones with the demo's default config (lan=Near, near=[], src/app.rs:180, src/config.rs:99-100,120) plus sync_rules of the demo rules.toml (src/app.rs:183-184, no-op on a fresh dir since missing rules default, src/policy.rs:204-209). Every TUI enforcement key (s/u/b/A, src/tui/mod.rs:497-502; action functions :594-730 carry no demo check) then operates on that live connection with no demo gate, sending machine-wide silence/block_dest/airlock ops for demo-derived targets \u2014 real public IPs from the demo frames (src/demo.rs:90-125) and mac:-scheme ids (src/engine/grouping.rs:114-120). drive_airlock reconciles against the real daemon's seal list on every ingest and can lift seals matching demo-detected liftable runtimes (mac:ollama from src/demo.rs:41-42 via src/engine/grouping.rs:117; src/app.rs:476-520), and release_session_airlocks runs on exit (src/app.rs:543-551, src/tui/mod.rs:996). The daemon treats the demo client as an ordinary authenticated peer: Zones is acknowledged even without an enforcer (src/daemon.rs:240-243), and with an enforcer ops apply to the machine-wide RuleSet, persist, and log (src/daemon.rs:250-264, src/enforce/mod.rs:88-91). Net effect: a session whose advertised contract excludes the machine reaches and mutates machine-wide enforcement state on Linux whenever farfieldd is running; the header also reports the WatchFarfieldd mode label for synthetic frames (src/app.rs:188-192, src/tui/view.rs:346-352, mitigated only by a '\u00b7 demo' suffix). The same root cause applies to `--fixture` ('for demos and bug reports', src/cli.rs:24-27), which shares tui::run's ungated App::load.",
     "claimed_root_cause": "Paths::for_root scopes config/state/runtime and shield_socket's default (home-relative) but farfieldd_socket() resolves only $FARFIELDD_SOCKET or the absolute /run/farfield/farfieldd.sock, ignoring the root (src/paths.rs:70-71), and neither App::load nor any TUI enforcement action carries a demo/fixture gate, so synthetic sessions connect to and operate the real root daemon on Linux. The isolation control is applied to one helper sibling (Shield) and not the other (farfieldd), and to state files but not to the machine-shared endpoint.",
     "trace": [
       {
@@ -1296,7 +2376,7 @@
         "file": "src/app.rs",
         "line": 476,
         "scope": "airlock driver",
-        "description": "drive_airlock reads the real daemon's rules() on first ingest and reconciles (:476-520), sending airlock off for seals matching demo-detected liftable runtimes (mac:ollama from src/demo.rs:42-43 via src/engine/grouping.rs:117); release_session_airlocks runs on exit (:543-551, src/tui/mod.rs:996)"
+        "description": "drive_airlock reads the real daemon's rules() on first ingest and reconciles (:476-520), sending airlock off for seals matching demo-detected liftable runtimes (mac:ollama from src/demo.rs:41-42 via src/engine/grouping.rs:117); release_session_airlocks runs on exit (:543-551, src/tui/mod.rs:996)"
       },
       {
         "kind": "sink",
@@ -1330,7 +2410,7 @@
       {
         "file": "src/app.rs",
         "line": 180,
-        "description": "On connect with Cap::Silence, h.zones(cfg.lan, ...) is sent; demo cfg is defaults (src/config.rs:100-101 lan=Near, near=[]; :119-122 NotFound -> default), so the real daemon's zone definition is overwritten with demo defaults when it differs (src/enforce/mod.rs:88-91 assigns unconditionally)"
+        "description": "On connect with Cap::Silence, h.zones(cfg.lan, ...) is sent; demo cfg is defaults (src/config.rs:99-100 lan=Near, near=[]; :120 NotFound -> default), so the real daemon's zone definition is overwritten with demo defaults when it differs (src/enforce/mod.rs:88-91 assigns unconditionally)"
       },
       {
         "file": "src/cli.rs",
@@ -1350,7 +2430,7 @@
       {
         "file": "src/engine/grouping.rs",
         "line": 117,
-        "description": "Signed demo processes group to mac:-scheme ids (mac:com.spotify.client, mac:ollama from src/demo.rs:42-43), the ids demo silence/airlock ops would carry to the daemon"
+        "description": "Signed demo processes group to mac:-scheme ids (mac:com.spotify.client, mac:ollama from src/demo.rs:41-42), the ids demo silence/airlock ops would carry to the daemon"
       },
       {
         "file": "tests/cli.rs",
@@ -1516,6 +2596,148 @@
     "confidence": {
       "score": "high",
       "reason": "absence of any pinning/verification step is fully source-visible (full read of release.yml; seal.yml checks enumerated); display-only scope verified at the sole labels.org consumer"
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "scripts/privacy-check.sh/vacuous-symbol-gate",
+    "title": "privacy-check.sh symbol gate passes vacuously in three branches and misses versioned ELF symbols",
+    "description": "scripts/privacy-check.sh:32-45: a missing binary prints 'skipping the symbol check' and still reports 'privacy: ok'; a missing nm skips silently; if both nm invocations fail, `|| true` yields an empty list that passes. The pattern anchors names with $, but GNU nm on ELF prints versioned symbols (getaddrinfo@GLIBC_2.2.5), so the symbol layer never matches on the Linux CI and release legs.",
+    "root_cause": "The gate fails open on tooling errors and its regex does not match versioned ELF symbol names.",
+    "intended_behavior": "The privacy gate fails when it cannot check, and detects resolver imports on both Mach-O and ELF.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "scripts/privacy-check.sh",
+        "line": 32,
+        "scope": "symbol check",
+        "description": "binary path"
+      },
+      {
+        "kind": "propagation",
+        "file": "scripts/privacy-check.sh",
+        "line": 35,
+        "scope": "symbol check",
+        "description": "nm failures collapse to an empty list"
+      },
+      {
+        "kind": "sink",
+        "file": "scripts/privacy-check.sh",
+        "line": 48,
+        "scope": "result",
+        "description": "'privacy: ok' printed with fail=0"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "scripts/privacy-check.sh",
+        "line": 36,
+        "description": "pattern ends in `)$`, which does not match `getaddrinfo@GLIBC_2.2.5`"
+      },
+      {
+        "file": "scripts/privacy-check.sh",
+        "line": 44,
+        "description": "missing binary only prints a skip message"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "environmental_dependency",
+        "description": "Linux build legs, or a missing binary or nm."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "A regression or dependency that imports a resolver symbol on Linux.",
+      "payloads": [
+        "binary importing getaddrinfo@GLIBC_2.2.5"
+      ],
+      "instructions": [
+        "Read the branch logic and the regex against GNU nm output format."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): three skip/empty branches end in 'privacy: ok'. Not executed."
+    },
+    "remediation": {
+      "strategy": "Allow an @version suffix in the pattern; exit non-zero when the binary is missing or nm cannot run."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Needs a regression."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "Gate integrity only; no live violation."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Read in full."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "scripts/release-macos.sh/clean-tree-ignores-untracked",
+    "title": "release-macos.sh clean-tree check ignores untracked files that still ship in signed binaries",
+    "description": "scripts/release-macos.sh:30 checks `git diff --quiet && git diff --cached --quiet`, which sees tracked changes only. Cargo auto-discovers untracked src/**/*.rs and xcodegen includes whole directories (shield/project.yml:34,72), so a stray or planted untracked source file on the maintainer's Mac ships inside the Developer ID signed and notarised binaries while the script's 'uncommitted changes' guard passes.",
+    "root_cause": "The clean-tree invariant is checked with a command that ignores untracked files.",
+    "intended_behavior": "Release signing aborts on any untracked or modified file in the tree.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "scripts/release-macos.sh",
+        "line": 29,
+        "scope": "release guard",
+        "description": "HEAD must equal the tag"
+      },
+      {
+        "kind": "sink",
+        "file": "scripts/release-macos.sh",
+        "line": 30,
+        "scope": "release guard",
+        "description": "git diff ignores untracked files"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "shield/project.yml",
+        "line": 34,
+        "description": "xcodegen sources by directory"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "environmental_dependency",
+        "description": "An untracked source file exists in the maintainer's checkout."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Anyone able to drop a file into the maintainer's checkout (or a stray local file).",
+      "payloads": [
+        "untracked src/extra.rs"
+      ],
+      "instructions": [
+        "Read the guard and the build's source discovery."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): the guard passes with untracked files present. Not executed."
+    },
+    "remediation": {
+      "strategy": "Require `git status --porcelain` to be empty (including untracked files)."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Needs a file in the maintainer's tree."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "Unreviewed code ships signed and notarised."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Read in full."
     }
   },
   {
@@ -1727,7 +2949,7 @@
         "file": "shield/Filter/FilterDataProvider.swift",
         "line": 157,
         "scope": "evaluate / Endpoints.remote",
-        "description": "`Endpoints.remote(sf)` returns nil for .name hosts (line 279, 'never resolved here (P2)') and non-hostPort endpoints (line 275); on macOS 13/14 the legacy path also returns nil when remoteEndpoint is not an NWHostEndpoint or its hostname is not an IP (lines 287-291)."
+        "description": "`Endpoints.remote(sf)` returns nil for .name hosts (line 279, 'never resolved here (P2)') and non-hostPort endpoints (line 274); on macOS 13/14 the legacy path also returns nil when remoteEndpoint is not an NWHostEndpoint or its hostname is not an IP (lines 287-291)."
       },
       {
         "kind": "propagation",
@@ -1994,6 +3216,143 @@
     }
   },
   {
+    "verdict": "confirmed",
+    "fingerprint": "shield/eventlog-drain-flowtable-scan-under-lock",
+    "title": "Shield event-log drain copies the full ring under lock on every poll; FlowTable eviction scans linearly at the cap",
+    "description": "EventLog.drain (shield/Sources/ShieldCore/Events.swift:94-109) materializes the whole ~65,536-entry ring (Array(buf[head...] + buf[..<head])) under the lock on every poll once full; the bridge polls every 200 ms, so append from the verdict path is blocked even when nothing is new. At the 100k FlowTable cap, each new watched flow runs a full min(by: opened) scan under lock (shield/Filter/FilterDataProvider.swift:233). A local process holding many watched far flows makes the root extension pay both costs.",
+    "root_cause": "Hot-path data structures use O(n) operations under a lock.",
+    "intended_behavior": "Polling and flow admission cost O(new events) and O(log n) respectively.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "shield/Sources/ShieldCore/Events.swift",
+        "line": 94,
+        "scope": "EventLog.drain",
+        "description": "bridge poll"
+      },
+      {
+        "kind": "sink",
+        "file": "shield/Sources/ShieldCore/Events.swift",
+        "line": 103,
+        "scope": "EventLog.drain",
+        "description": "full ring copy under lock"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "shield/Filter/FilterDataProvider.swift",
+        "line": 233,
+        "description": "linear min(by:) eviction at the cap"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "data_state",
+        "description": "Ring full (normal after a while) and, for the second cost, ~100k watched flows."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "A local unprivileged process opening many far-field flows.",
+      "payloads": [
+        "many concurrent far flows"
+      ],
+      "instructions": [
+        "Trace drain and FlowTable.open under load."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): both operations are O(n) under lock. Not executed."
+    },
+    "remediation": {
+      "strategy": "Drain only the slice after `since` without copying the whole ring; keep FlowTable eviction ordered (e.g. a queue by open time)."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Needs a large number of flows."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "Added latency in the root filter's verdict path; no bypass."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "medium",
+      "reason": "Source-verified; not measured."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "shield/expired-silence-identity-rules-drop",
+    "title": "Expired timed silences keep unknown-identity flows dropping until the next rules operation",
+    "description": "RuleSet.hasIdentityRules (shield/Sources/ShieldCore/Rules.swift:95) is dictionary non-emptiness and ignores expiry. FilterDataProvider drops .unknown flows whenever it is true (shield/Filter/FilterDataProvider.swift:170), near and far. decide() is expiry-aware, but expire() runs only on .rules ops and mutations (ShieldService.swift:83,112); the 1 s reloadIfChanged timer returns early on an unchanged file stamp (ShieldService.swift:155-161) without expiring. After a timed silence lapses, unidentifiable flows keep dropping until a client sends .rules or changes rules, contradicting docs/shield.md ('while any silence or airlock is in force').",
+    "root_cause": "hasIdentityRules counts expired silences, and nothing expires them on a timer.",
+    "intended_behavior": "Unidentifiable flows are dropped only while an unexpired silence or an airlock is in force.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "shield/Filter/FilterDataProvider.swift",
+        "line": 167,
+        "scope": "evaluate .unknown",
+        "description": "unidentifiable flow"
+      },
+      {
+        "kind": "propagation",
+        "file": "shield/Sources/ShieldCore/Rules.swift",
+        "line": 95,
+        "scope": "hasIdentityRules",
+        "description": "!silences.isEmpty ignores until"
+      },
+      {
+        "kind": "sink",
+        "file": "shield/Filter/FilterDataProvider.swift",
+        "line": 170,
+        "scope": "evaluate",
+        "description": "drop for near and far while hasIdentityRules"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "shield/Sources/ShieldCore/ShieldService.swift",
+        "line": 159,
+        "description": "reloadIfChanged returns early when the file stamp is unchanged; no expire()"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "data_state",
+        "description": "A timed silence has lapsed and no client has sent .rules since."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "None needed; fail-closed availability defect.",
+      "payloads": [
+        "timed silence that lapses while no farfield client is running"
+      ],
+      "instructions": [
+        "Trace hasIdentityRules and the expiry call sites."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): expiry runs only at ShieldService.swift:83,112; the timer path skips it. Not executed."
+    },
+    "remediation": {
+      "strategy": "Make hasIdentityRules take `now` and ignore expired silences, or expire on the 1 s timer."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "Timed silences routinely lapse while no client runs."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "Unidentifiable flows (near and far) keep dropping after the user's silence ended; availability only, fail-closed."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Verified at both sites."
+    }
+  },
+  {
     "verdict": "needs_validation",
     "fingerprint": "shield/flow-id-restart-collision",
     "title": "Flow ids restart at 1 on extension restart and collide with lingering flows in the Rust event merger",
@@ -2005,7 +3364,7 @@
         "file": "shield/Filter/FilterDataProvider.swift",
         "line": 185,
         "scope": "FilterDataProvider.evaluate",
-        "description": "flows.open assigns the flow record id from FlowTable.next (:222, starts at 1 per instance, :229) and logs it as a flow event (:187)"
+        "description": "flows.open assigns the flow record id from FlowTable.next (:222, starts at 1 per instance, :231) and logs it as a flow event (:187)"
       },
       {
         "kind": "propagation",
@@ -2089,9 +3448,46 @@
   },
   {
     "verdict": "needs_validation",
+    "fingerprint": "shield/mid-flow-cut-duplicate-attempts",
+    "title": "A mid-flow cut can log the same blocked attempt several times",
+    "description": "Every drop decision appends an .attempt event (shield/Filter/FilterDataProvider.swift:180,195) and the flow-table entry survives the cut with no 'already counted' marker. The data-complete callbacks re-enter stillAllowed (:128-134) and can log again, inflating 'attempts blocked'; Rust counts them verbatim (src/collector/events.rs:161-168).",
+    "claimed_root_cause": "No dedup of attempt events per flow.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "shield/Filter/FilterDataProvider.swift",
+        "line": 192,
+        "scope": "stillAllowed",
+        "description": "mid-flow re-evaluation"
+      },
+      {
+        "kind": "sink",
+        "file": "shield/Filter/FilterDataProvider.swift",
+        "line": 195,
+        "scope": "stillAllowed",
+        "description": "appends .attempt on every drop decision"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "shield/Filter/FilterDataProvider.swift",
+        "line": 128,
+        "description": "complete callbacks call stillAllowed again"
+      }
+    ],
+    "blockers": [
+      "How many callbacks NetworkExtension delivers after a drop verdict is platform behaviour."
+    ],
+    "validation_plan": {
+      "local": "Unit-level: count .attempt appends for one flow across data and complete callbacks with a stub provider.",
+      "deployment": "Observe attempt counts on a macOS host with the Shield after cutting one flow."
+    }
+  },
+  {
+    "verdict": "needs_validation",
     "fingerprint": "shield/rules-no-cardinality-cap",
     "title": "Shield RuleSet enforces no rule-count cap, unlike farfieldd's MAX_RULES/MAX_BLOCKED",
-    "description": "The Swift RuleSet \u2014 the documented mirror of farfieldd's Linux rule set \u2014 enforces no cardinality bound on silences, blocked destinations, or airlocks anywhere: apply inserts without limit (shield/Sources/ShieldCore/Rules.swift:43,51,55), expire prunes only timed silences (Rules.swift:64-66), and decode loads file arrays uncapped (Rules.swift:143-159). The mirrored Rust helper bounds the same ops with MAX_RULES=4096 and MAX_BLOCKED=4096 in both apply and decode (src/enforce/mod.rs:22-24,52-53,68-69,80-81,172,177-178; the `limits` test at :277 pins the refusal). The only Shield-side caps are per-line size (maxLine=4MiB, shield/Sources/ShieldCore/Protocol.swift:17) and the zones `near` list (maxNearNetworks=256, Protocol.swift:19, enforced at :107); Request.parse (:49-130) validates shape only. Any process running as the console user \u2014 the principal that legitimately talks to the bridge socket \u2014 can send unbounded distinct block_dest/silence/airlock lines: the bridge serve loop (shield/Sources/farfield-shield-bridge/main.swift:253) forwards unbounded lines per connection with maxClients=16 capping concurrency only (:17, semaphore at :331-337) and no rate limit anywhere. Each op is applied under the lock and the whole set is persisted per op (shield/Sources/ShieldCore/ShieldService.swift:111-114) \u2014 O(N) serialization and write under the same lock that gates every flow verdict \u2014 while isBlocked linear-scans every blocked CIDR per query (Rules.swift:70-72), called for every flow on the machine (shield/Filter/FilterDataProvider.swift:160) and again on every data callback via stillAllowed/decide (FilterDataProvider.swift:192-199, called from :107-118, :128-133). rules.json persists the set and decode reloads it uncapped at every extension start and across reboots.",
+    "description": "The Swift RuleSet \u2014 the documented mirror of farfieldd's Linux rule set \u2014 enforces no cardinality bound on silences, blocked destinations, or airlocks anywhere: apply inserts without limit (shield/Sources/ShieldCore/Rules.swift:43,51,55), expire prunes only timed silences (Rules.swift:64-66), and decode loads file arrays uncapped (Rules.swift:143-159). The mirrored Rust helper bounds the same ops with MAX_RULES=4096 and MAX_BLOCKED=4096 in both apply and decode (src/enforce/mod.rs:22-24,52-53,68-69,80-81,172,177-178; the `limits` test at :277 pins the refusal). The only Shield-side caps are per-line size (maxLine=4MiB, shield/Sources/ShieldCore/Protocol.swift:16) and the zones `near` list (maxNearNetworks=256, Protocol.swift:19, enforced at :107); Request.parse (:49-130) validates shape only. Any process running as the console user \u2014 the principal that legitimately talks to the bridge socket \u2014 can send unbounded distinct block_dest/silence/airlock lines: the bridge serve loop (shield/Sources/farfield-shield-bridge/main.swift:253) forwards unbounded lines per connection with maxClients=16 capping concurrency only (:17, semaphore at :331-337) and no rate limit anywhere. Each op is applied under the lock and the whole set is persisted per op (shield/Sources/ShieldCore/ShieldService.swift:111-114) \u2014 O(N) serialization and write under the same lock that gates every flow verdict \u2014 while isBlocked linear-scans every blocked CIDR per query (Rules.swift:70-72), called for every flow on the machine (shield/Filter/FilterDataProvider.swift:160) and again on every data callback via stillAllowed/decide (FilterDataProvider.swift:192-199, called from :107-118, :128-133). rules.json persists the set and decode reloads it uncapped at every extension start and across reboots.",
     "claimed_root_cause": "The Shield side of the mirrored helper protocol omits the cardinality caps its Rust twin enforces (MAX_RULES/MAX_BLOCKED in apply and decode): RuleSet.apply, RuleSet.decode, and the per-op full persist impose no bound on silences/blocked/airlocked, while the wire layer caps only line length and the zones near list, and the bridge imposes no request rate limit.",
     "trace": [
       {
@@ -2106,7 +3502,7 @@
         "file": "shield/Sources/ShieldCore/Protocol.swift",
         "line": 49,
         "scope": "Request.parse",
-        "description": "Request.parse validates shape only \u2014 line length (maxLine=4MiB, :17) and near-list length (256, :19, :107); no cardinality bound on silences/blocked/airlocked ops"
+        "description": "Request.parse validates shape only \u2014 line length (maxLine=4MiB, :16) and near-list length (256, :19, :107); no cardinality bound on silences/blocked/airlocked ops"
       },
       {
         "kind": "propagation",
@@ -2154,7 +3550,7 @@
       {
         "file": "shield/Sources/ShieldCore/Protocol.swift",
         "line": 19,
-        "description": "maxNearNetworks=256 (enforced at :107) is the only cardinality cap on the Shield wire path; maxLine (:17) caps per-line size only"
+        "description": "maxNearNetworks=256 (enforced at :107) is the only cardinality cap on the Shield wire path; maxLine (:16) caps per-line size only"
       },
       {
         "file": "shield/Sources/farfield-shield-bridge/main.swift",
@@ -2259,7 +3655,7 @@
     }
   },
   {
-    "verdict": "needs_validation",
+    "verdict": "rejected",
     "fingerprint": "src/collector/nettop.rs:parse_sample-structural-trust-of-names",
     "title": "nettop CSV structure is steerable by attacker-chosen process names (flow-row impersonation and mid-sample header injection)",
     "description": "nettop CSV embeds each process's name in the first comma field with no quoting, and parse_sample (src/collector/nettop.rs:63-137) decides row kind purely from that field's shape. Two steerable variants: (1) flow-row impersonation \u2014 a process whose executable name begins with a flow kind prefix plus space and endpoints (e.g. 'tcp6 2001:db8::1.53<->2001:db8::2.443') makes its own nettop process line parse as a flow row, attributed to `current`, the pid of the process listed immediately before it (parse_sample:71-129); the v6 '.' endpoint separator absorbs nettop's appended '.pid' suffix, so attacker-chosen local/remote (remote port = the attacker's pid) and the attacker's byte counters land on an unrelated service's SocketRecord, which the engine counts as that service's far-field traffic (src/engine/mod.rs:449) \u2014 framing another service (verdict/level/rule effects) and hiding the attacker's own process (parse_process is never run for that line). (2) mid-sample header injection \u2014 a name starting with ',' or 'time,' and containing 'bytes_in'/'state' satisfies is_header (nettop.rs:42), resetting pid attribution and remapping the state/bytes columns for every following row. The repo itself proves names pass through structurally (names with spaces and dots are accepted, nettop.rs:155 and the shipped fixture test 'Google Chrome Helper' at :246-247), but whether /usr/bin/nettop emits names containing ',', ' ', '<', '>' verbatim and unescaped \u2014 and which name source nettop uses \u2014 is external system-binary behavior (the module doc states the format is undocumented), so reachability cannot be settled from source.",
@@ -2316,13 +3712,7 @@
         "description": "Existing fuzzing proves panic-safety on structured garbage but does not test the attribution invariant (a flow row must belong to its own process), so the misattribution shape is unguarded."
       }
     ],
-    "blockers": [
-      "The decisive fact is /usr/bin/nettop's output behavior for executable names containing ',', ' ', '<', '>' \u2014 whether it emits them verbatim and unquoted into the CSV, and whether its displayed name is the attacker-controlled executable name (proc_name) rather than a bundle display name. nettop is an external system binary with an undocumented format; the repository ships only benign captured output (tests/fixtures/nettop.csv), so reachability cannot be settled from source and this audit is source-only.",
-      "The misattribution effect (a SocketRecord landing under the wrong pid) is fully source-visible, but observing it requires running nettop against a specially named process and feeding the captured output through parse_sample \u2014 execution reserved to the trusted parent side."
-    ],
-    "validation_plan": {
-      "local": "Parent-side sandbox (offline, ulimit, read-only source, writes only in scratch): create executables named 'tcp6 2001:db8::1.53<->2001:db8::2.443' and ',state,bytes_in,bytes_out,x' (copies of a small program that opens one UDP/TCP socket), run them, capture `/usr/bin/nettop -x -n -J state,bytes_in,bytes_out -L 1`, and feed that capture into a minimal harness calling collector::nettop::parse_sample. Observe whether a flow row is attributed to the pid of the process listed immediately before the specially named one (SocketRecord.pid mismatch / skipped count), or whether a mid-sample header is emitted. Minimal expected result: one SocketRecord under the wrong pid, or skipped >= 1 with the attacker's own flows absent."
-    }
+    "reason": "Refuted as framed by execution (post-verification X13, AUDIT-VERIFICATION.md): a renamed binary ('weird,name with spaces') run against real `nettop -x` on macOS 26 prints the comma-bearing, ~16-char-truncated name unquoted; collector::nettop::parse_sample drops that row and its flow rows, so no misattribution or flow-prefix impersonation occurs. The real consequence (the process becomes invisible to the sampler) is recorded separately as collector/nettop.rs/comma-name-row-drop."
   },
   {
     "verdict": "needs_validation",
@@ -2416,11 +3806,12 @@
     }
   },
   {
-    "verdict": "needs_validation",
+    "verdict": "confirmed",
     "fingerprint": "src/enforce/plan.rs:dest-match-cost-unbounded",
     "title": "Unbounded dest-table matching cost per enforcement sync: quadratic in rule count, linear in every socket on the host",
     "description": "farfieldd recomputes the destination table and every socket's dest lookup on every enforcement sync: the 1-second ticker (src/daemon.rs:271-295, spawned at :370-376) whenever any rule is active (:283), and every rule-change request (:255). dest_table's flag aggregation scans every table entry for every table key with an up-to-128-iteration prefix check (src/enforce/plan.rs:99-104, :50-55) \u2014 quadratic in the ~4.3k-entry maximum table (MAX_BLOCKED=4096 src/enforce/mod.rs:24 + MAX_NEAR_NETWORKS=256 src/helper.rs:73, wire-validated at src/helper.rs:110-111, + 13 built-ins + barrier). plan_sockets then calls the linear-scan lookup for every connected socket on the machine regardless of whether any rule can apply (src/enforce/plan.rs:386, :108-111; lookup is evaluated eagerly even when owner is 0 and decide() could only return false for non-blocked destinations, src/collector/ebpf.rs:76-87), so per-sync cost is ~O(K^2 * 128) plus ~O(S * K * 128), where S is the host's socket count. S has no source-visible cap below ~millions (the dump ceiling is 10_000 recv x 64 KiB with no entry cap, src/collector/linux.rs:859-879) and is influenceable by any unprivileged local process opening connected sockets; K is fillable to the product's own caps by a farfield-group member with ~4.3k tiny requests, and persists across restarts via rules.json (src/daemon.rs:171, Rules::save). The whole sync holds the enforcer mutex (src/enforce/linux.rs:134-136, :140-142), so a slow sync blocks the event thread (src/enforce/linux.rs:622) \u2014 new processes of silenced services go untagged \u2014 and all client threads (src/daemon.rs:238, :300-312). Asymptotics are source-settled; the wall-time impact on a real host (tick overruns, CPU saturation of the root enforcement daemon, enforcement lag) needs a bounded observation.",
-    "claimed_root_cause": "dest_table matching is recomputed from scratch on every 1s sync with quadratic table aggregation and a per-socket linear lookup, with no cap on the socket cardinality S and no memoization across unchanged rule sets \u2014 the per-object rule caps (MAX_BLOCKED, MAX_NEAR_NETWORKS) do not bound the product S*K.",
+    "root_cause": "dest_table matching is recomputed from scratch on every 1s sync with quadratic table aggregation and a per-socket linear lookup, with no cap on the socket cardinality S and no memoization across unchanged rule sets \u2014 the per-object rule caps (MAX_BLOCKED, MAX_NEAR_NETWORKS) do not bound the product S*K.",
+    "intended_behavior": "Each enforcement sync costs well under its 1 s interval at the product's own rule caps, so the root daemon's tick and rule-change handling never stall behind dest-table recomputation.",
     "trace": [
       {
         "kind": "entrypoint",
@@ -2462,7 +3853,7 @@
       {
         "file": "src/enforce/mod.rs",
         "line": 24,
-        "description": "MAX_BLOCKED=4096 and MAX_NEAR_NETWORKS=256 (src/helper.rs:73, wire-validated at src/helper.rs:110-111) bound K to ~4.3k unique dest entries \u2014 the caps are per-rule-set, not per-cost; MAX_OWNERS=65_536 and MAX_DESTS=8_192 (src/collector/ebpf.rs:70-72) likewise bound map sizes, not sync cost"
+        "description": "MAX_BLOCKED=4096 and MAX_NEAR_NETWORKS=256 (src/helper.rs:73, wire-validated at src/helper.rs:110-111) bound K to ~4.3k unique dest entries \u2014 the caps are per-rule-set, not per-cost; MAX_OWNERS=65_536 and MAX_DESTS=8_192 (src/collector/ebpf.rs:69-70) likewise bound map sizes, not sync cost"
       },
       {
         "file": "src/enforce/plan.rs",
@@ -2490,24 +3881,53 @@
         "description": "The event thread takes the same Inner mutex per event batch; a long sync delays tagging of new processes/cgroups of silenced services"
       }
     ],
-    "blockers": [
-      "This audit host is macOS arm64: the farfieldd/eBPF path cannot run here (src/bin/farfieldd.rs:67-70; audit packet section 3), so no end-to-end observation is possible on this host",
-      "Source-first execution policy with an empty promotion allowlist forbids any bounded local execution in this run; no observed growth curve was produced",
-      "Wall-clock cost per sync on a given CPU is a runtime constant; source analysis establishes only the asymptotic bounds (O(K^2 * 128) and O(S * K * 128)) and that they are recomputed every second under the enforcer mutex",
-      "Whether a deployed host realistically combines a large rule set with high socket cardinality (the product's own caps permit K~4.3k; S is set by the machine's processes) is a deployment observation"
+    "conditions": [
+      {
+        "kind": "authorization_role",
+        "description": "Filling the table to its caps (4,096 blocked + 256 near networks) needs a farfield-group member; the socket count S is influenceable by any local process."
+      },
+      {
+        "kind": "system_configuration",
+        "description": "Linux farfieldd with the eBPF enforcer (rules active, so the 1 s tick syncs)."
+      }
     ],
-    "validation_plan": {
-      "local": "Step 1 (no kernel needed): in the approved sandbox, build farfield read-only and run a harness calling the pure plan functions directly \u2014 plan::dest_table(LanMode::Near, 256 synthetic near CIDRs, K blocked /32s) and plan::plan_sockets with synthetic Sock vectors of S connected sockets \u2014 at growth points K in {512, 2048, 4096} x S in {10^3, 10^4, 10^5}, recording wall time per call to confirm the ~K^2 and ~S*K curves. Step 2 (bounded, reversible): on a Linux >=5.7 VM with cgroup v2 and the eBPF drop-in, start farfieldd --ebpf, fill the rule set to the caps from a farfield-group account (<=4096 BlockDest ops plus one Zones op with 256 networks), open 10^4-10^5 connected sockets from an unprivileged process, observe farfieldd CPU/RSS and farfield CLI response latency during ticks, then remove the rules and confirm recovery.",
-      "deployment": "Owner-observed on a Linux host running farfieldd --ebpf with rules active: correlate `ss -s` socket cardinality and the rule-set size (/var/lib/farfield/rules.json) with farfieldd RSS/CPU during steady ticks; check whether tick latency exceeds the 1s interval on any host with thousands of sockets plus a large rule set."
+    "execution": {
+      "attacker_perspective": "A farfield-group member who fills the destination rule set to its caps (persisted in rules.json across restarts).",
+      "payloads": [
+        "4,096 blocked CIDRs sharing a long common prefix + 256 near networks (4,366 table entries)",
+        "4,096 unrelated blocked CIDRs + 256 near networks"
+      ],
+      "instructions": [
+        "Build plan::dest_table over each rule set in a release-mode test harness and time one call (temp test, deleted after measurement)."
+      ],
+      "observed_result": "Executed (X10, AUDIT-VERIFICATION.md): one dest_table call takes 1.39 s on the adversarial shared-prefix set and 1.11 s on the benign set (release build). The 1 s tick rebuilds it under the rules mutex, so at the caps a single sync exceeds its own interval. Measures the pure Rust cost only, not kernel enforcement."
+    },
+    "remediation": {
+      "strategy": "Build the destination table once per rule-set change (memoize across unchanged syncs) and replace the O(n^2 * prefix) flag aggregation with a sorted/trie-based pass; keep the per-socket lookup sub-linear."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Requires group membership and deliberately filling the rule caps; not a default state."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "Each tick exceeds its interval while holding the enforcer mutex, delaying tagging of new processes of silenced services and all client requests on the root daemon."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Asymptotics are source-settled and the wall time at the caps was measured in a release build."
     }
   },
   {
     "verdict": "confirmed",
     "fingerprint": "src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity",
     "title": "Crafted --fixture snapshots bypass the terminal-sanitize backstop via blocked[].service and ProcessRecord.identity, reaching raw control bytes in `farfield list --all` output",
-    "description": "farfield sanitizes every outside-world string before it reaches the terminal: Snapshot::is_clean/sanitize (src/snapshot.rs:167-220) applied in App::ingest (src/app.rs:269-275), with format::clean_name/is_unsafe (src/format.rs:148-160) existing specifically to strip C0/C1/bidi characters. The backstop checks process names, exe paths, bundle fields, launchd labels, units, fingerprints, sandbox app ids, AI model names/paths, service_hint (validated with ServiceId::parse at src/snapshot.rs:178,214), socket state_text, hostnames and warnings \u2014 but never checks or fixes two fields that also reach the terminal: Snapshot.blocked[].service and ProcessRecord.identity. ServiceId is #[serde(transparent)] (src/model.rs:32), so an untrusted --fixture JSONL frame (the documented bug-report/demo workflow, src/collector/mod.rs:64) deserializes control characters as a service id. Two source-determined paths then render it raw: (1) a blocked-only service (no process in the frame) gets display_name = id.value().to_string() with no clean_name \u2014 the engine fallback at src/engine/mod.rs:499 \u2014 and the row is visible because a blocked attempt sets last_far_activity (src/engine/mod.rs:541, engine/mod.rs:267-277); (2) a process record with name=\"\" and a hostile signing identity yields display_name via grouping.rs:23's empty-name fallback to raw id.value() (signed_id at src/engine/grouping.rs:116-122 builds 'mac:<ident>' from the unchecked ident). `farfield list --all` prints these names via println! with format::truncate (src/format.rs:180-191), which clips by char count and strips nothing, so the fixture's raw ESC/CSI/OSC bytes appear verbatim on stdout. Default `farfield list` hides the blocked-only variant (src/cli.rs:338 filter: not a talker, level Private, no exposures) and process-backed names are cleaned by grouping.rs:21, so --all (or the TUI) is required. The TUI renders the same raw values (src/tui/view.rs:573 display_name, :736 s.id.as_str(), :739 identity.describe()), but ratatui/crossterm control-character passthrough is dependency behavior not settled from repo source \u2014 the confirmed minimum is the CLI stdout path, which does not depend on it. The identity variant's raw surfaces otherwise are TUI-only plus the resolve ambiguity error (src/cli.rs:386 prints raw ids to stderr).",
+    "description": "farfield sanitizes every outside-world string before it reaches the terminal: Snapshot::is_clean/sanitize (src/snapshot.rs:167-220) applied in App::ingest (src/app.rs:269-275), with format::clean_name/is_unsafe (src/format.rs:148-160) existing specifically to strip C0/C1/bidi characters. The backstop checks process names, exe paths, bundle fields, launchd labels, units, fingerprints, sandbox app ids, AI model names/paths, service_hint (validated with ServiceId::parse at src/snapshot.rs:178,214), socket state_text, hostnames and warnings \u2014 but never checks or fixes two fields that also reach the terminal: Snapshot.blocked[].service and ProcessRecord.identity. ServiceId is #[serde(transparent)] (src/model.rs:32), so an untrusted --fixture JSONL frame (the documented bug-report/demo workflow, src/collector/mod.rs:64) deserializes control characters as a service id. Two source-determined paths then render it raw: (1) a blocked-only service (no process in the frame) gets display_name = id.value().to_string() with no clean_name \u2014 the engine fallback at src/engine/mod.rs:499 \u2014 and the row is visible because a blocked attempt sets last_far_activity (src/engine/mod.rs:541, engine/mod.rs:267-277); (2) a process record with name=\"\" and a hostile signing identity yields display_name via grouping.rs:23's empty-name fallback to raw id.value() (signed_id at src/engine/grouping.rs:116-122 builds 'mac:<ident>' from the unchecked ident). `farfield list --all` prints these names via println! with format::truncate (src/format.rs:180-191), which clips by char count and strips nothing, so the fixture's raw ESC/CSI/OSC bytes appear verbatim on stdout. Default `farfield list` hides the blocked-only variant (src/cli.rs:339 filter: not a talker, level Private, no exposures) and process-backed names are cleaned by grouping.rs:21, so --all (or the TUI) is required. The TUI renders the same raw values (src/tui/view.rs:573 display_name, :736 s.id.as_str(), :739 identity.describe()), but ratatui/crossterm control-character passthrough is dependency behavior not settled from repo source \u2014 the confirmed minimum is the CLI stdout path, which does not depend on it. The identity variant's raw surfaces otherwise are TUI-only plus the resolve ambiguity error (src/cli.rs:386 prints raw ids to stderr).",
     "root_cause": "Snapshot::is_clean and Snapshot::sanitize omit blocked[].service and ProcessRecord.identity from their check/fix lists, and two engine paths that copy ServiceId values into rendered display names (src/engine/mod.rs:499 process-less fallback, src/engine/grouping.rs:23 empty-name fallback) bypass grouping::group's clean_name, so attacker-controlled fixture fields reach the terminal without cleaning while service_hint \u2014 the sibling field \u2014 is validated.",
-    "intended_behavior": "No string from the outside world (process/bundle names, paths, models, hostnames, service ids) may carry a control, bidi or invisible character into the terminal: is_clean/sanitize are the designated backstop (src/snapshot.rs:165-166 doc, src/app.rs:268 'Text from other processes reaches the terminal: clean it first'), and the repo's own test (src/snapshot.rs:229-243) demonstrates the threat class with an OSC-52 payload.",
+    "intended_behavior": "No string from the outside world (process/bundle names, paths, models, hostnames, service ids) may carry a control, bidi or invisible character into the terminal: is_clean/sanitize are the designated backstop (src/snapshot.rs:164-166 doc, src/app.rs:268 'Text from other processes reaches the terminal: clean it first'), and the repo's own test (src/snapshot.rs:229-243) demonstrates the threat class with an OSC-52 payload.",
     "trace": [
       {
         "kind": "entrypoint",
@@ -2595,7 +4015,7 @@
     "conditions": [
       {
         "kind": "user_interaction",
-        "description": "The victim must replay an attacker-crafted fixture (documented bug-report/demo workflow) and view the rows: `farfield list --all` (default `list` hides the blocked-only variant, src/cli.rs:338) or the TUI (src/tui/mod.rs:919)"
+        "description": "The victim must replay an attacker-crafted fixture (documented bug-report/demo workflow) and view the rows: `farfield list --all` (default `list` hides the blocked-only variant, src/cli.rs:339) or the TUI (src/tui/mod.rs:919)"
       },
       {
         "kind": "data_state",
@@ -2628,7 +4048,7 @@
     "severity": {
       "likelihood": {
         "score": "low",
-        "reason": "Requires the victim to replay an attacker-crafted fixture and view the rows with `list --all` or the TUI; default `farfield list` hides the blocked-only variant (src/cli.rs:338) and process-backed display names are cleaned (src/engine/grouping.rs:21), so the reaching surfaces are the less common ones."
+        "reason": "Requires the victim to replay an attacker-crafted fixture and view the rows with `list --all` or the TUI; default `farfield list` hides the blocked-only variant (src/cli.rs:339) and process-backed display names are cleaned (src/engine/grouping.rs:21), so the reaching surfaces are the less common ones."
       },
       "impact": {
         "score": "medium",
@@ -2639,6 +4059,136 @@
     "confidence": {
       "score": "high",
       "reason": "Every link verified in source: the is_clean/sanitize omission, transparent ServiceId deserialization, both raw display_name fallbacks, the truncate no-strip behavior, and the println! sink are deterministic repo code; the only environment-dependent step (how a terminal interprets the bytes) is inherent to the threat, and the ratified TUI surfaces are explicitly excluded from the confirmed minimum."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "tui/mod.rs/record-file-default-mode",
+    "title": "--record snapshot file is created with default (umask) permissions",
+    "description": "src/tui/mod.rs:928 opens the --record FILE with std::fs::File::create, so it is typically 0644. Every other file farfield writes is owner-only (paths::write_atomic 0600, src/paths.rs:111-122; history JSONL 0600, src/history.rs:201). A recording holds full snapshots (process names, executable paths, remote endpoints) and the flag is documented for bug reports.",
+    "root_cause": "The record file is opened without an explicit mode.",
+    "intended_behavior": "All farfield output files that contain connection metadata are owner-only.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/cli.rs",
+        "line": 39,
+        "scope": "Cli.record",
+        "description": "--record FILE"
+      },
+      {
+        "kind": "sink",
+        "file": "src/tui/mod.rs",
+        "line": 928,
+        "scope": "tui::run",
+        "description": "File::create(p) with default mode"
+      }
+    ],
+    "evidence": [
+      {
+        "file": "src/history.rs",
+        "line": 201,
+        "description": "history uses .mode(0o600) for comparison"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "system_configuration",
+        "description": "Multi-user host, or the file placed in a shared location."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Another local user reading the recording.",
+      "payloads": [
+        "`farfield --record /tmp/rec.jsonl`"
+      ],
+      "instructions": [
+        "Read the open call and compare with the other writers."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): File::create with no mode; result follows the umask. Not executed."
+    },
+    "remediation": {
+      "strategy": "Open with OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Needs another local user and a readable location."
+      },
+      "impact": {
+        "score": "low",
+        "reason": "Disclosure of process and connection metadata."
+      },
+      "overall_severity": "low"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Single call site."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "workflows/checkout-persist-credentials",
+    "title": "CI checkouts persist GITHUB_TOKEN where PR-controlled code runs",
+    "description": "No persist-credentials: false on actions/checkout in ci.yml (:24, then cargo test :34, swift test :84, cargo fuzz :123), release.yml:59 or seal.yml:47. actions/checkout@v4 writes the token into .git/config, readable by build scripts, tests and fuzz targets from a fork PR. Bounded here: the CI token is contents: read, the repo is public, and seal executes only signature-checked binaries.",
+    "root_cause": "Default checkout behaviour leaves the token on disk for untrusted build steps.",
+    "intended_behavior": "Untrusted build steps cannot read a repository token.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": ".github/workflows/ci.yml",
+        "line": 24,
+        "scope": "checkout",
+        "description": "token persisted"
+      },
+      {
+        "kind": "sink",
+        "file": ".github/workflows/ci.yml",
+        "line": 34,
+        "scope": "cargo test",
+        "description": "PR-controlled code runs with .git/config readable"
+      }
+    ],
+    "evidence": [
+      {
+        "file": ".github/workflows/release.yml",
+        "line": 59,
+        "description": "checkout without persist-credentials: false"
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "third_party_dependency",
+        "description": "A fork PR runs CI."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "A fork PR author.",
+      "payloads": [
+        "build.rs reading .git/config"
+      ],
+      "instructions": [
+        "Read the workflow checkout steps."
+      ],
+      "observed_result": "From source (post-verification pass, AUDIT-VERIFICATION.md): no persist-credentials: false in any workflow. Not executed."
+    },
+    "remediation": {
+      "strategy": "Set persist-credentials: false on every checkout that does not push."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "low",
+        "reason": "Fork PRs run CI."
+      },
+      "impact": {
+        "score": "informational",
+        "reason": "The exposed token is read-only on a public repo."
+      },
+      "overall_severity": "informational"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Read in full."
     }
   }
 ]

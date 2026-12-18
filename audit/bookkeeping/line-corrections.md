@@ -1,9 +1,11 @@
 # Non-material line corrections (Phase-5 verifier-noted)
 
-> **Post-verification (2026-12-18):** these corrections were **never applied** to
-> `findings.json` (29/30 records identical to `findings.pre-phase6.json`). About 20 were
-> spot-checked against source; most are right, but the entries marked **[WRONG]** below
-> would introduce an error. Apply only per-entry after re-checking against source.
+> **Post-verification (2026-12-18):** these corrections were not applied in the original
+> run (29/30 records were identical to `findings.pre-phase6.json`). Each entry was then
+> re-checked against source: entries marked **[APPLIED]** are now in `findings.json`;
+> **[WRONG]** entries would have introduced an error and were not applied; unmarked
+> entries are wording notes, refer to text the record does not contain, or were not
+> applied because the record's citation is already accurate.
 
 All corrections below are NON-MATERIAL: they change only cited line numbers /
 anchor precision, NOT verdict, severity, root cause, trace logic, observed
@@ -27,23 +29,23 @@ Phase 5. Fingerprint -> corrections.
 - None. All line numbers verified exact.
 
 ## cli.rs/fixture-mode-actions-write-real-state (FaintTiglon)
-- paths.rs socket override is at :28 (record cites 29-31). **[LABEL]** :28 is the `FARFIELD_CONFIG_DIR` override, not a socket; the location is right.
+- paths.rs socket override is at :28 (record cites 29-31). **[APPLIED]** **[LABEL]** :28 is the `FARFIELD_CONFIG_DIR` override, not a socket; the location is right.
 - Transient first-sample line is view.rs:1178 (record cites 1179). **[WRONG]** the line is :1179; the record is right.
 - macOS helper socket is `FARFIELD_SHIELD_SOCKET` (paths.rs:65); `FARFIELDD_SOCKET` is Linux-only.
 - Remediation demo-isolation clause must also cover `tui::run` (main.rs dispatches cmd=None to tui::run).
 
 ## collector-events-delegation-pid-recount (SufficientNarwhal)
-- "late or reordered event" comment is events.rs:154 (record cites 138-140).
-- `counters_never_go_backwards` at :432 (cited :415).
-- `synthetic_flows_stay_synthetic` at :395 (cited :393).
-- `short_lived` fn at :357 (cited :356).
+- "late or reordered event" comment is events.rs:154 (record cites 138-140). **[APPLIED]**
+- `counters_never_go_backwards` at :432 (cited :415). **[APPLIED]**
+- `synthetic_flows_stay_synthetic` at :395 (cited :393). **[APPLIED]**
+- `short_lived` fn at :357 (cited :356). **[APPLIED]**
 - D5 rule starts rules.rs:70 (cited 78-91). **[WRONG]** the D5 exfil condition is at :69.
 - Harness payload omits `inbound`/`opened` fields of `Event::Flow` (helper.rs:195-208).
 
 ## collector-linux-blocked-service-id-unvalidated (AttractiveShark)
-- cli.rs default-list filter is :339 (record cites :338 = observe_status); println! block is :355-363 (cites :352-360).
-- rules.rs N1 gate is :83-90 (cites :78-83).
-- linux.rs `attempts` is :144-158 (cites :144-159).
+- cli.rs default-list filter is :339 (record cites :338 = observe_status); println! block is :355-363 (cites :352-360). **[APPLIED]**
+- rules.rs N1 gate is :83-90 (cites :78-83). **[APPLIED]**
+- linux.rs `attempts` is :144-158 (cites :144-159). **[APPLIED]**
 - >=5.7/cgroup v2/CAP_BPF requirement documented at src/collector/ebpf.rs:38-39 / src/daemon.rs:40 (record cites farfieldd.rs:65-68, which shows only the Linux-only bail).
 
 ## collector-macos-signing-ident-unsanitized (DefeatedBaboon)
@@ -60,7 +62,7 @@ Phase 5. Fingerprint -> corrections.
 - Evidence entry citing `Err(_) => (None, false)` at linux.rs:334 is actually at :337 (readlink block spans 329-338; entrypoint anchor :329 correct).
 
 ## engine/ai.rs/spawned-pids/pid-reuse-without-start-binding (DivineQuokka)
-- `Verdict::Sending` return at ai.rs:623-624 (record cites 622-624).
+- `Verdict::Sending` return at ai.rs:623-624 (record cites 622-624). **[APPLIED]**
 
 ## engine/mod.rs/worst_identity/unsigned-member-not-downgraded (ArchitecturalSwordfish)
 - `static_identity` body is ~61-97 rather than cited 62-99.
@@ -70,13 +72,13 @@ Phase 5. Fingerprint -> corrections.
 - scripts/farfieldd-integration.sh all_users assertion at :173 (for-loop naming it at :172); :168-182 is the caps/UDP-bytes block, not pid attribution (pid assertions :223-261).
 
 ## farfieldd-requester-pid-namespace-identity (EasyMollusk)
-- Description parenthetical cites loosens arm at daemon.rs:251, but :251 is the restricts arm; loosens arm is :252.
+- Description parenthetical cites loosens arm at daemon.rs:251, but :251 is the restricts arm; loosens arm is :252. **[APPLIED]**
 - Hook enumeration at ebpf.rs:13-14 (cited :14-17); :21-23 exact.
 
 ## paths-farfieldd-socket-unscoped-demo-connect (InquisitiveTurtle)
 - shield_socket home default at paths.rs:67 (not :66).
-- demo ollama pair at demo.rs:41-42 (not :42-43).
-- config lan/near defaults at config.rs:99-100, NotFound->default at :120 (record cites :100-101/:119-122).
+- demo ollama pair at demo.rs:41-42 (not :42-43). **[APPLIED]**
+- config lan/near defaults at config.rs:99-100, NotFound->default at :120 (record cites :100-101/:119-122). **[APPLIED]**
 - cli.rs demo docs at :31-33 (evidence :31 exact).
 - systemd RuntimeDirectory at :29-30.
 - tests/cli.rs FARFIELD_SHIELD_SOCKET at :34.
@@ -88,7 +90,7 @@ Phase 5. Fingerprint -> corrections.
 - IdentityResolver cache citation "(lines 27, 54-62)"/"(58-62)" covers TTL (:27) and lookup (:57-61) but not the cache write (~:77); both claims remain substantively true.
 
 ## shield-hostname-remote-skip-block-cut (RealisticDolphin)
-- non-hostPort guard at FilterDataProvider.swift:274 (record says 275).
+- non-hostPort guard at FilterDataProvider.swift:274 (record says 275). **[APPLIED]**
 - `.pass`->`.allow()` mapping sits at handleNewFlow lines 96-97 (record anchors to lines 9-10/137-138, which document the same contract).
 - `RulesTests.swift` lives at `shield/Tests/ShieldCoreTests/RulesTests.swift` (record cites by basename only); lines 37-46 = `testUnknownRemoteFailsClosed` exact.
 
@@ -105,11 +107,11 @@ Phase 5. Fingerprint -> corrections.
 - The `guard mayChange` console-user gate is ShieldService.swift:93-96, not ":100-102" (description/evidence/claimed_root_cause).
 
 ## shield/flow-id-restart-collision (SimilarBear)
-- `next += 1` is at FilterDataProvider.swift:231 (record cites :229).
+- `next += 1` is at FilterDataProvider.swift:231 (record cites :229). **[APPLIED]**
 - TUI collector construction at src/tui/mod.rs:922 (:921 is the `else` branch); CLI `observe()` path is sample-bounded rather than full CLI lifetime — wording, not substance.
 
 ## shield/rules-no-cardinality-cap (PrincipalLobster)
-- `maxLine` is at Protocol.swift:16, not :17 as cited in three places (value 4 MiB and semantics unaffected).
+- `maxLine` is at Protocol.swift:16, not :17 as cited in three places (value 4 MiB and semantics unaffected). **[APPLIED]**
 
 ## shield/rules-persist-tmp-exposure (PlasticSpider)
 - ServiceTests evidence says ":39-40" but the 0600 assertion is line 39 (line 40 constructs the reload instance); the cited anchor line 39 is correct.
@@ -121,10 +123,10 @@ Phase 5. Fingerprint -> corrections.
 - parse_process doc comment at :154 (cited :155).
 
 ## src/enforce/plan.rs:dest-match-cost-unbounded (ScaredCondor)
-- MAX_OWNERS/MAX_DESTS constants at src/collector/ebpf.rs:69-70 (record cites 70-72).
-- farfieldd non-Linux gate is `#[cfg(not(target_os = "linux"))]` at src/bin/farfieldd.rs:65, bail at :68 (record cites 67-70).
+- MAX_OWNERS/MAX_DESTS constants at src/collector/ebpf.rs:69-70 (record cites 70-72). **[APPLIED]**
+- farfieldd non-Linux gate is `#[cfg(not(target_os = "linux"))]` at src/bin/farfieldd.rs:65, bail at :68 (record cites 67-70). **[WRONG]** the bail is at :67; not applied.
 
 ## src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity (ScaryMarlin)
-- Default `list` filter at src/cli.rs:339 (record cites :338).
-- is_clean doc comment starts at src/snapshot.rs:164 (record cites :165-166).
+- Default `list` filter at src/cli.rs:339 (record cites :338). **[APPLIED]**
+- is_clean doc comment starts at src/snapshot.rs:164 (record cites :165-166). **[APPLIED]**
 - `ServiceId::parse` is also invoked for Shield events/enforce rules (not only service_hint/helper).

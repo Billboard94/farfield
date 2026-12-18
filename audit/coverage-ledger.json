@@ -45,10 +45,71 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 2,
-    "status": "covered",
-    "agent_id": "hunter-supply-infra",
+    "attempts": [
+      {
+        "wave": 2,
+        "status": "covered",
+        "agent_id": "hunter-supply-infra",
+        "reviewed_paths": [
+          ".github/workflows/ci.yml",
+          ".github/workflows/release.yml",
+          ".github/workflows/seal.yml"
+        ],
+        "local_checks": [
+          {
+            "agent_id": "hunter-supply-infra",
+            "reviewed_paths": [
+              ".github/workflows/ci.yml",
+              ".github/workflows/release.yml",
+              ".github/workflows/seal.yml"
+            ],
+            "invariant": "Untrusted (fork/PR/issue) code never runs in a workflow holding write permissions, secrets, or deployment authority",
+            "method": "source",
+            "result": "ci.yml (push + pull_request) has top-level permissions contents:read and no secrets.*/vars.* references (grep across .github found only github.token in release.yml:111 and seal.yml:37); fork PR code therefore runs on ephemeral runners with a read-only token and no secrets. release.yml triggers only on v* tag pushes (write-access principals); seal.yml only on workflow_dispatch with a hard GITHUB_REF=refs/heads/main check (seal.yml:44). No pull_request_target, workflow_run, or reusable-workflow uses exist. No untrusted-code-in-privileged-workflow boundary is crossed from source.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-supply-infra",
+            "reviewed_paths": [
+              ".github/workflows/release.yml",
+              ".github/workflows/seal.yml"
+            ],
+            "invariant": "Attacker-influenced strings (tag names, dispatch inputs) do not enter shell commands or action inputs unvalidated",
+            "method": "source",
+            "result": "Tag names are regex-validated before use: release.yml:30 validates GITHUB_REF_NAME and gates the linux/draft jobs via needs:asn; seal.yml:45 validates TAG and :44 pins the dispatch ref. seal.yml:49 interpolates inputs.tag into checkout ref only after validation. All shell uses are quoted (\"$GITHUB_REF_NAME\", \"$TAG\", \"$f\"); no ${{ }} expression appears inside any run: block. No command/expression confusion path.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-supply-infra",
+            "reviewed_paths": [
+              ".github/workflows/release.yml",
+              ".github/workflows/seal.yml"
+            ],
+            "invariant": "Released artifacts are bound to a trusted producer and the signing identity is pinned",
+            "method": "source",
+            "result": "seal.yml verifies build provenance for every Linux asset with --signer-workflow <repo>/.github/workflows/release.yml and --source-ref refs/tags/$TAG (seal.yml:70-77), requires the exact expected asset set (seal.yml:62-64), validates Developer ID team 2363CD2MP7 + hardened runtime + notarisation (+ stapler for Shield) on macOS artifacts (seal.yml:78-104), signs SHA256SUMS keyless via Sigstore, and the published notes pin the cosign certificate identity to seal.yml@refs/heads/main with the OIDC issuer (seal.yml:125-127). The human draft-review gate before publishing is documented (release.yml:10). Reviewer enforcement on the 'release' environment is a repository setting (deployment fact) and is not load-bearing for any source-visible check.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-supply-infra",
+            "reviewed_paths": [
+              ".github/workflows/release.yml",
+              ".github/workflows/ci.yml"
+            ],
+            "invariant": "Cross-job artifact and cache channels do not mix trust between untrusted and protected runs",
+            "method": "source",
+            "result": "The asn artifact is produced and consumed within one release.yml run (release.yml:38-41, 61-64); download-artifact without run-id is scoped to the current run. ci.yml's rust-cache is keyed per repo/job/lockfile; poisoning would require cargo's own checksum/fingerprint validation to be bypassed, and no released artifact is consumed from cache. No persisted channel crossing between untrusted and protected events is visible in source.",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
     "reviewed_paths": [
       ".github/workflows/ci.yml",
       ".github/workflows/release.yml",
@@ -56,52 +117,21 @@
     ],
     "local_checks": [
       {
-        "agent_id": "hunter-supply-infra",
+        "agent_id": "verifier-run1",
         "reviewed_paths": [
           ".github/workflows/ci.yml",
           ".github/workflows/release.yml",
           ".github/workflows/seal.yml"
         ],
-        "invariant": "Untrusted (fork/PR/issue) code never runs in a workflow holding write permissions, secrets, or deployment authority",
+        "invariant": "Untrusted workflow steps cannot read repository credentials.",
         "method": "source",
-        "result": "ci.yml (push + pull_request) has top-level permissions contents:read and no secrets.*/vars.* references (grep across .github found only github.token in release.yml:111 and seal.yml:37); fork PR code therefore runs on ephemeral runners with a read-only token and no secrets. release.yml triggers only on v* tag pushes (write-access principals); seal.yml only on workflow_dispatch with a hard GITHUB_REF=refs/heads/main check (seal.yml:44). No pull_request_target, workflow_run, or reusable-workflow uses exist. No untrusted-code-in-privileged-workflow boundary is crossed from source.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-supply-infra",
-        "reviewed_paths": [
-          ".github/workflows/release.yml",
-          ".github/workflows/seal.yml"
-        ],
-        "invariant": "Attacker-influenced strings (tag names, dispatch inputs) do not enter shell commands or action inputs unvalidated",
-        "method": "source",
-        "result": "Tag names are regex-validated before use: release.yml:30 validates GITHUB_REF_NAME and gates the linux/draft jobs via needs:asn; seal.yml:45 validates TAG and :44 pins the dispatch ref. seal.yml:49 interpolates inputs.tag into checkout ref only after validation. All shell uses are quoted (\"$GITHUB_REF_NAME\", \"$TAG\", \"$f\"); no ${{ }} expression appears inside any run: block. No command/expression confusion path.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-supply-infra",
-        "reviewed_paths": [
-          ".github/workflows/release.yml",
-          ".github/workflows/seal.yml"
-        ],
-        "invariant": "Released artifacts are bound to a trusted producer and the signing identity is pinned",
-        "method": "source",
-        "result": "seal.yml verifies build provenance for every Linux asset with --signer-workflow <repo>/.github/workflows/release.yml and --source-ref refs/tags/$TAG (seal.yml:70-77), requires the exact expected asset set (seal.yml:62-64), validates Developer ID team 2363CD2MP7 + hardened runtime + notarisation (+ stapler for Shield) on macOS artifacts (seal.yml:78-104), signs SHA256SUMS keyless via Sigstore, and the published notes pin the cosign certificate identity to seal.yml@refs/heads/main with the OIDC issuer (seal.yml:125-127). The human draft-review gate before publishing is documented (release.yml:10). Reviewer enforcement on the 'release' environment is a repository setting (deployment fact) and is not load-bearing for any source-visible check.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-supply-infra",
-        "reviewed_paths": [
-          ".github/workflows/release.yml",
-          ".github/workflows/ci.yml"
-        ],
-        "invariant": "Cross-job artifact and cache channels do not mix trust between untrusted and protected runs",
-        "method": "source",
-        "result": "The asn artifact is produced and consumed within one release.yml run (release.yml:38-41, 61-64); download-artifact without run-id is scoped to the current run. ci.yml's rust-cache is keyed per repo/job/lockfile; poisoning would require cargo's own checksum/fingerprint validation to be bypassed, and no released artifact is consumed from cache. No persisted channel crossing between untrusted and protected events is visible in source.",
+        "result": "No checkout sets persist-credentials: false; bounded by a read-only token.",
         "artifact": null
       }
     ],
-    "result_fingerprints": [],
+    "result_fingerprints": [
+      "workflows/checkout-persist-credentials"
+    ],
     "unresolved": [],
     "bookkeeping": {
       "label": "supply-ci-workflows"
@@ -194,6 +224,58 @@
     "unresolved": [],
     "bookkeeping": {
       "label": "supply-asn-download"
+    }
+  },
+  {
+    "coverage_id": "SPEC.md%23identity%20and%20platform%20claims::SPEC.md%23parity%20with%20ServiceID.derive%20and%20package%20targets::docs::ATTACK-CLASSES.md%23Obvious%20things",
+    "canonical_refs": {
+      "surface": "SPEC.md#identity and platform claims",
+      "boundary": "SPEC.md#parity with ServiceID.derive and package targets",
+      "subsystem": "docs",
+      "attack_class": "ATTACK-CLASSES.md#Obvious things"
+    },
+    "surface": "SPEC.md#identity and platform claims",
+    "boundary": "SPEC.md#parity with ServiceID.derive and package targets",
+    "subsystem": "docs",
+    "attack_class": "ATTACK-CLASSES.md#Obvious things",
+    "starting_paths": [
+      "SPEC.md",
+      "shield/Sources/ShieldCore/ServiceID.swift",
+      "shield/Package.swift"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Obvious things",
+    "selected_companion_blocks": [],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "SPEC.md",
+      "shield/Sources/ShieldCore/ServiceID.swift",
+      "shield/Package.swift"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "SPEC.md",
+          "shield/Sources/ShieldCore/ServiceID.swift",
+          "shield/Package.swift"
+        ],
+        "invariant": "The specification matches the shipped behaviour.",
+        "method": "source",
+        "result": "Two contradictions (unsigned identity, macOS floor).",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "SPEC.md/identity-and-platform-drift"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
     }
   },
   {
@@ -344,90 +426,116 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 2,
-    "status": "candidate",
-    "agent_id": "hunter-supply-infra",
-    "reviewed_paths": [
-      "contrib/systemd/farfieldd.service",
-      "docs/farfieldd.md",
-      "src/bin/farfieldd.rs",
-      "contrib/systemd/farfieldd-ebpf.conf",
-      "src/collector/linux.rs",
-      "src/doctor.rs",
-      "scripts/farfieldd-integration.sh",
-      "src/daemon.rs",
-      "contrib/systemd/farfield.sysusers",
-      "contrib/debian/postinst",
-      "contrib/rpm/post_install.sh"
-    ],
-    "local_checks": [
+    "attempts": [
       {
+        "wave": 2,
+        "status": "candidate",
         "agent_id": "hunter-supply-infra",
         "reviewed_paths": [
           "contrib/systemd/farfieldd.service",
           "docs/farfieldd.md",
-          "src/bin/farfieldd.rs"
-        ],
-        "invariant": "The base unit's capability bounding set matches the documented need for cross-user attribution, and any deviation is surfaced",
-        "method": "source",
-        "result": "Base unit grants CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH (farfieldd.service:23), matching the unit comment (:20) and docs/farfieldd.md:196-197 ('reading other users' fd tables and /proc/<pid>/exe'). The daemon never verifies effective capabilities (no capget/CapEff anywhere in src; farfieldd.rs:26-28 only warns when not root), so a shrunk bounding set would not fail loudly.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-supply-infra",
-        "reviewed_paths": [
+          "src/bin/farfieldd.rs",
           "contrib/systemd/farfieldd-ebpf.conf",
-          "contrib/systemd/farfieldd.service",
           "src/collector/linux.rs",
           "src/doctor.rs",
-          "scripts/farfieldd-integration.sh"
-        ],
-        "invariant": "The opt-in eBPF drop-in extends, not replaces, the base capability bounding set",
-        "method": "source",
-        "result": "farfieldd-ebpf.conf:14 assigns CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN; under systemd drop-in semantics a scalar assignment replaces the base value, dropping CAP_SYS_PTRACE/CAP_DAC_READ_SEARCH that cross-user /proc attribution needs. scan_fds silently skips /proc/<pid>/fd read failures (linux.rs:270) and all_users is computed from geteuid()==0 alone (linux.rs:696-698), so doctor keeps asserting full attribution (doctor.rs:207). Returned as a needs_validation candidate: the decisive facts (systemd replacement semantics, kernel cap gating, runtime degradation) are platform behavior not settleable from this source-only macOS host.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-supply-infra",
-        "reviewed_paths": [
-          "contrib/systemd/farfieldd.service",
+          "scripts/farfieldd-integration.sh",
           "src/daemon.rs",
-          "scripts/farfieldd-integration.sh"
-        ],
-        "invariant": "UMask=0077 does not lock out the farfield group from the daemon socket",
-        "method": "source",
-        "result": "bind() explicitly sets the socket to 0660 and fixes the group when needed (daemon.rs:433-449, comment acknowledges UMask=0077); the CI integration script asserts mode '660 root farfield' (farfieldd-integration.sh:40-41). Control holds; UMask/RuntimeDirectoryMode interaction is settled by source.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-supply-infra",
-        "reviewed_paths": [
-          "contrib/systemd/farfieldd.service",
-          "src/daemon.rs",
-          "src/bin/farfieldd.rs"
-        ],
-        "invariant": "RestrictAddressFamilies/IPAddressDeny enforce P1 (farfieldd opens no network connections)",
-        "method": "source",
-        "result": "Unit sets RestrictAddressFamilies=AF_UNIX AF_NETLINK and IPAddressDeny=any (farfieldd.service:35-36); the daemon binds only the AF_UNIX socket (daemon.rs:435) and uses AF_NETLINK sock_diag; no AF_INET use in the daemon path. Consistent with P1.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-supply-infra",
-        "reviewed_paths": [
           "contrib/systemd/farfield.sysusers",
           "contrib/debian/postinst",
           "contrib/rpm/post_install.sh"
         ],
-        "invariant": "The farfield group the socket gate relies on is created at install",
+        "local_checks": [
+          {
+            "agent_id": "hunter-supply-infra",
+            "reviewed_paths": [
+              "contrib/systemd/farfieldd.service",
+              "docs/farfieldd.md",
+              "src/bin/farfieldd.rs"
+            ],
+            "invariant": "The base unit's capability bounding set matches the documented need for cross-user attribution, and any deviation is surfaced",
+            "method": "source",
+            "result": "Base unit grants CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH (farfieldd.service:23), matching the unit comment (:20) and docs/farfieldd.md:196-197 ('reading other users' fd tables and /proc/<pid>/exe'). The daemon never verifies effective capabilities (no capget/CapEff anywhere in src; farfieldd.rs:26-28 only warns when not root), so a shrunk bounding set would not fail loudly.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-supply-infra",
+            "reviewed_paths": [
+              "contrib/systemd/farfieldd-ebpf.conf",
+              "contrib/systemd/farfieldd.service",
+              "src/collector/linux.rs",
+              "src/doctor.rs",
+              "scripts/farfieldd-integration.sh"
+            ],
+            "invariant": "The opt-in eBPF drop-in extends, not replaces, the base capability bounding set",
+            "method": "source",
+            "result": "farfieldd-ebpf.conf:14 assigns CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN; under systemd drop-in semantics a scalar assignment replaces the base value, dropping CAP_SYS_PTRACE/CAP_DAC_READ_SEARCH that cross-user /proc attribution needs. scan_fds silently skips /proc/<pid>/fd read failures (linux.rs:270) and all_users is computed from geteuid()==0 alone (linux.rs:696-698), so doctor keeps asserting full attribution (doctor.rs:207). Returned as a needs_validation candidate: the decisive facts (systemd replacement semantics, kernel cap gating, runtime degradation) are platform behavior not settleable from this source-only macOS host.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-supply-infra",
+            "reviewed_paths": [
+              "contrib/systemd/farfieldd.service",
+              "src/daemon.rs",
+              "scripts/farfieldd-integration.sh"
+            ],
+            "invariant": "UMask=0077 does not lock out the farfield group from the daemon socket",
+            "method": "source",
+            "result": "bind() explicitly sets the socket to 0660 and fixes the group when needed (daemon.rs:433-449, comment acknowledges UMask=0077); the CI integration script asserts mode '660 root farfield' (farfieldd-integration.sh:40-41). Control holds; UMask/RuntimeDirectoryMode interaction is settled by source.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-supply-infra",
+            "reviewed_paths": [
+              "contrib/systemd/farfieldd.service",
+              "src/daemon.rs",
+              "src/bin/farfieldd.rs"
+            ],
+            "invariant": "RestrictAddressFamilies/IPAddressDeny enforce P1 (farfieldd opens no network connections)",
+            "method": "source",
+            "result": "Unit sets RestrictAddressFamilies=AF_UNIX AF_NETLINK and IPAddressDeny=any (farfieldd.service:35-36); the daemon binds only the AF_UNIX socket (daemon.rs:435) and uses AF_NETLINK sock_diag; no AF_INET use in the daemon path. Consistent with P1.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-supply-infra",
+            "reviewed_paths": [
+              "contrib/systemd/farfield.sysusers",
+              "contrib/debian/postinst",
+              "contrib/rpm/post_install.sh"
+            ],
+            "invariant": "The farfield group the socket gate relies on is created at install",
+            "method": "source",
+            "result": "farfield.sysusers creates 'g farfield -'; postinst:6 and post_install.sh:1 fall back to groupadd --system when systemd-sysusers is unavailable. Group creation does not depend on any lower-trust input.",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [
+          "farfieldd-ebpf-dropin-capability-bounding-set-replacement"
+        ],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
+    "status": "covered",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "contrib/systemd/farfieldd.service",
+      "contrib/systemd/farfieldd-ebpf.conf"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "contrib/systemd/farfieldd.service",
+          "contrib/systemd/farfieldd-ebpf.conf"
+        ],
+        "invariant": "The eBPF drop-in keeps the base unit's capabilities.",
         "method": "source",
-        "result": "farfield.sysusers creates 'g farfield -'; postinst:6 and post_install.sh:1 fall back to groupadd --system when systemd-sysusers is unavailable. Group creation does not depend on any lower-trust input.",
+        "result": "systemd.exec(5): repeated CapabilityBoundingSet assignments merge by OR (X14). The drop-in adds CAP_BPF/CAP_NET_ADMIN; the lead farfieldd-ebpf-dropin-capability-bounding-set-replacement is rejected.",
         "artifact": null
       }
     ],
-    "result_fingerprints": [
-      "farfieldd-ebpf-dropin-capability-bounding-set-replacement"
-    ],
+    "result_fingerprints": [],
     "unresolved": [],
     "bookkeeping": {
       "label": "supply-systemd-hardening"
@@ -592,33 +700,110 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 2,
-    "status": "covered",
-    "agent_id": "hunter-supply-scripts",
-    "reviewed_paths": [
-      "scripts/privacy-check.sh",
-      ".github/workflows/ci.yml",
-      ".github/workflows/release.yml"
-    ],
-    "local_checks": [
+    "attempts": [
       {
+        "wave": 2,
+        "status": "covered",
         "agent_id": "hunter-supply-scripts",
         "reviewed_paths": [
           "scripts/privacy-check.sh",
           ".github/workflows/ci.yml",
           ".github/workflows/release.yml"
         ],
-        "invariant": "The privacy gate must reject resolver/outbound-socket source code and resolver/capture binary symbols, and must be wired into CI and both release paths",
+        "local_checks": [
+          {
+            "agent_id": "hunter-supply-scripts",
+            "reviewed_paths": [
+              "scripts/privacy-check.sh",
+              ".github/workflows/ci.yml",
+              ".github/workflows/release.yml"
+            ],
+            "invariant": "The privacy gate must reject resolver/outbound-socket source code and resolver/capture binary symbols, and must be wired into CI and both release paths",
+            "method": "source",
+            "result": "privacy-check.sh greps src/**/*.rs (excluding tests.rs — all three tests.rs files are cfg(test)-gated `mod tests`, verified not shipped) after stripping #[cfg(test)] blocks and // comments, for getaddrinfo|gethostbyaddr|gethostbyname|getnameinfo|TcpStream::connect|UdpSocket::bind|ToSocketAddrs|to_socket_addrs; the nm undefined-symbol check matches resolver symbols (getaddrinfo, gethostbyname*, gethostbyaddr, getnameinfo, res_*query/search/ninit, DNSService*, CFHostStartInfoResolution) and pcap_ symbols, with the `(^|[ _])` boundary handling macOS `_`-prefixed symbols and GNU/BSD nm fallbacks. Wiring verified: ci.yml:37-40 (farfield + farfieldd), release.yml:67-70 (both binaries), release-macos.sh:44 (universal macOS binary). Hits fail closed; the binary-missing skip path is unreachable in current wiring because builds precede the check. cargo-deny bans HTTP/TLS/DNS/pcap/telemetry crates by name (deny.toml:38-78). Scope gaps (raw syscalls, TcpListener::bind, UdpSocket::connect) recorded as hardening: a bypass there requires deliberate hand-written libc code — a code-review concern with no runtime attacker-controllable principal, so not a candidate under the candidate gate.",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "scripts/privacy-check.sh"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "scripts/privacy-check.sh"
+        ],
+        "invariant": "The privacy gate fails when it cannot check and matches resolver imports on every platform.",
         "method": "source",
-        "result": "privacy-check.sh greps src/**/*.rs (excluding tests.rs — all three tests.rs files are cfg(test)-gated `mod tests`, verified not shipped) after stripping #[cfg(test)] blocks and // comments, for getaddrinfo|gethostbyaddr|gethostbyname|getnameinfo|TcpStream::connect|UdpSocket::bind|ToSocketAddrs|to_socket_addrs; the nm undefined-symbol check matches resolver symbols (getaddrinfo, gethostbyname*, gethostbyaddr, getnameinfo, res_*query/search/ninit, DNSService*, CFHostStartInfoResolution) and pcap_ symbols, with the `(^|[ _])` boundary handling macOS `_`-prefixed symbols and GNU/BSD nm fallbacks. Wiring verified: ci.yml:37-40 (farfield + farfieldd), release.yml:67-70 (both binaries), release-macos.sh:44 (universal macOS binary). Hits fail closed; the binary-missing skip path is unreachable in current wiring because builds precede the check. cargo-deny bans HTTP/TLS/DNS/pcap/telemetry crates by name (deny.toml:38-78). Scope gaps (raw syscalls, TcpListener::bind, UdpSocket::connect) recorded as hardening: a bypass there requires deliberate hand-written libc code — a code-review concern with no runtime attacker-controllable principal, so not a candidate under the candidate gate.",
+        "result": "Three branches pass vacuously; the $-anchored pattern misses versioned ELF symbols.",
         "artifact": null
       }
     ],
-    "result_fingerprints": [],
+    "result_fingerprints": [
+      "scripts/privacy-check.sh/vacuous-symbol-gate"
+    ],
     "unresolved": [],
     "bookkeeping": {
       "label": "privacy-gate-coverage"
+    }
+  },
+  {
+    "coverage_id": "scripts%2Frelease-macos.sh%23clean-tree%20guard::scripts%2Frelease-macos.sh%23untracked%20files%20in%20signed%20builds::scripts::SUPPLY-CHAIN-AND-RELEASE.md%23Build-context%20inclusion",
+    "canonical_refs": {
+      "surface": "scripts/release-macos.sh#clean-tree guard",
+      "boundary": "scripts/release-macos.sh#untracked files in signed builds",
+      "subsystem": "scripts",
+      "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Build-context inclusion"
+    },
+    "surface": "scripts/release-macos.sh#clean-tree guard",
+    "boundary": "scripts/release-macos.sh#untracked files in signed builds",
+    "subsystem": "scripts",
+    "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Build-context inclusion",
+    "starting_paths": [
+      "scripts/release-macos.sh",
+      "shield/project.yml"
+    ],
+    "ordinary_attack_class_block": null,
+    "selected_companion_blocks": [
+      "SUPPLY-CHAIN-AND-RELEASE.md#Build-context inclusion"
+    ],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "scripts/release-macos.sh",
+      "shield/project.yml"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "scripts/release-macos.sh",
+          "shield/project.yml"
+        ],
+        "invariant": "Only committed sources are signed and notarised.",
+        "method": "source",
+        "result": "git diff ignores untracked files that Cargo and xcodegen pick up.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "scripts/release-macos.sh/clean-tree-ignores-untracked"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
     }
   },
   {
@@ -953,105 +1138,136 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 1,
-    "status": "candidate",
-    "agent_id": "hunter-shield-enforce",
-    "reviewed_paths": [
-      "shield/Filter/FilterDataProvider.swift",
-      "shield/Sources/ShieldCore/Rules.swift",
-      "shield/Tests/ShieldCoreTests/RulesTests.swift",
-      "shield/Filter/IdentityResolver.swift",
-      "docs/shield.md",
-      "SPEC.md",
-      "src/report.rs",
-      "src/doctor.rs",
-      "shield/Sources/ShieldCore/ServiceID.swift",
-      "shield/Tests/ShieldCoreTests/ServiceTests.swift",
-      "shield/Sources/ShieldCore/ShieldService.swift",
-      "shield/Filter/XPCServer.swift",
-      "shield/Support/Filter-Info.plist",
-      "shield/Support/Filter.entitlements",
-      "shield/project.yml"
-    ],
-    "local_checks": [
+    "attempts": [
       {
+        "wave": 1,
+        "status": "candidate",
         "agent_id": "hunter-shield-enforce",
         "reviewed_paths": [
           "shield/Filter/FilterDataProvider.swift",
           "shield/Sources/ShieldCore/Rules.swift",
-          "shield/Tests/ShieldCoreTests/RulesTests.swift"
-        ],
-        "invariant": "Every far-field verdict on a socket flow resolves fail-closed when identity or remote is unknown: blocked destinations checked first, unknown remote counts as far field, unknown identity dropped while any silence/airlock is in force (docs/shield.md:45, FilterDataProvider.swift:146).",
-        "method": "source",
-        "result": "Holds for socket flows with a numeric remote: isBlocked checked before identity (FilterDataProvider.swift:160), zone defaults to .far when remote is nil (line 158), unknown identity drops while hasIdentityRules (line 170; Rules.swift:95), decide treats nil remote as far (Rules.swift:80; RulesTests.swift:37-46), evicted/unknown flows re-evaluate rather than pass (FilterDataProvider.swift:192-193). Two fail-open exceptions found: non-socket flows (line 154) and hostname/nil-remote far flows (line 183) — candidates shield-nonsocket-traffic-unfiltered and shield-hostname-remote-skip-block-cut.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-shield-enforce",
-        "reviewed_paths": [
-          "shield/Sources/ShieldCore/Rules.swift",
-          "shield/Filter/IdentityResolver.swift",
           "shield/Tests/ShieldCoreTests/RulesTests.swift",
-          "docs/shield.md",
-          "SPEC.md"
-        ],
-        "invariant": "Airlock covers the airlocked runtime and all its descendants (SPEC.md:451, SPEC.md:497, SPEC.md:692).",
-        "method": "source",
-        "result": "Descendant scope is a ppid-walk ancestor list truncated at launchd (IdentityResolver.swift:86-95, `while pid > 1`) and cached 300 s per (pid, pidversion) (lines 27, 54-62). A reparented descendant (double-fork) or launchd/XPC-launched descendant has ppid=1, so its ancestor list is empty and decide allows its far-field traffic (Rules.swift:85). Direct-child case pinned by RulesTests.swift:25; reparented case untested and unreachable at unit level. The same empty-ancestors gap defeats restricts() (Rules.swift:99-101; ShieldService.swift:141-150). Candidate shield-airlock-ppid-ancestry-escape.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-shield-enforce",
-        "reviewed_paths": [
-          "shield/Filter/FilterDataProvider.swift",
-          "SPEC.md",
-          "docs/shield.md",
-          "src/report.rs",
-          "src/doctor.rs"
-        ],
-        "invariant": "F-ACT-3: silencing a service cuts its existing far-field flows mid-stream (SPEC.md:364; SPEC.md:806 specifies peekInboundBytes:0/peekOutboundBytes:0).",
-        "method": "source",
-        "result": "stillAllowed re-checks rules at every data callback (FilterDataProvider.swift:192-200), and the flow table keeps service identity past process exit, but callbacks are throttled by peekWindow = 1<<20 (lines 30, 99-100, 118) versus SPEC.md:806's zero-peek design; SPEC's fallback ('state it in doctor') is not implemented — no peek mention in src/report.rs:15-22 LIMITATIONS, src/doctor.rs, or docs/shield.md, while docs/shield.md:151 claims mid-download cut unconditionally. Candidate shield-f3-peek-window-1mib.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-shield-enforce",
-        "reviewed_paths": [
           "shield/Filter/IdentityResolver.swift",
+          "docs/shield.md",
+          "SPEC.md",
+          "src/report.rs",
+          "src/doctor.rs",
           "shield/Sources/ShieldCore/ServiceID.swift",
-          "shield/Tests/ShieldCoreTests/ServiceTests.swift"
-        ],
-        "invariant": "Service identity cannot be inherited by a reused pid, a forged/copied bundle id, or an edited Info.plist; delegated traffic is attributed to the originating app (SPEC.md §6.5).",
-        "method": "source",
-        "result": "Holds: identity cache keyed on (pid, pidversion) (IdentityResolver.swift:54-58); running-code facts from SecCode with the flow's audit token, returning nil on a stale token instead of falling back to the pid (lines 123-142); bundle id used only when the bundle's own valid signature vouches for the running code (line 113; ServiceID.swift:137-142); platform bundle id dropped off the sealed volume (ServiceID.swift:80); unsigned/adhoc/invalid code identified by path, so same-path replacement stays silenced. Delegation: owner = sourceAppAuditToken identity when it resolves to a different pid, else source process, fail-safe on unresolvable tokens (FilterDataProvider.swift:173-177). A silenced daemon talking for an unsilenced app is attributed to the app by design, not a bypass.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-shield-enforce",
-        "reviewed_paths": [
-          "shield/Filter/FilterDataProvider.swift",
+          "shield/Tests/ShieldCoreTests/ServiceTests.swift",
           "shield/Sources/ShieldCore/ShieldService.swift",
-          "shield/Sources/ShieldCore/Rules.swift",
-          "shield/Tests/ShieldCoreTests/ServiceTests.swift"
-        ],
-        "invariant": "Rule state feeding verdicts is fresh: external rules-file changes picked up within ~1 s, and silence expiry is time-checked at decision time, not only at expire().",
-        "method": "source",
-        "result": "Holds: reloadIfChanged on a 1 s timer (FilterDataProvider.swift:49-58; ShieldService.swift:155-169; ServiceTests.swift:46-58 pins own-write-not-reloaded and deletion-releases-all); activeSilence time-checks `until` at decide (Rules.swift:90-92; RulesTests.swift:65-72); expired silences over-count in hasIdentityRules only in the fail-closed (over-drop) direction; persist failure affects only durability, not in-memory enforcement.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-shield-enforce",
-        "reviewed_paths": [
-          "shield/Filter/FilterDataProvider.swift",
           "shield/Filter/XPCServer.swift",
           "shield/Support/Filter-Info.plist",
           "shield/Support/Filter.entitlements",
           "shield/project.yml"
         ],
-        "invariant": "The filter's lifecycle and XPC activation match enforcement lifecycle, and the extension accepts only the same-team bridge (fail-closed).",
+        "local_checks": [
+          {
+            "agent_id": "hunter-shield-enforce",
+            "reviewed_paths": [
+              "shield/Filter/FilterDataProvider.swift",
+              "shield/Sources/ShieldCore/Rules.swift",
+              "shield/Tests/ShieldCoreTests/RulesTests.swift"
+            ],
+            "invariant": "Every far-field verdict on a socket flow resolves fail-closed when identity or remote is unknown: blocked destinations checked first, unknown remote counts as far field, unknown identity dropped while any silence/airlock is in force (docs/shield.md:45, FilterDataProvider.swift:146).",
+            "method": "source",
+            "result": "Holds for socket flows with a numeric remote: isBlocked checked before identity (FilterDataProvider.swift:160), zone defaults to .far when remote is nil (line 158), unknown identity drops while hasIdentityRules (line 170; Rules.swift:95), decide treats nil remote as far (Rules.swift:80; RulesTests.swift:37-46), evicted/unknown flows re-evaluate rather than pass (FilterDataProvider.swift:192-193). Two fail-open exceptions found: non-socket flows (line 154) and hostname/nil-remote far flows (line 183) — candidates shield-nonsocket-traffic-unfiltered and shield-hostname-remote-skip-block-cut.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-shield-enforce",
+            "reviewed_paths": [
+              "shield/Sources/ShieldCore/Rules.swift",
+              "shield/Filter/IdentityResolver.swift",
+              "shield/Tests/ShieldCoreTests/RulesTests.swift",
+              "docs/shield.md",
+              "SPEC.md"
+            ],
+            "invariant": "Airlock covers the airlocked runtime and all its descendants (SPEC.md:451, SPEC.md:497, SPEC.md:692).",
+            "method": "source",
+            "result": "Descendant scope is a ppid-walk ancestor list truncated at launchd (IdentityResolver.swift:86-95, `while pid > 1`) and cached 300 s per (pid, pidversion) (lines 27, 54-62). A reparented descendant (double-fork) or launchd/XPC-launched descendant has ppid=1, so its ancestor list is empty and decide allows its far-field traffic (Rules.swift:85). Direct-child case pinned by RulesTests.swift:25; reparented case untested and unreachable at unit level. The same empty-ancestors gap defeats restricts() (Rules.swift:99-101; ShieldService.swift:141-150). Candidate shield-airlock-ppid-ancestry-escape.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-shield-enforce",
+            "reviewed_paths": [
+              "shield/Filter/FilterDataProvider.swift",
+              "SPEC.md",
+              "docs/shield.md",
+              "src/report.rs",
+              "src/doctor.rs"
+            ],
+            "invariant": "F-ACT-3: silencing a service cuts its existing far-field flows mid-stream (SPEC.md:364; SPEC.md:806 specifies peekInboundBytes:0/peekOutboundBytes:0).",
+            "method": "source",
+            "result": "stillAllowed re-checks rules at every data callback (FilterDataProvider.swift:192-200), and the flow table keeps service identity past process exit, but callbacks are throttled by peekWindow = 1<<20 (lines 30, 99-100, 118) versus SPEC.md:806's zero-peek design; SPEC's fallback ('state it in doctor') is not implemented — no peek mention in src/report.rs:15-22 LIMITATIONS, src/doctor.rs, or docs/shield.md, while docs/shield.md:151 claims mid-download cut unconditionally. Candidate shield-f3-peek-window-1mib.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-shield-enforce",
+            "reviewed_paths": [
+              "shield/Filter/IdentityResolver.swift",
+              "shield/Sources/ShieldCore/ServiceID.swift",
+              "shield/Tests/ShieldCoreTests/ServiceTests.swift"
+            ],
+            "invariant": "Service identity cannot be inherited by a reused pid, a forged/copied bundle id, or an edited Info.plist; delegated traffic is attributed to the originating app (SPEC.md §6.5).",
+            "method": "source",
+            "result": "Holds: identity cache keyed on (pid, pidversion) (IdentityResolver.swift:54-58); running-code facts from SecCode with the flow's audit token, returning nil on a stale token instead of falling back to the pid (lines 123-142); bundle id used only when the bundle's own valid signature vouches for the running code (line 113; ServiceID.swift:137-142); platform bundle id dropped off the sealed volume (ServiceID.swift:80); unsigned/adhoc/invalid code identified by path, so same-path replacement stays silenced. Delegation: owner = sourceAppAuditToken identity when it resolves to a different pid, else source process, fail-safe on unresolvable tokens (FilterDataProvider.swift:173-177). A silenced daemon talking for an unsilenced app is attributed to the app by design, not a bypass.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-shield-enforce",
+            "reviewed_paths": [
+              "shield/Filter/FilterDataProvider.swift",
+              "shield/Sources/ShieldCore/ShieldService.swift",
+              "shield/Sources/ShieldCore/Rules.swift",
+              "shield/Tests/ShieldCoreTests/ServiceTests.swift"
+            ],
+            "invariant": "Rule state feeding verdicts is fresh: external rules-file changes picked up within ~1 s, and silence expiry is time-checked at decision time, not only at expire().",
+            "method": "source",
+            "result": "Holds: reloadIfChanged on a 1 s timer (FilterDataProvider.swift:49-58; ShieldService.swift:155-169; ServiceTests.swift:46-58 pins own-write-not-reloaded and deletion-releases-all); activeSilence time-checks `until` at decide (Rules.swift:90-92; RulesTests.swift:65-72); expired silences over-count in hasIdentityRules only in the fail-closed (over-drop) direction; persist failure affects only durability, not in-memory enforcement.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-shield-enforce",
+            "reviewed_paths": [
+              "shield/Filter/FilterDataProvider.swift",
+              "shield/Filter/XPCServer.swift",
+              "shield/Support/Filter-Info.plist",
+              "shield/Support/Filter.entitlements",
+              "shield/project.yml"
+            ],
+            "invariant": "The filter's lifecycle and XPC activation match enforcement lifecycle, and the extension accepts only the same-team bridge (fail-closed).",
+            "method": "source",
+            "result": "Mostly holds: activate/deactivate bracket startFilter/stopFilter, listener persists across stop/start cycles (XPCServer.swift:26-47; FilterDataProvider.swift:44-79); XPC requirement is `anchor apple generic` + team OU + bridge identifier and rejects all clients when FarfieldTeamID is absent (XPCServer.swift:60-78; Filter-Info.plist carries FarfieldTeamID/NEMachServiceName). Deviation noted: XPCServer.activate runs before apply(settings) and an apply failure is only logged (FilterDataProvider.swift:46, 62-67), which feeds the liveness candidate under shield-app-liveness.",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [
+          "shield-f3-peek-window-1mib",
+          "shield-airlock-ppid-ancestry-escape",
+          "shield-hostname-remote-skip-block-cut",
+          "shield-nonsocket-traffic-unfiltered"
+        ],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "shield/Filter/FilterDataProvider.swift",
+      "shield/Sources/ShieldCore/Events.swift"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "shield/Filter/FilterDataProvider.swift",
+          "shield/Sources/ShieldCore/Events.swift"
+        ],
+        "invariant": "Verdicts are fail-closed, logged once, and cheap on the hot path.",
         "method": "source",
-        "result": "Mostly holds: activate/deactivate bracket startFilter/stopFilter, listener persists across stop/start cycles (XPCServer.swift:26-47; FilterDataProvider.swift:44-79); XPC requirement is `anchor apple generic` + team OU + bridge identifier and rejects all clients when FarfieldTeamID is absent (XPCServer.swift:60-78; Filter-Info.plist carries FarfieldTeamID/NEMachServiceName). Deviation noted: XPCServer.activate runs before apply(settings) and an apply failure is only logged (FilterDataProvider.swift:46, 62-67), which feeds the liveness candidate under shield-app-liveness.",
+        "result": "Prior leads stand. Attempts are not deduplicated after a cut; the event-log drain and FlowTable eviction are O(n) under lock.",
         "artifact": null
       }
     ],
@@ -1059,7 +1275,9 @@
       "shield-f3-peek-window-1mib",
       "shield-airlock-ppid-ancestry-escape",
       "shield-hostname-remote-skip-block-cut",
-      "shield-nonsocket-traffic-unfiltered"
+      "shield-nonsocket-traffic-unfiltered",
+      "shield/mid-flow-cut-duplicate-attempts",
+      "shield/eventlog-drain-flowtable-scan-under-lock"
     ],
     "unresolved": [],
     "bookkeeping": {
@@ -1326,50 +1544,81 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 2,
-    "status": "candidate",
-    "agent_id": "hunter-shield2",
-    "reviewed_paths": [
-      "shield/Sources/ShieldCore/Rules.swift",
-      "shield/Sources/ShieldCore/Protocol.swift",
-      "src/enforce/mod.rs",
-      "src/helper.rs",
-      "shield/Sources/farfield-shield-bridge/main.swift",
-      "shield/Filter/XPCServer.swift",
-      "shield/Sources/ShieldCore/ShieldService.swift",
-      "shield/Filter/FilterDataProvider.swift"
-    ],
-    "local_checks": [
+    "attempts": [
       {
+        "wave": 2,
+        "status": "candidate",
         "agent_id": "hunter-shield2",
         "reviewed_paths": [
           "shield/Sources/ShieldCore/Rules.swift",
           "shield/Sources/ShieldCore/Protocol.swift",
           "src/enforce/mod.rs",
-          "src/helper.rs"
-        ],
-        "invariant": "Shield rule cardinality (silences, blocked, airlocked) is bounded in apply and decode the way the mirrored Rust helper bounds it with MAX_RULES/MAX_BLOCKED.",
-        "method": "source",
-        "result": "Swift RuleSet.apply inserts silences/blocked/airlocked with no cap (Rules.swift:40-62) and decode loads them with no cap (Rules.swift:143-159); expire prunes only timed silences (Rules.swift:64-66). The mirrored Rust path caps silences+airlocks at MAX_RULES=4096 and blocked at MAX_BLOCKED=4096 in apply and in decode (src/enforce/mod.rs:22-24,52-53,66-68,80-81,172,178). The only Shield-side cardinality bound is maxNearNetworks=256 on `zones` (Protocol.swift:19,107) plus per-line maxLine. Distinct ServiceIDs (path:/x1...) and /32 CIDRs are trivially enumerable. Candidate shield/rules-no-cardinality-cap raised.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-shield2",
-        "reviewed_paths": [
+          "src/helper.rs",
           "shield/Sources/farfield-shield-bridge/main.swift",
           "shield/Filter/XPCServer.swift",
           "shield/Sources/ShieldCore/ShieldService.swift",
           "shield/Filter/FilterDataProvider.swift"
         ],
-        "invariant": "The input-to-cost path from an unprivileged console-user app to the root extension is bounded before rule state grows.",
+        "local_checks": [
+          {
+            "agent_id": "hunter-shield2",
+            "reviewed_paths": [
+              "shield/Sources/ShieldCore/Rules.swift",
+              "shield/Sources/ShieldCore/Protocol.swift",
+              "src/enforce/mod.rs",
+              "src/helper.rs"
+            ],
+            "invariant": "Shield rule cardinality (silences, blocked, airlocked) is bounded in apply and decode the way the mirrored Rust helper bounds it with MAX_RULES/MAX_BLOCKED.",
+            "method": "source",
+            "result": "Swift RuleSet.apply inserts silences/blocked/airlocked with no cap (Rules.swift:40-62) and decode loads them with no cap (Rules.swift:143-159); expire prunes only timed silences (Rules.swift:64-66). The mirrored Rust path caps silences+airlocks at MAX_RULES=4096 and blocked at MAX_BLOCKED=4096 in apply and in decode (src/enforce/mod.rs:22-24,52-53,66-68,80-81,172,178). The only Shield-side cardinality bound is maxNearNetworks=256 on `zones` (Protocol.swift:19,107) plus per-line maxLine. Distinct ServiceIDs (path:/x1...) and /32 CIDRs are trivially enumerable. Candidate shield/rules-no-cardinality-cap raised.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-shield2",
+            "reviewed_paths": [
+              "shield/Sources/farfield-shield-bridge/main.swift",
+              "shield/Filter/XPCServer.swift",
+              "shield/Sources/ShieldCore/ShieldService.swift",
+              "shield/Filter/FilterDataProvider.swift"
+            ],
+            "invariant": "The input-to-cost path from an unprivileged console-user app to the root extension is bounded before rule state grows.",
+            "method": "source",
+            "result": "Any process running as the console user can connect to shield.sock (uid check passes) and the bridge serve loop forwards unbounded lines with no per-connection count or rate limit (main.swift:253-286; maxClients=16 caps concurrency only). Tightening ops (block_dest, new silence, airlock-on) never loosen, so no approval prompt is required (Rules.swift:104-116; ShieldService.swift:97-114). Each op is persisted as a full serialization under the lock that gates every flow verdict (ShieldService.swift:111-114,184-197) — O(N) per op, O(N^2) total for N ops — and every flow machine-wide then pays O(N) in isBlocked's linear scan per new flow and per data callback (Rules.swift:70-72; FilterDataProvider.swift:160,193-195). rules.json persists the set and decode reloads it uncapped across restarts and reboots. Impact not observed (source-only run).",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [
+          "shield/rules-no-cardinality-cap"
+        ],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "shield/Sources/ShieldCore/Rules.swift",
+      "shield/Sources/ShieldCore/ShieldService.swift",
+      "shield/Filter/FilterDataProvider.swift"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "shield/Sources/ShieldCore/Rules.swift",
+          "shield/Sources/ShieldCore/ShieldService.swift",
+          "shield/Filter/FilterDataProvider.swift"
+        ],
+        "invariant": "Rule application is bounded and identity-rule drops end when the rules expire.",
         "method": "source",
-        "result": "Any process running as the console user can connect to shield.sock (uid check passes) and the bridge serve loop forwards unbounded lines with no per-connection count or rate limit (main.swift:253-286; maxClients=16 caps concurrency only). Tightening ops (block_dest, new silence, airlock-on) never loosen, so no approval prompt is required (Rules.swift:104-116; ShieldService.swift:97-114). Each op is persisted as a full serialization under the lock that gates every flow verdict (ShieldService.swift:111-114,184-197) — O(N) per op, O(N^2) total for N ops — and every flow machine-wide then pays O(N) in isBlocked's linear scan per new flow and per data callback (Rules.swift:70-72; FilterDataProvider.swift:160,193-195). rules.json persists the set and decode reloads it uncapped across restarts and reboots. Impact not observed (source-only run).",
+        "result": "No cardinality cap re-confirmed. hasIdentityRules ignores expiry and nothing expires on the timer.",
         "artifact": null
       }
     ],
     "result_fingerprints": [
-      "shield/rules-no-cardinality-cap"
+      "shield/rules-no-cardinality-cap",
+      "shield/expired-silence-identity-rules-drop"
     ],
     "unresolved": [],
     "bookkeeping": {
@@ -1590,6 +1839,59 @@
     }
   },
   {
+    "coverage_id": "src%2Fapp.rs%23airlock%20set%20and%20drive::src%2Fapp.rs%23seal%20delivery%20and%20helper%20reconnect::src%2Fapp::ATTACK-CLASSES.md%23Business%20logic",
+    "canonical_refs": {
+      "surface": "src/app.rs#airlock set and drive",
+      "boundary": "src/app.rs#seal delivery and helper reconnect",
+      "subsystem": "src/app",
+      "attack_class": "ATTACK-CLASSES.md#Business logic"
+    },
+    "surface": "src/app.rs#airlock set and drive",
+    "boundary": "src/app.rs#seal delivery and helper reconnect",
+    "subsystem": "src/app",
+    "attack_class": "ATTACK-CLASSES.md#Business logic",
+    "starting_paths": [
+      "src/app.rs",
+      "src/cli.rs",
+      "src/helper.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+    "selected_companion_blocks": [],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/app.rs",
+      "src/cli.rs",
+      "src/helper.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/app.rs",
+          "src/cli.rs",
+          "src/helper.rs"
+        ],
+        "invariant": "Airlock commands seal what they report sealed and recover from helper restarts.",
+        "method": "source",
+        "result": "CLI airlock sends no seal (executed X11); drive_airlock never reconnects a broken client.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "app.rs/airlock-cli-no-seal",
+      "app.rs/drive-airlock-no-reconnect"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
+    }
+  },
+  {
     "coverage_id": "src%2Fapp.rs%23demo%20mode%20state%20and%20helper%20connect::src%2Fpaths.rs%23for_root%20scoping%20of%20farfieldd%2Fshield%20sockets::src%2Fapp::ATTACK-CLASSES.md%23Business%20logic::demo",
     "canonical_refs": {
       "surface": "src/app.rs#demo mode state and helper connect",
@@ -1773,59 +2075,197 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 2,
+    "attempts": [
+      {
+        "wave": 2,
+        "status": "candidate",
+        "agent_id": "hunter-cli2",
+        "reviewed_paths": [
+          "src/app.rs",
+          "src/cli.rs",
+          "src/enforce/mod.rs",
+          "src/helper.rs",
+          "src/paths.rs"
+        ],
+        "local_checks": [
+          {
+            "agent_id": "hunter-cli2",
+            "reviewed_paths": [
+              "src/app.rs",
+              "src/cli.rs"
+            ],
+            "invariant": "release --all gates the rules.toml clear on the helper release outcome, or rolls back / discloses it on helper failure",
+            "method": "source",
+            "result": "src/app.rs:407-429: helper_result is recorded at :410, then rules.toml is cleared (:411-413) and persisted (:414) and policy reloaded (:415) unconditionally. On Ok(Err(e)) the helper error is returned (:418) without any mention that rules.toml was already cleared; on Err(_) (:419-427) the file is still cleared and, on Linux, clear_shield_rules_file returns Ok(false) immediately (src/app.rs:70, non-macOS), producing 'Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced' (:423) — a false assertion when the helper is merely unreachable or lacks Cap::Silence (helper_for bail, src/app.rs:345-362) while still enforcing machine-wide. Divergence is permanent because sync_rules never removes (src/app.rs:79-99; test src/app.rs:768 pins 'sync never removes') and farfieldd re-enforces its persisted rules.json at start (src/daemon.rs:117,171-174; test :663-684). File-based views (policy.silenced, src/policy.rs:168-178) then report nothing silenced while the helper enforces; only `farfield rules` shows helper-only entries (src/cli.rs:456-459).",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-cli2",
+            "reviewed_paths": [
+              "src/app.rs",
+              "src/enforce/mod.rs",
+              "src/helper.rs"
+            ],
+            "invariant": "release (single) keeps rules.toml and helper enforcement consistent through partial failure",
+            "method": "source",
+            "result": "src/app.rs:390-404: helper release runs before the file save, so an h.release failure leaves the file untouched (retryable), but a successful helper release followed by a save_rules failure leaves the file holding the rule, which the next startup's sync re-applies (over-enforcement against the user's release intent). enforce/mod.rs:57-62 plus test :249 show Op::Release can be refused with 'not silenced', so a file rule the helper does not hold cannot be removed by single release (error propagates, file unchanged); only release --all clears it. Mirror of the release_all ordering defect: helper and file are mutated as independent steps with no rollback and no reconcile (only airlocks reconcile, src/app.rs:481-492).",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-cli2",
+            "reviewed_paths": [
+              "src/app.rs",
+              "src/paths.rs"
+            ],
+            "invariant": "the macOS Shield rules-file clear is a fixed command, consent-gated, and never touches test roots",
+            "method": "source",
+            "result": "src/app.rs:69-77: the osascript command is a constant string with the constant path, env_clear'd, behind an administrator prompt whose text matches the action; system_shield is false for test roots (src/paths.rs:14-17,34-36) and the test at src/app.rs:610 asserts a test root never clears the machine's real Shield. No injection or pending-action confusion found.",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [
+          "app.rs/release-all-rules-file-clear-vs-helper-outcome"
+        ],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
     "status": "candidate",
-    "agent_id": "hunter-cli2",
+    "agent_id": "verifier-run1",
     "reviewed_paths": [
       "src/app.rs",
-      "src/cli.rs",
-      "src/enforce/mod.rs",
-      "src/helper.rs",
-      "src/paths.rs"
+      "src/cli.rs"
     ],
     "local_checks": [
       {
-        "agent_id": "hunter-cli2",
+        "agent_id": "verifier-run1",
         "reviewed_paths": [
           "src/app.rs",
           "src/cli.rs"
         ],
-        "invariant": "release --all gates the rules.toml clear on the helper release outcome, or rolls back / discloses it on helper failure",
+        "invariant": "Release and rule-creation paths report the enforcement state they actually produced.",
         "method": "source",
-        "result": "src/app.rs:407-429: helper_result is recorded at :410, then rules.toml is cleared (:411-413) and persisted (:414) and policy reloaded (:415) unconditionally. On Ok(Err(e)) the helper error is returned (:418) without any mention that rules.toml was already cleared; on Err(_) (:419-427) the file is still cleared and, on Linux, clear_shield_rules_file returns Ok(false) immediately (src/app.rs:70, non-macOS), producing 'Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced' (:423) — a false assertion when the helper is merely unreachable or lacks Cap::Silence (helper_for bail, src/app.rs:345-362) while still enforcing machine-wide. Divergence is permanent because sync_rules never removes (src/app.rs:79-99; test src/app.rs:768 pins 'sync never removes') and farfieldd re-enforces its persisted rules.json at start (src/daemon.rs:117,171-174; test :663-684). File-based views (policy.silenced, src/policy.rs:168-178) then report nothing silenced while the helper enforces; only `farfield rules` shows helper-only entries (src/cli.rs:456-459).",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-cli2",
-        "reviewed_paths": [
-          "src/app.rs",
-          "src/enforce/mod.rs",
-          "src/helper.rs"
-        ],
-        "invariant": "release (single) keeps rules.toml and helper enforcement consistent through partial failure",
-        "method": "source",
-        "result": "src/app.rs:390-404: helper release runs before the file save, so an h.release failure leaves the file untouched (retryable), but a successful helper release followed by a save_rules failure leaves the file holding the rule, which the next startup's sync re-applies (over-enforcement against the user's release intent). enforce/mod.rs:57-62 plus test :249 show Op::Release can be refused with 'not silenced', so a file rule the helper does not hold cannot be removed by single release (error propagates, file unchanged); only release --all clears it. Mirror of the release_all ordering defect: helper and file are mutated as independent steps with no rollback and no reconcile (only airlocks reconcile, src/app.rs:481-492).",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-cli2",
-        "reviewed_paths": [
-          "src/app.rs",
-          "src/paths.rs"
-        ],
-        "invariant": "the macOS Shield rules-file clear is a fixed command, consent-gated, and never touches test roots",
-        "method": "source",
-        "result": "src/app.rs:69-77: the osascript command is a constant string with the constant path, env_clear'd, behind an administrator prompt whose text matches the action; system_shield is false for test roots (src/paths.rs:14-17,34-36) and the test at src/app.rs:610 asserts a test root never clears the machine's real Shield. No injection or pending-action confusion found.",
+        "result": "release_all ordering defect re-confirmed; release()/unblock_dest() report success with an unreachable helper (executed X12); silence/block_dest enforce before persisting. Execution evidence in AUDIT-VERIFICATION.md section 7 (temp dirs, not retained).",
         "artifact": null
       }
     ],
     "result_fingerprints": [
-      "app.rs/release-all-rules-file-clear-vs-helper-outcome"
+      "app.rs/release-all-rules-file-clear-vs-helper-outcome",
+      "app.rs/release-unblock-dest-false-success",
+      "app.rs/silence-enforce-before-persist"
     ],
     "unresolved": [],
     "bookkeeping": {
       "label": "cli-release-releaseall"
+    }
+  },
+  {
+    "coverage_id": "src%2Fapp.rs%23rule%20sync%20and%20rules%20views::src%2Fhelper.rs%23RulesReply%20fidelity%20and%20capability%20checks::src%2Fapp::ATTACK-CLASSES.md%23Business%20logic",
+    "canonical_refs": {
+      "surface": "src/app.rs#rule sync and rules views",
+      "boundary": "src/helper.rs#RulesReply fidelity and capability checks",
+      "subsystem": "src/app",
+      "attack_class": "ATTACK-CLASSES.md#Business logic"
+    },
+    "surface": "src/app.rs#rule sync and rules views",
+    "boundary": "src/helper.rs#RulesReply fidelity and capability checks",
+    "subsystem": "src/app",
+    "attack_class": "ATTACK-CLASSES.md#Business logic",
+    "starting_paths": [
+      "src/app.rs",
+      "src/cli.rs",
+      "src/helper.rs",
+      "src/enforce/mod.rs",
+      "src/tui/view.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+    "selected_companion_blocks": [],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/app.rs",
+      "src/cli.rs",
+      "src/helper.rs",
+      "src/enforce/mod.rs",
+      "src/tui/view.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/app.rs",
+          "src/cli.rs",
+          "src/helper.rs",
+          "src/enforce/mod.rs",
+          "src/tui/view.rs"
+        ],
+        "invariant": "Rules views and sync reflect what the helper enforces.",
+        "method": "source",
+        "result": "RulesReply drops lan; rules views treat any reply as enforced.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "app.rs/sync-rules-lan-blind",
+      "cli.rs/rules-watch-only-presented-enforced"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
+    }
+  },
+  {
+    "coverage_id": "src%2Fcollector%23%28pid%2C%20start%29%20identity%20cache::src%2Fcollector%2Fmacos%2Fmod.rs%23known%28%29%20cache%20invalidation%20on%20exec::src%2Fcollector::ATTACK-CLASSES.md%23Business%20logic",
+    "canonical_refs": {
+      "surface": "src/collector#(pid, start) identity cache",
+      "boundary": "src/collector/macos/mod.rs#known() cache invalidation on exec",
+      "subsystem": "src/collector",
+      "attack_class": "ATTACK-CLASSES.md#Business logic"
+    },
+    "surface": "src/collector#(pid, start) identity cache",
+    "boundary": "src/collector/macos/mod.rs#known() cache invalidation on exec",
+    "subsystem": "src/collector",
+    "attack_class": "ATTACK-CLASSES.md#Business logic",
+    "starting_paths": [
+      "src/collector/macos/mod.rs",
+      "src/collector/linux.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+    "selected_companion_blocks": [],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/collector/macos/mod.rs",
+      "src/collector/linux.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/collector/macos/mod.rs",
+          "src/collector/linux.rs"
+        ],
+        "invariant": "A cached process identity describes the current image.",
+        "method": "source",
+        "result": "Both collectors return cached identity on (pid, start) hit; exec in place is not detected.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "collector/known-cache-no-execve-invalidation"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
     }
   },
   {
@@ -2003,70 +2443,97 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 2,
-    "status": "candidate",
-    "agent_id": "hunter-collectors2",
-    "reviewed_paths": [
-      "src/collector/events.rs",
-      "src/helper.rs",
-      "shield/Sources/farfield-shield-bridge/main.swift",
-      "shield/Filter/XPCServer.swift",
-      "shield/Sources/ShieldCore/Events.swift",
-      "src/engine/mod.rs"
-    ],
-    "local_checks": [
+    "attempts": [
       {
+        "wave": 2,
+        "status": "candidate",
         "agent_id": "hunter-collectors2",
         "reviewed_paths": [
           "src/collector/events.rs",
           "src/helper.rs",
           "shield/Sources/farfield-shield-bridge/main.swift",
-          "shield/Filter/XPCServer.swift"
-        ],
-        "invariant": "Shield flow/attempt events are validated at the helper boundary (SEC-3) before they touch flow state, and the producer chain names the peer identity at every hop",
-        "method": "source",
-        "result": "apply() rejects flow events with an unparsable ServiceId or pid==0 (src/collector/events.rs:134-137) and attempt events with an unparsable ServiceId (src/collector/events.rs:161-164); attempt events do not check pid==0 (inconsistency, recorded as hardening). Producer chain: the root NE filter appends events whose pid/service come from audit-token resolution (shield/Filter/FilterDataProvider.swift:180-196) into a bounded EventLog ring (shield/Sources/ShieldCore/Events.swift:69-110); the bridge relays them over a 0600 same-uid socket with getpeereid uid check (shield/Sources/farfield-shield-bridge/main.swift:253-284) to an extension gated by a fail-closed code-sign requirement (shield/Filter/XPCServer.swift:60-78); helper.rs:238-288 parses events with serde and accounts dropped events. Same-uid socket-path substitution is the peer-owned paths-env-override boundary, not hunted here.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-collectors2",
-        "reviewed_paths": [
-          "src/collector/events.rs",
+          "shield/Filter/XPCServer.swift",
           "shield/Sources/ShieldCore/Events.swift",
-          "src/helper.rs"
-        ],
-        "invariant": "Reordered, replayed, or stale events never regress flow counters, close state, or identity",
-        "method": "source",
-        "result": "up/down counters use max (src/collector/events.rs:155-156), closed and local are first-wins sticky (157-158), and flow identity is fixed at first sight via entry().or_insert_with (138-153). Delivery is ordered end to end: one Unix stream read by one reader thread into one bounded(65536) channel (src/helper.rs:247-286), ring drain oldest-first (shield/Sources/ShieldCore/Events.swift:103-109). Extension restart resets the sequence and drain restarts from 0, replaying in order (Events.swift:100-102); cross-restart flow-id collision is the peer-owned shield-flow-id-restart unit and was not duplicated.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-collectors2",
-        "reviewed_paths": [
-          "src/collector/events.rs",
-          "src/helper.rs",
-          "shield/Sources/ShieldCore/Events.swift"
-        ],
-        "invariant": "An event flood cannot grow merger memory without bound, and reconnect attempts are rate-limited",
-        "method": "source",
-        "result": "MAX_FLOWS=50_000 with oldest-closed-then-oldest-open eviction (src/collector/events.rs:37,173-182), closed flows forgotten after being reported once (256), stale open flows evicted after STALE_MS=15min (40,174); Subscription channel is bounded(65536) with lost-event accounting (src/helper.rs:247,272-283); the extension ring is bounded at 65536 (Events.swift:76-78); bridge drains at most 4096 events per call in order (Events.swift:94,106; XPCServer.swift:99); Source::Live reconnects at most every 10s regardless of success (src/collector/events.rs:41,97-100). No retry storm.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-collectors2",
-        "reviewed_paths": [
-          "src/collector/events.rs",
           "src/engine/mod.rs"
         ],
-        "invariant": "Module-stated accounting invariant: after delegation credit and synthetic/sampled dedup, 'nothing is counted twice' and the engine's per-socket deltas stay correct (src/collector/events.rs:12-15)",
+        "local_checks": [
+          {
+            "agent_id": "hunter-collectors2",
+            "reviewed_paths": [
+              "src/collector/events.rs",
+              "src/helper.rs",
+              "shield/Sources/farfield-shield-bridge/main.swift",
+              "shield/Filter/XPCServer.swift"
+            ],
+            "invariant": "Shield flow/attempt events are validated at the helper boundary (SEC-3) before they touch flow state, and the producer chain names the peer identity at every hop",
+            "method": "source",
+            "result": "apply() rejects flow events with an unparsable ServiceId or pid==0 (src/collector/events.rs:134-137) and attempt events with an unparsable ServiceId (src/collector/events.rs:161-164); attempt events do not check pid==0 (inconsistency, recorded as hardening). Producer chain: the root NE filter appends events whose pid/service come from audit-token resolution (shield/Filter/FilterDataProvider.swift:180-196) into a bounded EventLog ring (shield/Sources/ShieldCore/Events.swift:69-110); the bridge relays them over a 0600 same-uid socket with getpeereid uid check (shield/Sources/farfield-shield-bridge/main.swift:253-284) to an extension gated by a fail-closed code-sign requirement (shield/Filter/XPCServer.swift:60-78); helper.rs:238-288 parses events with serde and accounts dropped events. Same-uid socket-path substitution is the peer-owned paths-env-override boundary, not hunted here.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-collectors2",
+            "reviewed_paths": [
+              "src/collector/events.rs",
+              "shield/Sources/ShieldCore/Events.swift",
+              "src/helper.rs"
+            ],
+            "invariant": "Reordered, replayed, or stale events never regress flow counters, close state, or identity",
+            "method": "source",
+            "result": "up/down counters use max (src/collector/events.rs:155-156), closed and local are first-wins sticky (157-158), and flow identity is fixed at first sight via entry().or_insert_with (138-153). Delivery is ordered end to end: one Unix stream read by one reader thread into one bounded(65536) channel (src/helper.rs:247-286), ring drain oldest-first (shield/Sources/ShieldCore/Events.swift:103-109). Extension restart resets the sequence and drain restarts from 0, replaying in order (Events.swift:100-102); cross-restart flow-id collision is the peer-owned shield-flow-id-restart unit and was not duplicated.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-collectors2",
+            "reviewed_paths": [
+              "src/collector/events.rs",
+              "src/helper.rs",
+              "shield/Sources/ShieldCore/Events.swift"
+            ],
+            "invariant": "An event flood cannot grow merger memory without bound, and reconnect attempts are rate-limited",
+            "method": "source",
+            "result": "MAX_FLOWS=50_000 with oldest-closed-then-oldest-open eviction (src/collector/events.rs:37,173-182), closed flows forgotten after being reported once (256), stale open flows evicted after STALE_MS=15min (40,174); Subscription channel is bounded(65536) with lost-event accounting (src/helper.rs:247,272-283); the extension ring is bounded at 65536 (Events.swift:76-78); bridge drains at most 4096 events per call in order (Events.swift:94,106; XPCServer.swift:99); Source::Live reconnects at most every 10s regardless of success (src/collector/events.rs:41,97-100). No retry storm.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-collectors2",
+            "reviewed_paths": [
+              "src/collector/events.rs",
+              "src/engine/mod.rs"
+            ],
+            "invariant": "Module-stated accounting invariant: after delegation credit and synthetic/sampled dedup, 'nothing is counted twice' and the engine's per-socket deltas stay correct (src/collector/events.rs:12-15)",
+            "method": "source",
+            "result": "Synthetic/sampled dedup holds (drop_sockets for synthetic flows, src/collector/events.rs:216-219,245-252; test 395-405). However the delegation pid rewrite (src/collector/events.rs:208) combined with the engine's pid-keyed delta accounting (src/engine/mod.rs:186-192,404,406-413,216/629) double-counts a delegated flow whose event arrives at least one sample after the socket was first sampled. Raised as a needs_validation candidate because the decisive observed result needs a bounded harness that source-first policy forbids me to run.",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [
+          "collector-events-delegation-pid-recount"
+        ],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/collector/events.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/collector/events.rs"
+        ],
+        "invariant": "Each Shield flow is matched to at most one sampled socket and counters are counted once.",
         "method": "source",
-        "result": "Synthetic/sampled dedup holds (drop_sockets for synthetic flows, src/collector/events.rs:216-219,245-252; test 395-405). However the delegation pid rewrite (src/collector/events.rs:208) combined with the engine's pid-keyed delta accounting (src/engine/mod.rs:186-192,404,406-413,216/629) double-counts a delegated flow whose event arrives at least one sample after the socket was first sampled. Raised as a needs_validation candidate because the decisive observed result needs a bounded harness that source-first policy forbids me to run.",
+        "result": "Delegation recount re-confirmed; socket matching has no one-to-one bookkeeping.",
         "artifact": null
       }
     ],
     "result_fingerprints": [
-      "collector-events-delegation-pid-recount"
+      "collector-events-delegation-pid-recount",
+      "collector/events.rs/socket-match-many-to-one"
     ],
     "unresolved": [],
     "bookkeeping": {
@@ -2152,6 +2619,55 @@
     "unresolved": [],
     "bookkeeping": {
       "label": "collector-linux-parsers"
+    }
+  },
+  {
+    "coverage_id": "src%2Fcollector%2Flinux.rs%23UDP%20flow%20keys::src%2Fcollector%2Flinux.rs%23carrier%20choice%20and%20close-row%20keys::src%2Fcollector::ATTACK-CLASSES.md%23Business%20logic",
+    "canonical_refs": {
+      "surface": "src/collector/linux.rs#UDP flow keys",
+      "boundary": "src/collector/linux.rs#carrier choice and close-row keys",
+      "subsystem": "src/collector",
+      "attack_class": "ATTACK-CLASSES.md#Business logic"
+    },
+    "surface": "src/collector/linux.rs#UDP flow keys",
+    "boundary": "src/collector/linux.rs#carrier choice and close-row keys",
+    "subsystem": "src/collector",
+    "attack_class": "ATTACK-CLASSES.md#Business logic",
+    "starting_paths": [
+      "src/collector/linux.rs",
+      "src/engine/mod.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+    "selected_companion_blocks": [],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/collector/linux.rs",
+      "src/engine/mod.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/collector/linux.rs",
+          "src/engine/mod.rs"
+        ],
+        "invariant": "A socket keeps one engine key for life.",
+        "method": "source",
+        "result": "Carrier recomputed per sample; close rows use a different key.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "collector/linux.rs/udp-carrier-flip-recount"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
     }
   },
   {
@@ -2542,39 +3058,66 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 1,
-    "status": "candidate",
-    "agent_id": "hunter-collectors",
-    "reviewed_paths": [
-      "src/collector/nettop.rs",
-      "src/collector/macos/mod.rs"
-    ],
-    "local_checks": [
+    "attempts": [
       {
-        "agent_id": "hunter-collectors",
-        "reviewed_paths": [
-          "src/collector/nettop.rs"
-        ],
-        "invariant": "parse_sample and every helper (columns, is_header, proto_len, flow_prefix, parse_process, parse_endpoint, parse_ip_scoped) must be panic-free and bounds-safe on hostile CSV, and flow attribution must not be steerable by attacker-chosen process names",
-        "method": "source",
-        "result": "Panic-safety holds: all field access uses Vec::get / Option combinators, all numeric parses use .parse().ok(), rsplit_once/split_once are total, proto_len never indexes out of bounds (flow_prefix requires a space first), parse_ip_scoped trims and parses via std. proptest 'never_panics' covers structured garbage. run_once caps nettop stdout at 16 MiB (macos/mod.rs:408) with a 3 s deadline and kills the child on timeout. However the parser structurally trusts CSV shape carried by attacker-chosen executable names (the low-trust principal controls its own process name): a process line whose name starts with a flow kind prefix (e.g. 'tcp6 2001:db8::1.53<->2001:db8::2.443') parses as a flow row attributed to the previously listed pid (parse_sample:71-129, flow_prefix:143), because the v6 '.' separator absorbs the appended '.pid' suffix; a name starting with ',' or 'time,' containing 'bytes_in'/'state' triggers is_header mid-sample (nettop.rs:42,71), resetting pid attribution and remapping columns for all following rows. No cross-check re-validates a flow row against the process table. Reachability hinges on /usr/bin/nettop emitting such names verbatim and unescaped — external system-binary behavior not settleable from source — so this is returned as a needs_validation candidate, not confirmed.",
-        "artifact": null
-      },
-      {
+        "wave": 1,
+        "status": "candidate",
         "agent_id": "hunter-collectors",
         "reviewed_paths": [
           "src/collector/nettop.rs",
           "src/collector/macos/mod.rs"
         ],
-        "invariant": "the streaming sample path bounds buffering and does not depend on dead code",
+        "local_checks": [
+          {
+            "agent_id": "hunter-collectors",
+            "reviewed_paths": [
+              "src/collector/nettop.rs"
+            ],
+            "invariant": "parse_sample and every helper (columns, is_header, proto_len, flow_prefix, parse_process, parse_endpoint, parse_ip_scoped) must be panic-free and bounds-safe on hostile CSV, and flow attribution must not be steerable by attacker-chosen process names",
+            "method": "source",
+            "result": "Panic-safety holds: all field access uses Vec::get / Option combinators, all numeric parses use .parse().ok(), rsplit_once/split_once are total, proto_len never indexes out of bounds (flow_prefix requires a space first), parse_ip_scoped trims and parses via std. proptest 'never_panics' covers structured garbage. run_once caps nettop stdout at 16 MiB (macos/mod.rs:408) with a 3 s deadline and kills the child on timeout. However the parser structurally trusts CSV shape carried by attacker-chosen executable names (the low-trust principal controls its own process name): a process line whose name starts with a flow kind prefix (e.g. 'tcp6 2001:db8::1.53<->2001:db8::2.443') parses as a flow row attributed to the previously listed pid (parse_sample:71-129, flow_prefix:143), because the v6 '.' separator absorbs the appended '.pid' suffix; a name starting with ',' or 'time,' containing 'bytes_in'/'state' triggers is_header mid-sample (nettop.rs:42,71), resetting pid attribution and remapping columns for all following rows. No cross-check re-validates a flow row against the process table. Reachability hinges on /usr/bin/nettop emitting such names verbatim and unescaped — external system-binary behavior not settleable from source — so this is returned as a needs_validation candidate, not confirmed.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-collectors",
+            "reviewed_paths": [
+              "src/collector/nettop.rs",
+              "src/collector/macos/mod.rs"
+            ],
+            "invariant": "the streaming sample path bounds buffering and does not depend on dead code",
+            "method": "source",
+            "result": "SampleSplitter (nettop.rs:188-211) guards a 16 MiB per-sample buffer but has no production caller — run_once (macos/mod.rs:401-419) parses each one-shot nettop sample directly, so the streaming guard is dead code; the live bound is the take(16 << 20) plus 3 s deadline, which holds. Hardening note recorded.",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [
+          "src/collector/nettop.rs:parse_sample-structural-trust-of-names"
+        ],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/collector/nettop.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/collector/nettop.rs"
+        ],
+        "invariant": "Every networked process appears in the parsed sample and no row is misattributed.",
         "method": "source",
-        "result": "SampleSplitter (nettop.rs:188-211) guards a 16 MiB per-sample buffer but has no production caller — run_once (macos/mod.rs:401-419) parses each one-shot nettop sample directly, so the streaming guard is dead code; the live bound is the take(16 << 20) plus 3 s deadline, which holds. Hardening note recorded.",
+        "result": "Executed against real nettop (X13): a comma in the name drops the row and its flows (evasion); the impersonation lead is rejected.",
         "artifact": null
       }
     ],
     "result_fingerprints": [
-      "src/collector/nettop.rs:parse_sample-structural-trust-of-names"
+      "src/collector/nettop.rs:parse_sample-structural-trust-of-names",
+      "collector/nettop.rs/comma-name-row-drop"
     ],
     "unresolved": [],
     "bookkeeping": {
@@ -2906,50 +3449,76 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 1,
-    "status": "covered",
-    "agent_id": "hunter-daemon",
+    "attempts": [
+      {
+        "wave": 1,
+        "status": "covered",
+        "agent_id": "hunter-daemon",
+        "reviewed_paths": [
+          "src/daemon.rs",
+          "contrib/systemd/farfieldd.service",
+          "src/helper.rs"
+        ],
+        "local_checks": [
+          {
+            "agent_id": "hunter-daemon",
+            "reviewed_paths": [
+              "src/daemon.rs",
+              "contrib/systemd/farfieldd.service"
+            ],
+            "invariant": "Only root or farfield-group members may connect and issue rule requests; peer credentials are kernel-derived and re-checked per connection.",
+            "method": "source",
+            "result": "Socket bound 0660 group farfield (daemon.rs:449) under UMask=0077 with root-owned 0755 RuntimeDirectory (farfieldd.service:26-29), so connect() requires group membership at the kernel fs layer. serve() re-checks every connection: peer_of() reads SO_PEERCRED (daemon.rs:83-106, fail-closed on error, drops connection daemon.rs:326-332); Auth::Group allows uid==0 || gid==g || supplementary_groups(pid) from /proc/<pid>/status (daemon.rs:64-69,75-80). Non-members get a refusal reply (daemon.rs:337-346). The /proc group re-check is kernel-derived and can only false-reject because connect() was already gated by socket permissions; no bypass found. Tests pin refusal of strangers (daemon.rs:693-697) and group logic (daemon.rs:731-740).",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-daemon",
+            "reviewed_paths": [
+              "src/daemon.rs"
+            ],
+            "invariant": "bind() never takes over a live socket or a non-socket path; only stale sockets are replaced.",
+            "method": "source",
+            "result": "bind() uses symlink_metadata + is_socket, bails on a live listener ('another farfieldd'), bails on non-socket paths, and replaces only stale sockets (daemon.rs:420-451); tests confirm (daemon.rs:716-729). Under systemd the runtime dir is root-owned 0755, so a lower-trust principal cannot unlink/replace; a symlink swap before bind fails closed (EEXIST).",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-daemon",
+            "reviewed_paths": [
+              "src/daemon.rs",
+              "src/helper.rs"
+            ],
+            "invariant": "Authorization is bound to the connecting peer for the whole connection; peer credentials are immutable after connect.",
+            "method": "source",
+            "result": "serve() checks auth.allows once (daemon.rs:337) then loops reply() for the same peer (daemon.rs:351-364). SO_PEERCRED is fixed at connect, so per-op re-auth is unnecessary. fd handoff via fork/SCM_RIGHTS from an already-authorized process is inherent to Unix sockets and grants nothing new (the hander was already root/group). A pid reused before the /proc check can only cause a false refusal, never a false accept.",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
     "reviewed_paths": [
-      "src/daemon.rs",
-      "contrib/systemd/farfieldd.service",
-      "src/helper.rs"
+      "src/daemon.rs"
     ],
     "local_checks": [
       {
-        "agent_id": "hunter-daemon",
-        "reviewed_paths": [
-          "src/daemon.rs",
-          "contrib/systemd/farfieldd.service"
-        ],
-        "invariant": "Only root or farfield-group members may connect and issue rule requests; peer credentials are kernel-derived and re-checked per connection.",
-        "method": "source",
-        "result": "Socket bound 0660 group farfield (daemon.rs:449) under UMask=0077 with root-owned 0755 RuntimeDirectory (farfieldd.service:26-29), so connect() requires group membership at the kernel fs layer. serve() re-checks every connection: peer_of() reads SO_PEERCRED (daemon.rs:83-106, fail-closed on error, drops connection daemon.rs:326-332); Auth::Group allows uid==0 || gid==g || supplementary_groups(pid) from /proc/<pid>/status (daemon.rs:64-69,75-80). Non-members get a refusal reply (daemon.rs:337-346). The /proc group re-check is kernel-derived and can only false-reject because connect() was already gated by socket permissions; no bypass found. Tests pin refusal of strangers (daemon.rs:693-697) and group logic (daemon.rs:731-740).",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-daemon",
+        "agent_id": "verifier-run1",
         "reviewed_paths": [
           "src/daemon.rs"
         ],
-        "invariant": "bind() never takes over a live socket or a non-socket path; only stale sockets are replaced.",
+        "invariant": "Only farfield-group members can connect; socket ownership is applied safely.",
         "method": "source",
-        "result": "bind() uses symlink_metadata + is_socket, bails on a live listener ('another farfieldd'), bails on non-socket paths, and replaces only stale sockets (daemon.rs:420-451); tests confirm (daemon.rs:716-729). Under systemd the runtime dir is root-owned 0755, so a lower-trust principal cannot unlink/replace; a symlink swap before bind fails closed (EEXIST).",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-daemon",
-        "reviewed_paths": [
-          "src/daemon.rs",
-          "src/helper.rs"
-        ],
-        "invariant": "Authorization is bound to the connecting peer for the whole connection; peer credentials are immutable after connect.",
-        "method": "source",
-        "result": "serve() checks auth.allows once (daemon.rs:337) then loops reply() for the same peer (daemon.rs:351-364). SO_PEERCRED is fixed at connect, so per-op re-auth is unnecessary. fd handoff via fork/SCM_RIGHTS from an already-authorized process is inherent to Unix sockets and grants nothing new (the hander was already root/group). A pid reused before the /proc check can only cause a false refusal, never a false accept.",
+        "result": "Group gate re-confirmed (0660 socket, auth at serve entry; AUDIT.md M7 chain unreachable). bind() applies chown/chmod by path after binding.",
         "artifact": null
       }
     ],
-    "result_fingerprints": [],
+    "result_fingerprints": [
+      "daemon.rs/bind-chmod-by-path"
+    ],
     "unresolved": [],
     "bookkeeping": {
       "label": "daemon-auth"
@@ -3207,47 +3776,74 @@
       }
     ],
     "prior_status": "none",
-    "attempts": [],
-    "wave": 2,
-    "status": "candidate",
-    "agent_id": "hunter-cli2",
-    "reviewed_paths": [
-      "src/doctor.rs",
-      "src/net.rs",
-      "src/snapshot.rs",
-      "src/collector/macos/mod.rs",
-      "src/collector/nettop.rs",
-      "src/cli.rs"
-    ],
-    "local_checks": [
+    "attempts": [
       {
+        "wave": 2,
+        "status": "candidate",
         "agent_id": "hunter-cli2",
         "reviewed_paths": [
           "src/doctor.rs",
           "src/net.rs",
-          "src/snapshot.rs"
-        ],
-        "invariant": "far==0 counts every far-field socket farfield holds",
-        "method": "source",
-        "result": "Classification is default-far and robust: ZoneMap::classify (src/net.rs:180-192) returns Far for anything not always_near (:203-223), not private under lan=near (:226-231), or in user_near, so unknown public IPs count and lan='far' only adds; user_near exemption is the user's own config (self-harm). Scope limits: only sockets with remote.is_some() count (src/doctor.rs:78; SocketRecord.remote is Option, src/snapshot.rs:55), so unconnected UDP sends escape the count platform-dependently; only self_pid is counted (:77); a single Depth::Quick sample is taken (:70), so transient connections between samples are missed.",
-        "artifact": null
-      },
-      {
-        "agent_id": "hunter-cli2",
-        "reviewed_paths": [
-          "src/doctor.rs",
+          "src/snapshot.rs",
           "src/collector/macos/mod.rs",
           "src/collector/nettop.rs",
           "src/cli.rs"
         ],
-        "invariant": "the P1 self-check fails closed when observation cannot actually be made",
+        "local_checks": [
+          {
+            "agent_id": "hunter-cli2",
+            "reviewed_paths": [
+              "src/doctor.rs",
+              "src/net.rs",
+              "src/snapshot.rs"
+            ],
+            "invariant": "far==0 counts every far-field socket farfield holds",
+            "method": "source",
+            "result": "Classification is default-far and robust: ZoneMap::classify (src/net.rs:180-192) returns Far for anything not always_near (:203-223), not private under lan=near (:226-231), or in user_near, so unknown public IPs count and lan='far' only adds; user_near exemption is the user's own config (self-harm). Scope limits: only sockets with remote.is_some() count (src/doctor.rs:78; SocketRecord.remote is Option, src/snapshot.rs:55), so unconnected UDP sends escape the count platform-dependently; only self_pid is counted (:77); a single Depth::Quick sample is taken (:70), so transient connections between samples are missed.",
+            "artifact": null
+          },
+          {
+            "agent_id": "hunter-cli2",
+            "reviewed_paths": [
+              "src/doctor.rs",
+              "src/collector/macos/mod.rs",
+              "src/collector/nettop.rs",
+              "src/cli.rs"
+            ],
+            "invariant": "the P1 self-check fails closed when observation cannot actually be made",
+            "method": "source",
+            "result": "FALSE on the macOS Quick path. A hard sample error gives ok=false (src/doctor.rs:90) — fail-closed — but a nettop run failure degrades silently: network() pushes a warning and substitutes NettopSample::default() (empty sockets) while sample() still returns Ok (src/collector/macos/mod.rs:97-103,366-376); run_once kills nettop at a 3s deadline and never checks its exit status, so a non-zero exit with empty output also parses to an empty sample (src/collector/macos/mod.rs:401-424; src/collector/nettop.rs:63-65). doctor then counts far==0 over the empty list, ok=true, exit 0 (src/doctor.rs:74-88, src/cli.rs:205), rendering 'farfield holds 0 network sockets and 0 far-field connections' with a check mark (src/doctor.rs:223) — 'no sockets observed' is reported as proof of the P1 invariant — and doctor discards snap.warnings, so the nettop failure is never surfaced (src/doctor.rs:74-92; the warnings field is only consumed by the engine, src/engine/mod.rs:627, which doctor does not run on this snapshot).",
+            "artifact": null
+          }
+        ],
+        "result_fingerprints": [
+          "doctor.rs/self-check-vacuous-pass-on-empty-nettop-sample"
+        ],
+        "unresolved": [],
+        "reassignment_reason": "Post-audit verification pass (AUDIT-VERIFICATION.md) re-examined this unit against source and executed experiments."
+      }
+    ],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/doctor.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/doctor.rs"
+        ],
+        "invariant": "The P1 self-check fails on any socket farfield must not open and on a degraded sample.",
         "method": "source",
-        "result": "FALSE on the macOS Quick path. A hard sample error gives ok=false (src/doctor.rs:90) — fail-closed — but a nettop run failure degrades silently: network() pushes a warning and substitutes NettopSample::default() (empty sockets) while sample() still returns Ok (src/collector/macos/mod.rs:97-103,366-376); run_once kills nettop at a 3s deadline and never checks its exit status, so a non-zero exit with empty output also parses to an empty sample (src/collector/macos/mod.rs:401-424; src/collector/nettop.rs:63-65). doctor then counts far==0 over the empty list, ok=true, exit 0 (src/doctor.rs:74-88, src/cli.rs:205), rendering 'farfield holds 0 network sockets and 0 far-field connections' with a check mark (src/doctor.rs:223) — 'no sockets observed' is reported as proof of the P1 invariant — and doctor discards snap.warnings, so the nettop failure is never surfaced (src/doctor.rs:74-92; the warnings field is only consumed by the engine, src/engine/mod.rs:627, which doctor does not run on this snapshot).",
+        "result": "Vacuous pass re-confirmed by execution (X7, sandbox-denied nettop). Separately, ok: far == 0 counts only far-field sockets.",
         "artifact": null
       }
     ],
     "result_fingerprints": [
-      "doctor.rs/self-check-vacuous-pass-on-empty-nettop-sample"
+      "doctor.rs/self-check-vacuous-pass-on-empty-nettop-sample",
+      "doctor.rs/self-check-far-only-scope"
     ],
     "unresolved": [],
     "bookkeeping": {
@@ -3345,6 +3941,52 @@
     "unresolved": [],
     "bookkeeping": {
       "label": "enforce-write-map"
+    }
+  },
+  {
+    "coverage_id": "src%2Fenforce%2Flinux.rs%23process%20scan%20fast%20path::src%2Fenforce%2Flinux.rs%23start-tick%20skip%20vs%20exec%20and%20cgroup%20moves::src%2Fenforce::ATTACK-CLASSES.md%23Business%20logic",
+    "canonical_refs": {
+      "surface": "src/enforce/linux.rs#process scan fast path",
+      "boundary": "src/enforce/linux.rs#start-tick skip vs exec and cgroup moves",
+      "subsystem": "src/enforce",
+      "attack_class": "ATTACK-CLASSES.md#Business logic"
+    },
+    "surface": "src/enforce/linux.rs#process scan fast path",
+    "boundary": "src/enforce/linux.rs#start-tick skip vs exec and cgroup moves",
+    "subsystem": "src/enforce",
+    "attack_class": "ATTACK-CLASSES.md#Business logic",
+    "starting_paths": [
+      "src/enforce/linux.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+    "selected_companion_blocks": [],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/enforce/linux.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/enforce/linux.rs"
+        ],
+        "invariant": "Process identity for enforcement is refreshed within the documented window.",
+        "method": "source",
+        "result": "Fast path skips exec/cgroup moves for up to 10 s.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "enforce/linux.rs/scan-procs-start-skip-exec"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
     }
   },
   {
@@ -3638,6 +4280,60 @@
     }
   },
   {
+    "coverage_id": "src%2Fengine%23counter%20aggregation::src%2Fengine%2Fmod.rs%23unchecked%20u64%20additions::src%2Fengine::MEMORY-SAFETY-AND-BINARY.md%23Integer%20overflow%2C%20underflow%2C%20truncation%2C%20and%20signedness",
+    "canonical_refs": {
+      "surface": "src/engine#counter aggregation",
+      "boundary": "src/engine/mod.rs#unchecked u64 additions",
+      "subsystem": "src/engine",
+      "attack_class": "MEMORY-SAFETY-AND-BINARY.md#Integer overflow, underflow, truncation, and signedness"
+    },
+    "surface": "src/engine#counter aggregation",
+    "boundary": "src/engine/mod.rs#unchecked u64 additions",
+    "subsystem": "src/engine",
+    "attack_class": "MEMORY-SAFETY-AND-BINARY.md#Integer overflow, underflow, truncation, and signedness",
+    "starting_paths": [
+      "src/engine/mod.rs",
+      "src/engine/ai.rs",
+      "src/history.rs"
+    ],
+    "ordinary_attack_class_block": null,
+    "selected_companion_blocks": [
+      "MEMORY-SAFETY-AND-BINARY.md#Integer overflow, underflow, truncation, and signedness"
+    ],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/engine/mod.rs",
+      "src/engine/ai.rs",
+      "src/history.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/engine/mod.rs",
+          "src/engine/ai.rs",
+          "src/history.rs"
+        ],
+        "invariant": "Counter aggregation cannot panic or wrap on crafted input.",
+        "method": "source",
+        "result": "Plain + on fixture and history counters; executed overflow at mod.rs:436.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "engine/mod.rs/unchecked-counter-addition"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
+    }
+  },
+  {
     "coverage_id": "src%2Fengine%2Fai.rs%23AI%20runtime%20catalog%20classification::src%2Fengine%2Fai.rs%23classify%20slot%20resolution%20determinism::src%2Fengine::ATTACK-CLASSES.md%23Business%20logic",
     "canonical_refs": {
       "surface": "src/engine/ai.rs#AI runtime catalog classification",
@@ -3714,6 +4410,52 @@
     "unresolved": [],
     "bookkeeping": {
       "label": "engine-ai-catalog"
+    }
+  },
+  {
+    "coverage_id": "src%2Fengine%2Fai.rs%23recent%20finished%20sessions::src%2Fengine%2Fai.rs%23window%20scan%20order::src%2Fengine::ATTACK-CLASSES.md%23Business%20logic",
+    "canonical_refs": {
+      "surface": "src/engine/ai.rs#recent finished sessions",
+      "boundary": "src/engine/ai.rs#window scan order",
+      "subsystem": "src/engine",
+      "attack_class": "ATTACK-CLASSES.md#Business logic"
+    },
+    "surface": "src/engine/ai.rs#recent finished sessions",
+    "boundary": "src/engine/ai.rs#window scan order",
+    "subsystem": "src/engine",
+    "attack_class": "ATTACK-CLASSES.md#Business logic",
+    "starting_paths": [
+      "src/engine/ai.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+    "selected_companion_blocks": [],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/engine/ai.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/engine/ai.rs"
+        ],
+        "invariant": "All in-window sessions of a runtime are considered.",
+        "method": "source",
+        "result": "take_while before the runtime filter truncates the scan.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "engine/ai.rs/recent-sessions-take-while-before-filter"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
     }
   },
   {
@@ -4942,6 +5684,58 @@
     "unresolved": [],
     "bookkeeping": {
       "label": "statefile-toctou"
+    }
+  },
+  {
+    "coverage_id": "src%2Ftui%2Fmod.rs%23--record%20snapshot%20file::src%2Ftui%2Fmod.rs%23file%20mode%20of%20the%20recording::src%2Ftui::ATTACK-CLASSES.md%23Resource%20and%20file%20handling",
+    "canonical_refs": {
+      "surface": "src/tui/mod.rs#--record snapshot file",
+      "boundary": "src/tui/mod.rs#file mode of the recording",
+      "subsystem": "src/tui",
+      "attack_class": "ATTACK-CLASSES.md#Resource and file handling"
+    },
+    "surface": "src/tui/mod.rs#--record snapshot file",
+    "boundary": "src/tui/mod.rs#file mode of the recording",
+    "subsystem": "src/tui",
+    "attack_class": "ATTACK-CLASSES.md#Resource and file handling",
+    "starting_paths": [
+      "src/tui/mod.rs",
+      "src/history.rs",
+      "src/paths.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Resource and file handling",
+    "selected_companion_blocks": [],
+    "excluded_blocks": [],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 3,
+    "status": "candidate",
+    "agent_id": "verifier-run1",
+    "reviewed_paths": [
+      "src/tui/mod.rs",
+      "src/history.rs",
+      "src/paths.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "verifier-run1",
+        "reviewed_paths": [
+          "src/tui/mod.rs",
+          "src/history.rs",
+          "src/paths.rs"
+        ],
+        "invariant": "Files holding connection metadata are owner-only.",
+        "method": "source",
+        "result": "--record uses File::create with the default mode.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "tui/mod.rs/record-file-default-mode"
+    ],
+    "unresolved": [],
+    "bookkeeping": {
+      "label": "post-verification"
     }
   }
 ]

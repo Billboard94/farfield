@@ -20,4 +20,4 @@ issues that this run either left as `needs_validation` or missed: NV6 / AUDIT.md
 (execution-confirmed Medium), NV23 / M9 (measured Medium), NV3 / M3 and NV5 / M4
 (deployment-conditional Medium), NV9 / M13 (Medium with the eBPF daemon only), AUDIT.md
 M12 (execution-confirmed Medium, missed by this run), and NEW-1 (`execve` cache staleness,
-Medium). `findings.json` itself is unchanged; see `AUDIT-VERIFICATION.md` §3–§5.
+Medium). `findings.json` has been updated accordingly and now carries four confirmed `medium` records: `engine/mod.rs/worst_identity/unsigned-member-not-downgraded` (executed, X6), `src/enforce/plan.rs:dest-match-cost-unbounded` (measured, X10), `app.rs/release-unblock-dest-false-success` (executed, X12) and `collector/known-cache-no-execve-invalidation` (source). Their reproductions are in the records; the experiments are described in `AUDIT-VERIFICATION.md` §7. The "no confirmed medium" result above describes the original run.

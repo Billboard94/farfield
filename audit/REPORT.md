@@ -7,6 +7,7 @@
 > — see the per-lead dispositions in `NEEDS-VALIDATION.md`. Phase-5 line corrections were
 > never applied to `findings.json`, and several of them are wrong (see
 > `bookkeeping/line-corrections.md`). The verification pass added NEW-1…NEW-21.
+> `findings.json` and `coverage-ledger.json` were updated on 2026-12-18 to match: 53 records (29 confirmed / 22 needs_validation / 2 rejected) and 59 coverage units (38 candidate / 21 covered); both validators pass. Counts in §2–§7 below describe the original run.
 
 ## 1. Run profile, scope, and execution boundary
 
@@ -294,4 +295,4 @@ Retained by the 17 hunter agents: 94 hardening notes, grouped by agent below (fu
 - **Final critic:** the clean-coverage critic (`bookkeeping/critic-wave1.json`) flagged 7 surfaces as missing after wave 1 (macOS libproc/codesign/IORegistry identity collection, systemd-resolved varlink monitor, remote.rs farfieldd snapshot sampling, history.rs JSONL state, ebpf.rs hand-assembled programs, paths.rs env overrides, enforce/plan.rs Slots bookkeeping). These were re-assigned and covered in subsequent waves; the final ledger holds all 49 units dispositioned with 0 blocked and 0 deferred, so the clean-coverage claim stands.
 - **Verification limits:** platform/runtime/race facts not settleable in the sandbox are `needs_validation`, not findings. The prior external `AUDIT.md` is not a carried ledger.
 
-_Verifier-noted minor line corrections are listed in `bookkeeping/line-corrections.md` (non-material; substance, verdict, severity, and observed results unchanged). **They were not applied to `findings.json`**, and post-verification found several of them wrong; check each against source before use._
+_Verifier-noted minor line corrections are listed in `bookkeeping/line-corrections.md` (non-material; substance, verdict, severity, and observed results unchanged). They were not applied in the original run; post-verification applied the source-verified ones to `findings.json` and marked the wrong ones (see that file)._

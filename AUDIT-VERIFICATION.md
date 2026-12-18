@@ -292,7 +292,7 @@ no live violation. Fix: allow `@` suffix; fail closed when the binary is missing
 `nm` cannot run.
 
 ### NEW-18 — Low — `release-macos.sh` "clean tree" check ignores untracked files that still ship signed
-`scripts/release-macos.sh:29` (parent-verified): `git diff --quiet && git diff --cached
+`scripts/release-macos.sh:30` (parent-verified): `git diff --quiet && git diff --cached
 --quiet` sees tracked changes only, but Cargo auto-discovers untracked `src/**/*.rs` and
 xcodegen includes whole directories (`shield/project.yml:34,72`). A stray or planted
 untracked `.rs`/`.swift` file on the maintainer's Mac ships inside the Developer-ID
@@ -422,4 +422,5 @@ NEW-14, NEW-17, NEW-18; bookkeeping counts (30 = 7 + 23; ledger 49 = 23 + 26; 29
 identical to pre-phase6); 52 + 1 Low bullets; 31 deny-list crates. **Corrected:** the
 §3 claim that the Phase-5 line corrections are source-correct (several are not; see
 §3 item 1); ambiguous `runner.rs` / `linux.rs` citations in §2. **Added:** NEW-21.
+**Also corrected:** NEW-18's guard is at `release-macos.sh:30` (`:29` is the tag check). **Folded into the run-1 artifacts:** the annotations in `AUDIT.md` and `audit/*.md`, and `audit/findings.json` and `audit/coverage-ledger.json` were updated on 2026-12-18 to match: 53 records (29 confirmed / 22 needs_validation / 2 rejected) and 59 coverage units (38 candidate / 21 covered); both validators pass. New units and records are owned by agent id `verifier-run1` (wave 3). Line corrections in `audit/bookkeeping/line-corrections.md` were applied only where re-verified; the farfieldd.rs:68 entry is also wrong (bail at :67).
 **Not re-run:** X1–X14, the `cargo`/`swift` baselines, Linux eBPF paths.
