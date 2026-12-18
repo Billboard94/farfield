@@ -1,0 +1,160 @@
+{
+ "units": [
+  {
+   "coverage_id": "src%2Fhistory.rs%23history%20JSONL%20state%20files::src%2Fhistory.rs%23day-file%20prune%2C%200700%2F0600%20append%20and%20MAX_LINE-bounded%20load::src%2Fhistory::ATTACK-CLASSES.md%23Resource%20and%20file%20handling",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/history.rs",
+    "src/format.rs",
+    "src/cli.rs",
+    "src/app.rs",
+    "src/paths.rs",
+    "src/model.rs",
+    "src/engine/ai.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-state-paths",
+     "reviewed_paths": [
+      "src/history.rs",
+      "src/format.rs"
+     ],
+     "invariant": "prune only deletes day files whose name is a strict `YYYY-MM-DD.jsonl` older than the 30-day retention, and only regular files",
+     "method": "source",
+     "result": "file_day -> format::parse_utc_date (src/format.rs:97-108) requires exactly 10 bytes, digits at all non-dash positions, month 1-12, day 1-31, a calendar round-trip (back == input) and days >= 0, so arbitrary names (notes.txt, planted names) never parse. prune (src/history.rs:218-230) additionally requires e.file_type().is_file() (symlinks/dirs/FIFOs skipped; DirEntry type comes from d_type/lstat, not a follow) and day + DAY_MS <= cutoff with saturating arithmetic (no i64 overflow: years are 4-digit, ~2.5e14 max). remove_file is unlink, so even a read_dir-to-remove_file symlink swap deletes only the link, never a target. Test retention_and_damage (src/history.rs:313-336) confirms a non-date file is kept and a torn line is skipped. No cross-principal steering path exists: the history dir lives under the user's own state dir (default ~/.local/state/farfield, created 0700 by Recorder::open itself), so only the owning user or the TUI can plant entries, which is self-harm within the same account.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-state-paths",
+     "reviewed_paths": [
+      "src/history.rs"
+     ],
+     "invariant": "history directory is 0700 and day files are 0600, re-applied even when the directory pre-exists",
+     "method": "source",
+     "result": "Recorder::open (src/history.rs:100-108) uses DirBuilder recursive mode 0o700 and then fs::set_permissions(dir, 0o700) unconditionally ('Also when it already existed'). append (src/history.rs:199-209) opens with create+append+mode(0o600). Test hourly_totals_round_trip (src/history.rs:306-310) asserts both modes. Residual subtleties are same-principal only: mode applies solely at creation (a pre-existing day file keeps its mode), and OpenOptions.open/set_permissions follow symlinks \u2014 both require write access to the user-private 0700 history directory first, i.e. the attacker is already the owner. Recorded as hardening, not a finding.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-state-paths",
+     "reviewed_paths": [
+      "src/history.rs",
+      "src/cli.rs"
+     ],
+     "invariant": "load is MAX_LINE-bounded per line, range-bounded per file, and tolerant of torn writes without amplification",
+     "method": "source",
+     "result": "load (src/history.rs:234-267) filters files to first_day <= day <= to, reads each with BufReader, and per iteration wraps the reader in a fresh Read::take(MAX_LINE=1<<20) before read_line, so each 'line' is capped at 1 MiB; line.clear() each iteration bounds memory; oversized input is consumed in 1 MiB chunks whose fragments fail JSON parse and are skipped (worst case: misaligned chunks of one giant line are discarded \u2014 content of a same-principal file, no memory/CPU growth beyond file size). serde_json is recursion-limited and there is no unsafe code; Record/HourTotals/InferenceSession are plain derived serde (src/history.rs:32-51, src/engine/ai.rs:55-85). ServiceId is #[serde(transparent)] (src/model.rs:31-33) so loaded ids are unvalidated, but they are only used as BTreeMap keys and rendered through format::printable (src/cli.rs:573), never as paths or commands. The CLI caps --since at RETENTION_DAYS (src/cli.rs:554), and Recorder::open only loads the last day (src/history.rs:118).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-state-paths",
+     "reviewed_paths": [
+      "src/history.rs",
+      "src/app.rs"
+     ],
+     "invariant": "only the owning user's TUI writes history; readers cannot be steered by another principal into touching foreign files",
+     "method": "source",
+     "result": "enable_history (src/app.rs:289-297) is only called by the TUI for non-demo, non-fixture runs (src/tui/mod.rs:909-911); one-shot commands only read (src/app.rs:307-309). The directory chain is user-owned by construction: Paths::history_dir = state_dir/history (src/paths.rs:54-56), state_dir default ~/.local/state/farfield or the user-set FARFIELD_STATE_DIR (src/paths.rs:29), and Recorder::open creates/chmods the history dir 0700. Another OS user has no write path; the env override is set by the invoking user, so any redirection is same-account self-harm, which the companion core discipline excludes as a boundary violation.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fpaths.rs%23CLI%20helper-socket%20and%20state-dir%20environment%20overrides::src%2Fpaths.rs%23FARFIELDD_SOCKET%2FFARFIELD_SHIELD_SOCKET%2FFARFIELD_%2A_DIR%20redirect%20the%20trusted%20helper%20and%20all%20user%20state%20before%20any%20request::src%2Fpaths::ATTACK-CLASSES.md%23Access%20control",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/paths.rs",
+    "src/helper.rs",
+    "src/app.rs",
+    "src/cli.rs",
+    "src/main.rs",
+    "src/bin/farfieldd.rs",
+    "src/daemon.rs",
+    "shield/Sources/farfield-shield-bridge/main.swift",
+    "shield/Support/com.nearfield.farfield.shield.bridge.plist",
+    "shield/Support/Bridge-Info.plist",
+    "contrib/systemd/farfieldd.service",
+    "scripts/shield-macos.sh"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-state-paths",
+     "reviewed_paths": [
+      "src/bin/farfieldd.rs",
+      "src/daemon.rs",
+      "contrib/systemd/farfieldd.service"
+     ],
+     "invariant": "the root daemon's socket and state locations cannot be redirected by environment; only root-owned launch configuration decides them",
+     "method": "source",
+     "result": "farfieldd never calls Paths::from_env; it hardcodes /root, /etc/farfield, /var/lib/farfield and derives runtime_dir from the socket (src/bin/farfieldd.rs:29-36). Its socket comes from --socket, which must be absolute (src/daemon.rs:494-496), and the packaged systemd unit fixes ExecStart=/usr/bin/farfieldd --socket /run/farfield/farfieldd.sock with no Environment= entries (contrib/systemd/farfieldd.service:16) plus UMask=0077, StateDirectoryMode=0700 and a syscall/address-family sandbox. FARFIELDD_SOCKET is read only by the unprivileged client (src/paths.rs:70-72, src/helper.rs:484), so a lower-privileged principal cannot move the root helper's bind point; repo-wide grep shows no other consumer of FARFIELDD_SOCKET outside client code and a dev integration script.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-state-paths",
+     "reviewed_paths": [
+      "shield/Sources/farfield-shield-bridge/main.swift",
+      "shield/Support/com.nearfield.farfield.shield.bridge.plist",
+      "shield/Support/Bridge-Info.plist",
+      "scripts/shield-macos.sh"
+     ],
+     "invariant": "the deployed bridge cannot be redirected by attacker-set environment to bind or relay somewhere else",
+     "method": "source",
+     "result": "socketPath() honors FARFIELD_SHIELD_SOCKET only when it starts with '/' (main.swift:153-156); listen() mkdirs the parent 0700 (ignored if present), refuses to replace any existing path that is not a same-uid socket (lstat + st_uid == getuid, main.swift:185-189), exits if a live bridge already serves, and binds under umask 0177 giving a 0600 socket (main.swift:196-209). The bridge is launched by launchd from a bundle-embedded LaunchAgent plist with RunAtLoad/KeepAlive and no EnvironmentVariables key (com.nearfield.farfield.shield.bridge.plist), so a shell-set variable does not reach it; launchctl setenv only affects the caller's own per-user launchd domain, i.e. the console user's own bridge \u2014 same principal. FARFIELD_SHIELD_MACH_SERVICE is only a fallback when the Info.plist lacks the key (main.swift:312-317); Bridge-Info.plist embeds FarfieldShieldMachService and scripts/shield-macos.sh:43-45 fails the build if it is missing, so the fallback is unreachable in shipped builds. Even if reachable, ExtensionLink uses NSXPCConnection(.privileged) against the system bootstrap domain (main.swift:34-36), where registering the service name requires root, so a user-session attacker cannot impersonate the extension.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-state-paths",
+     "reviewed_paths": [
+      "src/paths.rs",
+      "src/main.rs",
+      "src/helper.rs",
+      "src/app.rs",
+      "src/daemon.rs",
+      "shield/Sources/farfield-shield-bridge/main.swift"
+     ],
+     "invariant": "environment overrides redirect only the invoking user's own unprivileged process and cannot cross into a helper's authorization decisions",
+     "method": "source",
+     "result": "The CLI/TUI refuses root unless --i-know (src/main.rs:8-11) and every command resolves Paths::from_env (src/cli.rs:145-146; src/tui/mod.rs:904-907), so FARFIELD_CONFIG_DIR/STATE_DIR/RUNTIME_DIR and the socket vars only move the user's own config/state/runtime/history files and the socket path the user's own process connects to. Helper authorization is independent of that path: farfieldd re-checks SO_PEERCRED and the farfield group per connection (src/daemon.rs Auth::Group, peer_of, and the group refusal at src/daemon.rs:344); the bridge checks getpeereid uid == getuid, consoleUID()==uid for rule changes, the connect-time audit token, and an approval prompt whose default button is 'Don't Allow' (main.swift:253-277). Redirecting the CLI to a rogue socket therefore yields only fake replies to an unprivileged client: the protocol is pure request/response with the server never instructing the client (src/helper.rs Client; Subscription drops oversized/malformed events, src/helper.rs:257-271), and the CLI's own pushes (zones, sync_rules, src/app.rs:176-187) are bounded by helper-side Request::validate (src/helper.rs:88-121: version, ServiceId parse, timestamp bounds, prefix-0 refusals, MAX_NEAR_NETWORKS). A per-user attacker app already runs with the user's uid and full file access, so env-based redirection adds no capability beyond same-account self-harm.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-state-paths",
+     "reviewed_paths": [
+      "src/app.rs",
+      "src/cli.rs",
+      "src/paths.rs"
+     ],
+     "invariant": "the one privileged fallback reachable from the client (release --all clearing the machine-wide Shield rules file) is not steerable by the override beyond user intent and admin consent",
+     "method": "source",
+     "result": "release_all (src/app.rs:407-429) calls clear_shield_rules_file only when no helper answered; it is gated on paths.system_shield (false for test roots, src/paths.rs:34-36), the target is the compile-time constant SHIELD_RULES_FILE (src/app.rs:63), the osascript command contains no interpolated input, runs with .env_clear() (src/app.rs:73-74), and requires the macOS administrator credential with an explicit prompt. A dead FARFIELD_SHIELD_SOCKET can make a user's own `release --all` take this path instead of talking to the live bridge, but the principal running the command is the same one setting the variable, and the deletion is consent-gated; recorded as a hardening note (tighten the 'bridge unreachable => clear machine-wide rules' inference to the default socket path), not a boundary violation.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-state-paths",
+     "reviewed_paths": [
+      "src/paths.rs",
+      "shield/Sources/farfield-shield-bridge/main.swift",
+      "src/daemon.rs"
+     ],
+     "invariant": "path strictness is consistent across the three components that consume the overrides",
+     "method": "source",
+     "result": "Inconsistent but fail-closed: the daemon requires --socket absolute (src/daemon.rs:494-496) and the bridge requires a leading '/' (main.swift:154), while the Rust client accepts any FARFIELDD_SOCKET/FARFIELD_SHIELD_SOCKET value including relative or empty ones (src/paths.rs:63-72) and FARFIELD_*_DIR without an is_absolute filter (src/paths.rs:28-30, unlike the XDG_* fallbacks which filter, src/paths.rs:27). HOME is taken as-is: unset yields home '/' (downloads /Downloads, default shield socket /Library/Application Support/farfield/shield.sock \u2014 all write-protected for non-root), empty yields relative defaults resolved against cwd. The CLI's default shield socket uses $HOME while the bridge uses NSHomeDirectory() (getpwuid-based), so a spoofed or missing HOME makes the CLI look at a different path and fail closed ('not running'). No principal gains authority from any of these; hardening notes only.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  }
+ ],
+ "candidates": [],
+ "hardening": [
+  "src/history.rs:199-209: day-file append follows a pre-planted symlink and keeps an existing file's mode (mode(0o600) applies only at creation); open with O_NOFOLLOW plus an fstat regular-file/ownership check would close it, though reaching it already requires write access to the user-private 0700 history directory.",
+  "src/history.rs:106: fs::set_permissions(dir, 0o700) follows a symlinked history directory; operating descriptor-relative on a no-follow-opened directory would make the 0700 re-application robust against a planted link in state_dir.",
+  "src/history.rs:245-248: the fresh Read::take(MAX_LINE) per loop iteration misaligns parsing after an oversized line (later chunks of that line are consumed as pseudo-lines and skipped); tracking a single bounded line buffer across iterations would keep framing exact. Impact is limited to discarding content of a same-principal file.",
+  "src/paths.rs:28-30,63-72: require non-empty absolute paths for FARFIELD_CONFIG_DIR/FARFIELD_STATE_DIR/FARFIELD_RUNTIME_DIR/FARFIELD_SHIELD_SOCKET/FARFIELDD_SOCKET (and a non-empty HOME), matching the daemon's absolute-only --socket (src/daemon.rs:494-496) and the bridge's '/'-prefix rule (main.swift:154); today relative/empty values resolve against cwd.",
+  "src/app.rs:419: release --all falls back to deleting the machine-wide Shield rules file whenever no helper answered; steering FARFIELD_SHIELD_SOCKET to a dead path routes a user who intends to release rules into the admin-prompt deletion. The command is fixed and consent-gated, but the fallback could be restricted to the case where the default socket path is dead.",
+  "src/paths.rs:65 vs shield/Sources/farfield-shield-bridge/main.swift:155: the CLI derives the default shield socket from $HOME while the bridge uses NSHomeDirectory(); using the same OS-derived home on both sides would remove a fail-closed mismatch that also confuses doctor output when HOME is spoofed or unset."
+ ],
+ "uncovered": []
+}

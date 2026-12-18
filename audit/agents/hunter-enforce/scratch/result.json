@@ -1,0 +1,329 @@
+{
+ "units": [
+  {
+   "coverage_id": "src%2Fenforce%2Fplan.rs%23rule-to-eBPF-map%20sync::src%2Fenforce%2Fplan.rs%23dest_table%20prefix%20matching::src%2Fenforce::RESOURCE-EXHAUSTION-AND-AVAILABILITY.md%23Superlinear%20parsing%2C%20matching%2C%20or%20evaluation",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "src/enforce/plan.rs",
+    "src/enforce/mod.rs",
+    "src/enforce/linux.rs",
+    "src/daemon.rs",
+    "src/helper.rs",
+    "src/net.rs",
+    "src/collector/linux.rs",
+    "src/collector/linux_parse.rs",
+    "src/collector/ebpf.rs",
+    "src/model.rs",
+    "src/bin/farfieldd.rs",
+    "contrib/systemd/farfieldd.service"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-enforce",
+     "reviewed_paths": [
+      "src/enforce/plan.rs",
+      "src/enforce/mod.rs",
+      "src/helper.rs",
+      "src/daemon.rs",
+      "src/enforce/linux.rs"
+     ],
+     "invariant": "Rule-set cardinality feeding dest_table matching is capped on every wire and file path, so the per-sync matching cost stays bounded.",
+     "method": "source",
+     "result": "Caps hold: MAX_BLOCKED=4096 (src/enforce/mod.rs:24, enforced in RuleSet::apply :67-72 and decode :177), MAX_NEAR_NETWORKS=256 (src/helper.rs:73, enforced in Request::validate :109-117 and decode src/enforce/mod.rs:180), prefix-0 refusal (src/helper.rs:104-116), request line <=64 KiB (src/daemon.rs:30). Table size K <= ~4266 unique entries, under the kernel map's MAX_DESTS=8192 (src/collector/ebpf.rs:70). No uncapped path into dest_table found.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce",
+     "reviewed_paths": [
+      "src/enforce/plan.rs",
+      "src/enforce/linux.rs",
+      "src/daemon.rs",
+      "src/net.rs"
+     ],
+     "invariant": "dest_table prefix matching is correct: a longest-prefix lookup gives an address's complete flags, IPv4-mapped addresses never inherit IPv6 ranges, and classification agrees with the engine's ZoneMap.",
+     "method": "source",
+     "result": "Settled, no finding. The barrier entry (Domain::V4, 96, MAPPED, flags 0) inserted at src/enforce/plan.rs:93 wins max_by_key (prefix 96) over every kept IPv6 range for mapped addresses unless a V4 entry with prefix >=97 matches, implementing the documented barrier; entry() drops V6 ranges whose own address sits in the mapped space at prefix >=96 (plan.rs:60-64). The proptest table_matches_zone_map (plan.rs:486-505) pins flags==ZoneMap classification over random pools including ::/1-class ranges and mapped addresses. in_prefix/bytes handle both domains (plan.rs:43-55).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce",
+     "reviewed_paths": [
+      "src/enforce/plan.rs",
+      "src/enforce/linux.rs",
+      "src/daemon.rs",
+      "src/collector/linux.rs"
+     ],
+     "invariant": "The cost of dest_table/lookup matching per enforcement sync is bounded and does not amplify with attacker-controlled state.",
+     "method": "source",
+     "result": "Failure: dest_table's flag aggregation is quadratic in table size (plan.rs:99-104 scans every entry for every key, in_prefix up to 128 iterations), lookup is a linear scan (plan.rs:108-111) invoked per connected socket in plan_sockets (plan.rs:386), and both are recomputed on every sync. Sync runs every 1s while any rule is active (src/daemon.rs:271-295, ticker :370-376) and on every rule-change request (:255). Socket count S is uncapped below ~millions (dump ceiling 10_000 recv x 64 KiB, src/collector/linux.rs:863-879) and influenceable by any unprivileged local process; the sync holds the enforcer mutex for its whole duration (src/enforce/linux.rs:134-136), blocking the event thread (:622) and client threads. Worst case is seconds-to-minutes of root CPU per tick; wall-time confirmation needs a bounded check.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "src/enforce/plan.rs:dest-match-cost-unbounded"
+   ],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fenforce%2Flinux.rs%23socket%20map%20sync%20from%20sock_diag::src%2Fenforce%2Flinux.rs%23Diag%3A%3Adump%20cap%20and%20skip-on-error::src%2Fenforce::ATTACK-CLASSES.md%23Business%20logic",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "src/enforce/linux.rs",
+    "src/enforce/plan.rs",
+    "src/enforce/mod.rs",
+    "src/daemon.rs",
+    "src/collector/linux.rs",
+    "src/collector/linux_parse.rs",
+    "src/collector/ebpf.rs",
+    "contrib/systemd/farfieldd.service"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-enforce",
+     "reviewed_paths": [
+      "src/enforce/linux.rs",
+      "src/daemon.rs"
+     ],
+     "invariant": "A sync whose sock_diag dumps fail must not ack the rule change as fully enforced (enforce-before-ack, fail-closed per daemon.rs:235-236 and the rollback at :255-259).",
+     "method": "source",
+     "result": "Failure: Inner::sockets skips each failed dump with a bare `if let Ok(entries) = diag.dump(...)` (src/enforce/linux.rs:349) \u2014 no log, no caveat, no retry state \u2014 and sync still returns Ok, so change() acks ok:true and commits the rule. write_map then removes every previously written cookie key not in the (now empty/partial) want set (linux.rs:510-514), so one transient dump failure un-tags existing connections that were already tagged. Map-write failures propagate and trigger rollback; the dump skip is the only sync sub-step whose failure is swallowed.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce",
+     "reviewed_paths": [
+      "src/collector/ebpf.rs",
+      "src/enforce/plan.rs",
+      "src/enforce/linux.rs"
+     ],
+     "invariant": "Existing connections of a silenced/airlocked or blocked-destination service are cut at the packet layer even if the cookie map lacks an entry.",
+     "method": "source",
+     "result": "Failure: the packet program resolves the owner as cookies[cookie] ?: cgroups[skb_cgroup_id] ?: 0 (src/collector/ebpf.rs:331-339, :340-360) \u2014 it never consults the tgids map. The cgroups map only carries named-cgroup services (cgroup_service returns None for session scopes/slices, src/enforce/plan.rs:243-252; plan_owners :343-350), so for path/exec-grouped services the cookie map is the only packet-path owner lookup. When dumps fail, their existing connections keep flowing (packets counted and passed); only new connect()/sendmsg() calls are refused, via tgids in the flow program (ebpf.rs:494-513). The gap is bounded to already-established connections but persists as long as dumps fail.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce",
+     "reviewed_paths": [
+      "src/enforce/linux.rs",
+      "src/collector/linux.rs",
+      "src/collector/linux_parse.rs"
+     ],
+     "invariant": "The sock_diag dump path has an explicit, low cardinality bound and surfaces unavailability.",
+     "method": "source",
+     "result": "Partial: Diag::dump has no entry cap \u2014 `out` grows with every chunk; the only ceilings are 10_000 recv iterations and a 64 KiB buffer (src/collector/linux.rs:859-880), i.e. ~640 MiB of netlink bytes per dump (~millions of entries, hundreds of MB peak in farfieldd per tick). Exceeding the ceiling or any recv/kernel error returns Err and the family is silently skipped. Reaching the ceiling needs ~2M sockets (impractical for an attacker), so it acts as a backstop rather than an attack surface, but memory grows linearly with host socket cardinality per tick. Diag::open() failure is swallowed at src/enforce/linux.rs:117 (`Diag::open().ok()`): diag=None makes sockets() always empty (linux.rs:346) with no caveat in status() (:192-212); the systemd unit loads tcp_diag/udp_diag non-fatally (contrib/systemd/farfieldd.service:12-15), so hosts without those modules silently lose TCP/UDP socket tracking. parse_ack/parse_diag ignore nlmsg_seq (src/collector/linux_parse.rs:221-224, :349-372), so datagrams left queued by an aborted dump could be misread by the next recv on the shared fd \u2014 kernel queue behavior is not source-settleable.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "src/enforce/linux.rs:sockdiag-skip-fail-open"
+   ],
+   "unresolved": []
+  }
+ ],
+ "candidates": [
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "src/enforce/plan.rs:dest-match-cost-unbounded",
+    "title": "Unbounded dest-table matching cost per enforcement sync: quadratic in rule count, linear in every socket on the host",
+    "description": "farfieldd recomputes the destination table and every socket's dest lookup on every enforcement sync: the 1-second ticker (src/daemon.rs:271-295, spawned at :370-376) whenever any rule is active, and every rule-change request (:255). dest_table's flag aggregation scans every table entry for every table key with an up-to-128-iteration prefix check (src/enforce/plan.rs:99-104, :50-55) \u2014 quadratic in the ~4266-entry maximum table (MAX_BLOCKED=4096 + MAX_NEAR_NETWORKS=256 + built-ins + barrier). plan_sockets then calls the linear-scan lookup for every connected socket on the machine regardless of whether any rule can apply (src/enforce/plan.rs:386, :108-111), so per-sync cost is ~O(K^2 * 128) plus ~O(S * K * 128), where S is the host's socket count. S has no source-visible cap below ~millions (the dump ceiling is 10_000 recv x 64 KiB, src/collector/linux.rs:863-879) and is influenceable by any unprivileged local process opening connected sockets; K is fillable to the product's own caps by a farfield-group member with ~4.3k tiny requests, and persists across restarts via rules.json. The whole sync holds the enforcer mutex (src/enforce/linux.rs:134-136), so a slow sync blocks the event thread (linux.rs:622) \u2014 new processes of silenced services go untagged \u2014 and all client threads (daemon.rs:238, :300-309). Asymptotics are source-settled; the wall-time impact on a real host (tick overruns, CPU saturation of the root enforcement daemon, enforcement lag) needs a bounded observation.",
+    "claimed_root_cause": "dest_table matching is recomputed from scratch on every 1s sync with quadratic table aggregation and a per-socket linear lookup, with no cap on the socket cardinality S and no memoization across unchanged rule sets \u2014 the per-object rule caps (MAX_BLOCKED, MAX_NEAR_NETWORKS) do not bound the product S*K.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "src/daemon.rs",
+      "line": 288,
+      "scope": "Daemon::tick",
+      "description": "Every 1s (thread spawned at :370-376), while any identity rule or blocked destination is active (:283), the ticker calls enforcer.sync; each rule-change request also syncs (:255)."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/enforce/linux.rs",
+      "line": 230,
+      "scope": "Inner::sync",
+      "description": "dest_table is rebuilt from the full rule set on every sync; sockets() then dumps every socket of all four family/protocol combinations (:345-371)."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/enforce/plan.rs",
+      "line": 101,
+      "scope": "dest_table aggregation",
+      "description": "For each of K <= ~4266 unique table keys, all entries are scanned with in_prefix (up to 128 bit iterations): O(K^2 * 128) per sync, worst case on the order of 10^9 iterations."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/enforce/plan.rs",
+      "line": 386,
+      "scope": "plan_sockets",
+      "description": "lookup(table, remote) \u2014 a linear scan of the table (plan.rs:108-111) \u2014 runs for every connected socket on the machine, even when owner is 0 and decide() could not return true: O(S * K * 128) per sync with S attacker-influenceable."
+     },
+     {
+      "kind": "sink",
+      "file": "src/enforce/linux.rs",
+      "line": 141,
+      "scope": "LinuxEnforcer::sync lock",
+      "description": "The sync holds the single Inner mutex for its entire duration (:134-136); the event thread (linux.rs:622) and client threads (src/daemon.rs:238, :300-309) block behind it, so a multi-second sync stalls process/cgroup tagging and all rule changes."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "src/enforce/mod.rs",
+      "line": 24,
+      "description": "MAX_BLOCKED=4096 and MAX_NEAR_NETWORKS=256 (src/helper.rs:73) bound K to ~4266 unique dest entries \u2014 the caps are per-rule-set, not per-cost."
+     },
+     {
+      "file": "src/enforce/plan.rs",
+      "line": 99,
+      "description": "own.keys().map(...) scans own.iter() for every key with in_prefix \u2014 quadratic matching, recomputed on every sync (src/enforce/linux.rs:230)."
+     },
+     {
+      "file": "src/enforce/plan.rs",
+      "line": 386,
+      "description": "connected && decide(value, lookup(table, s.remote.ip())) \u2014 the linear-scan lookup runs per connected socket for every dumped socket."
+     },
+     {
+      "file": "src/daemon.rs",
+      "line": 283,
+      "description": "The ticker syncs every second whenever identity rules or blocked destinations exist \u2014 the normal enforced state of the product."
+     },
+     {
+      "file": "src/collector/linux.rs",
+      "line": 864,
+      "description": "Diag::dump loops up to 10_000 recv x 64 KiB with no entry cap \u2014 the de facto ceiling on S is ~millions of entries per dump, far above any realistic per-process limit asymmetry."
+     },
+     {
+      "file": "src/enforce/linux.rs",
+      "line": 622,
+      "description": "The event thread takes the same Inner mutex per event batch; a long sync delays tagging of new processes/cgroups of silenced services."
+     }
+    ],
+    "blockers": [
+     "This audit host is macOS arm64: the farfieldd/eBPF path cannot run here (src/bin/farfieldd.rs:65-68; audit packet section 3), so no end-to-end observation is possible on this host.",
+     "Source-first execution policy with an empty promotion allowlist forbids any bounded local execution in this run; no observed growth curve was produced.",
+     "Wall-clock cost per sync on a given CPU is a runtime constant; source analysis establishes only the asymptotic bounds (O(K^2 * 128) and O(S * K * 128)) and that they are recomputed every second.",
+     "Whether a deployed host realistically combines a large rule set with high socket cardinality (the product's own caps permit K~4266; S is set by the machine's processes) is a deployment observation."
+    ],
+    "validation_plan": {
+     "local": "Step 1 (no kernel needed): in the approved sandbox, build farfield read-only and run a harness calling the pure plan functions directly \u2014 plan::dest_table(LanMode::Near, 256 synthetic near CIDRs, K blocked /32s) and plan::plan_sockets with synthetic Sock vectors of S connected sockets \u2014 at growth points K in {512, 2048, 4266} x S in {10^3, 10^4, 10^5}, recording wall time per call to confirm the ~K^2 and ~S*K curves. Step 2 (bounded, reversible): on a Linux >=5.7 VM with cgroup v2 and the eBPF drop-in, start farfieldd --ebpf, fill the rule set to the caps from a farfield-group account (<=4096 BlockDest ops plus one Zones op with 256 networks), open 10^4-10^5 connected sockets from an unprivileged process, observe farfieldd CPU/RSS and farfield CLI responsiveness across the 1s ticks, then ReleaseAll and confirm recovery.",
+     "deployment": "Owner-observed on a Linux host running farfieldd --ebpf with rules active: correlate `ss -s` socket cardinality and the rule-set size (/var/lib/farfield/rules.json) with farfieldd RSS/CPU during steady ticks; check whether tick latency exceeds the 1s interval on any host with thousands of sockets plus a large rule set."
+    }
+   }
+  },
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "src/enforce/linux.rs:sockdiag-skip-fail-open",
+    "title": "sock_diag dump failure silently degrades existing-connection enforcement while rule changes still ack as fully enforced",
+    "description": "When a sock_diag dump fails \u2014 recv error or the 1s SO_RCVTIMEO timeout, a kernel NLMSG_ERROR, the 10_000-chunk ceiling, or Diag::open() failing at boot \u2014 Inner::sockets skips that family/protocol with a bare `if let Ok(entries)` (src/enforce/linux.rs:349): no log, no caveat, no retry marker. sync still returns Ok, so Daemon::change acks ok:true under its own contract that 'the ack means the kernel enforces it already' (src/daemon.rs:235-236, :255-259) and commits the rule; map-write failures propagate and roll back, but the dump skip is the only sync sub-step whose failure is swallowed. Worse, write_map removes every previously written cookie-map key absent from the incomplete want set (src/enforce/linux.rs:510-514), so a single transient failure un-tags existing connections that a previous sync had tagged. For path/exec-grouped services the cookie map is the only packet-path owner lookup (packet program: owner = cookies[cookie] ?: cgroups[skb_cgroup_id], src/collector/ebpf.rs:331-339; the cgroups map covers only named-cgroup services, src/enforce/plan.rs:243-252), so their established connections keep flowing despite a silence, airlock or blocked destination until the next successful dump \u2014 and forever if Diag::open() failed at boot (linux.rs:117 `.ok()` -> diag=None -> sockets() always empty at :346, with no caveat in status() at :192-212). New calls are still refused via the tgids map (ebpf.rs:494-513), so the gap is confined to already-established connections. The shipped systemd unit loads tcp_diag/udp_diag non-fatally (contrib/systemd/farfieldd.service:12-15), so a host where those modules are unavailable silently loses TCP/UDP socket tracking through the same skip.",
+    "claimed_root_cause": "sock_diag dump failure is treated as an empty result rather than a sync error: the skip is silent, the cookie map is actively cleared on an incomplete dump (stale removal), and neither Diag::open() failure nor dump failure is surfaced in status()/logs \u2014 so the fail-closed enforce-before-ack promise does not cover the socket layer.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "src/daemon.rs",
+      "line": 255,
+      "scope": "Daemon::change",
+      "description": "A rule-change request syncs and, on Ok, commits the rule and acks ok:true; on Err it rolls back to the previous set (:256-258). The comment at :235-236 states the ack means the kernel enforces it already."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/enforce/linux.rs",
+      "line": 349,
+      "scope": "Inner::sockets",
+      "description": "`if let Ok(entries) = diag.dump(family, protocol)` \u2014 a failed dump for any of the four family/protocol combinations is skipped with no log, caveat, or state; socks is simply incomplete (or empty when diag is None, :346)."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/enforce/linux.rs",
+      "line": 510,
+      "scope": "write_map stale removal",
+      "description": "Cookie keys previously written but absent from the incomplete want set are removed from the kernel map (:510-514), so a transient dump failure un-tags connections a prior sync had tagged."
+     },
+     {
+      "kind": "sink",
+      "file": "src/collector/ebpf.rs",
+      "line": 333,
+      "scope": "skb_program owner lookup",
+      "description": "Packet verdicts resolve the owner as cookies[cookie] ?: cgroups[skb_cgroup_id] ?: 0 \u2014 never tgids \u2014 so with the cookie map empty/stale, packets of established connections of path-identity ruled services are counted and passed instead of dropped (guard_tail, :277-291)."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/enforce/linux.rs",
+      "line": 117,
+      "scope": "LinuxEnforcer::new",
+      "description": "`diag: Diag::open().ok()` \u2014 a failed open leaves diag=None for the daemon's lifetime; sockets() then always returns empty, status() (:192-212) reports no caveat, and nothing is logged."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "src/enforce/linux.rs",
+      "line": 349,
+      "description": "Silent per-family skip on dump error; contrast with write_map failures that propagate via note() (:237-241) and trigger the daemon's rollback (src/daemon.rs:255-259)."
+     },
+     {
+      "file": "src/enforce/linux.rs",
+      "line": 510,
+      "description": "Stale cookie keys are removed from the kernel map when the want set is incomplete \u2014 enforcement regresses on a failed dump rather than merely failing to advance."
+     },
+     {
+      "file": "src/collector/ebpf.rs",
+      "line": 333,
+      "description": "Packet-path owner chain is cookies then cgroups only; the tgids map (used by connect/sendmsg at :509) does not cover existing-connection packets."
+     },
+     {
+      "file": "src/enforce/plan.rs",
+      "line": 246,
+      "description": "cgroup_service returns None for session scopes/slices, so exe-grouped (path-identity) services get no cgroup-map entry and rely on cookies alone for packet enforcement."
+     },
+     {
+      "file": "src/daemon.rs",
+      "line": 236,
+      "description": "'The ack means the kernel enforces it already' \u2014 the ack contract that the silent skip contradicts."
+     },
+     {
+      "file": "src/collector/linux.rs",
+      "line": 859,
+      "description": "Diag::dump: 10_000 recv iterations, 64 KiB buffer, SO_RCVTIMEO 1s (:805-815); any error returns Err and the caller skips the family; no entry cap on `out`."
+     },
+     {
+      "file": "contrib/systemd/farfieldd.service",
+      "line": 15,
+      "description": "ExecStartPre=-+modprobe -qa tcp_diag udp_diag \u2014 '-' makes module load failure non-fatal, so a host without those modules hits the same silent per-family skip on every TCP/UDP dump."
+     }
+    ],
+    "blockers": [
+     "No execution is permitted in this run (source-first policy, empty promotion allowlist) and this host is macOS arm64 with no Linux eBPF runtime, so the enforcement gap was not observed locally.",
+     "The runtime frequency of dump failures (recv timeout under load, kernel NLMSG_ERROR) and of Diag::open() failures on deployed kernels/sandboxes is not source-settleable.",
+     "Kernel netlink behavior after an aborted dump \u2014 whether unread datagrams remain queued for the next recv on the shared fd, given parse_diag/parse_ack ignore nlmsg_seq (src/collector/linux_parse.rs:221-224, :349-372) \u2014 is not source-settleable.",
+     "Whether deployed hosts run with tcp_diag/udp_diag unavailable or an LSM/seccomp policy denying NETLINK_SOCK_DIAG is a deployment fact."
+    ],
+    "validation_plan": {
+     "local": "On a Linux >=5.7 VM with cgroup v2 and the eBPF drop-in (bounded, local, no production traffic): start farfieldd --ebpf; establish an existing far-field TCP connection from a path-identity service (a script run outside any named unit); from a farfield-group CLI silence that service and observe whether the established connection survives multiple 1s ticks while a fresh connect() to the same destination fails with EPERM \u2014 that isolates the cookie-map-only packet path. Then force dump failure without patching the target: run farfieldd under a seccomp-BPF/LSM policy denying socket(AF_NETLINK, SOCK_DGRAM, NETLINK_SOCK_DIAG=4), or on a kernel/config where tcp_diag cannot load, and confirm the same survival with ack ok, no caveat in farfield doctor/status, and (regression) that previously written cookies are removed from the guard map.",
+     "deployment": "Owner-observed: on deployed farfieldd hosts check `lsmod | grep -E 'tcp_diag|udp_diag'` (the unit loads them non-fatally), any seccomp/LSM policy affecting AF_NETLINK, and correlate `ss -s` socket counts with farfieldd RSS/CPU during ticks; confirm whether any host has rules active while sock_diag is effectively unavailable."
+    }
+   }
+  }
+ ],
+ "hardening": [
+  "Diag::dump has no explicit entry cap; the effective ceiling is 10_000 recv x 64 KiB (~640 MiB of netlink bytes per dump, src/collector/linux.rs:863-879). Reaching it needs ~2M sockets (impractical as an attack), but farfieldd memory grows linearly with host socket cardinality on every tick while rules are active; an explicit per-dump entry cap plus surfacing the overflow would make the bound intentional.",
+  "status()/describe() (src/enforce/linux.rs:192-212) reports caveats for missing cgroup connect hooks, lost process events and unsupported SOCK_DESTROY, but nothing for sock_diag unavailable or failing; a caveat would make degraded existing-connection enforcement visible to the operator and to `farfield doctor`.",
+  "parse_ack/parse_diag do not check nlmsg_seq (src/collector/linux_parse.rs:221-224, :349-372); datagrams left queued by an aborted dump could be misread by the next destroy/dump recv on the shared fd. Validating seq (or draining on abort) would make the fd's state explicit.",
+  "plan_sockets runs the dest lookup for every connected socket even when no rule can apply (owner 0 and no blocked destination, src/enforce/plan.rs:386 with decide at src/collector/ebpf.rs:76-87); gating the lookup on `value != 0 || any_blocked` would remove the moot work.",
+  "RuleSet::apply for Op::Zones (src/enforce/mod.rs:88-91) does not re-check the near cap; it is safe today because Request::validate enforces MAX_NEAR_NETWORKS before apply and decode applies its own cap (src/enforce/mod.rs:180), but a future caller of apply without validate would bypass it \u2014 a cap inside apply would make the invariant local."
+ ],
+ "uncovered": [
+  {
+   "surface": "src/enforce/plan.rs#Slots owner bookkeeping in rule-to-eBPF-map sync",
+   "boundary": "src/enforce/plan.rs#Slots never pruned (cumulative growth across the daemon's lifetime)",
+   "subsystem": "src/enforce",
+   "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+   "starting_paths": [
+    "src/enforce/plan.rs",
+    "src/enforce/mod.rs",
+    "src/daemon.rs"
+   ],
+   "reason": "Slots.ids/index gains one permanent entry per distinct service that ever carries a rule and is observed on a process (own/held/lineage/ancestors match, src/enforce/plan.rs:258-279, :284-298); MAX_RULES caps the current rule set, not the cumulative count, and there is no pruning API. A farfield-group member churning silences across new ServiceIds (each <=1024 bytes, src/model.rs:36) while processes bearing them are observed (e.g. exec churn) grows farfieldd memory without bound across its lifetime. Linear per op and a semi-trusted principal, so likely hardening-grade, but it lies outside both assigned boundaries (dest_table matching, sock_diag dump cap) and needs its own deterministic coverage unit to settle the growth and the observation precondition."
+  }
+ ]
+}

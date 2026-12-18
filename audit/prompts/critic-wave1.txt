@@ -1,0 +1,3342 @@
+# Post-wave coverage critic — farfield run-1 (deep profile)
+
+You are a FRESH coverage critic. You did not hunt these units. You read source but do NOT write files or run/build/test any target. You assess COVERAGE gaps, not findings — do not report vulnerabilities.
+
+## Architecture and trust boundaries (verbatim)
+
+# Farfield — architecture and trust boundaries (run-1, deep)
+
+Source ref: `22eca10` (v0.1.3), worktree clean except untracked `AUDIT.md` (prior external evidence, not a skill ledger). Synthesized from reconnaissance agents 1a/1b and parent source reads; 1c/1d pending integration.
+
+## 1. Product, principals, authority, protected resources
+
+Farfield is a local privacy/network-monitoring tool: one Rust binary (TUI + scriptable CLI) showing which processes send data to the "far field" (internet) vs "near field" (LAN/localhost), with per-service silence, block destinations, airlock, and an "inference watch" for local AI runtimes. It claims to open **no network connections itself** (P1) and proves it with a self-row (`src/doctor.rs:60-80`, `README.md:204`). Enforcement is delegated: on Linux a root daemon `farfieldd` using eBPF/netlink; on macOS a Network Extension content filter ("Shield") with a user-level XPC bridge.
+
+Principals (lower → higher trust):
+- **Observed/remote processes** — any process on the machine; their traffic is attributed and may be dropped. Identified by audit token / `/proc`, never by editable disk facts (`shield/Filter/IdentityResolver.swift:51-83`).
+- **CLI/TUI user** — unprivileged, refuses root unless `--i-know` (`src/main.rs:8-11`); writes only user config/state (`src/paths.rs:39-56`).
+- **`farfield` group members + root** — may connect to farfieldd's socket and change **machine-wide** rules; no per-service ownership (`src/daemon.rs:49-70,237-268`).
+- **Console user (macOS)** — the only principal whose Shield rule changes are accepted (`shield/Sources/farfield-shield-bridge/main.swift:268`, `ShieldService.swift:93-96`).
+- **Shield filter extension** — root, holds/persists rules (`ShieldService.swift:26`).
+- **Root daemon farfieldd** — root, sandboxed (`contrib/systemd/farfieldd.service:22-60`).
+
+Protected resources: the rule set (which services are silenced/blocked/airlocked — machine-wide enforcement state), the zone definition (what counts as "far"), the privacy invariant (farfield opens no sockets), user config/trust/history, and release artifacts.
+
+## 2. Comparable baseline
+
+Source-grounded prior art (`SPEC.md:53-80`): Little Snitch (reference), LuLu (same NE mechanism; `lulu-cli`), OpenSnitch (+ ostui), CLI Snitch (Go/pf), rustnet, bandwhich, picosnitch. These accept the same core trade-off: a local observer with a privileged enforcement backend. LuLu's backend-fallback comparison is at `SPEC.md:800-832`. Use only to calibrate effort/severity, never to dismiss a demonstrated finding.
+
+## 3. Tech stack, deployment paths, offline limits
+
+Rust edition 2021, MSRV 1.88 (`Cargo.toml:10`); no async runtime (thread model, `SPEC.md:585-587`). Swift 5.10 / macOS 13+ (`shield/Package.swift`). Deps: clap, ratatui, serde/toml, libc, sha2, tempfile, crossbeam; macOS-only core-foundation/plist (`Cargo.toml:29-50`). cargo-deny bans HTTP/TLS/DNS/pcap/telemetry crates transitively (`deny.toml:34-78`). Release `panic="abort"`, thin LTO (`Cargo.toml:54-58`).
+
+Deployment modes (repo-selected deterministically): unprivileged Homebrew binary; Linux `.deb`/`.rpm` with `farfieldd` installed-but-not-enabled (`contrib/debian/postinst:3-4`); macOS signed+notarised Shield app; tag-driven release pipeline (`release.yml` → `release-macos.sh` → `seal.yml`).
+
+Offline limits on this host: Linux eBPF/daemon path cannot execute (macOS arm64; `farfieldd` bails non-Linux `src/bin/farfieldd.rs:66-68`; needs Linux ≥5.7, cgroup v2, CAP_BPF). Swift/Xcode toolchain not confirmed present; signed Shield needs Developer ID + notary + human NE approval (`docs/shield.md:143-146`). Fuzzing needs nightly cargo-fuzz. Parent verified: `sandbox-exec` + `env -i` + ulimit + offline cargo build works (~32s, source read-only). Platform/race facts that cannot be settled in-sandbox are recorded `needs_validation`.
+
+## 4. Entry surfaces and important source-to-sink paths
+
+- **farfieldd Unix socket (Linux)**: `SO_PEERCRED`→`Peer{pid,uid,gid}` (`src/daemon.rs:83-104`); `Auth::Group` allows uid 0 / primary gid / supplementary groups from `/proc/<pid>/status` (`:49-70,75-80`); request line ≤64 KiB, ≤32 clients (`:28-32`); ops parsed by `src/helper.rs` (`deny_unknown_fields`, version, bounded timestamps). Sink: `RuleSet::apply` (`src/enforce/mod.rs:49-95`) → eBPF map sync (`src/enforce/linux.rs`, `plan.rs`).
+- **helper wire protocol**: newline-JSON `Request`/`Ack`, `PROTOCOL_VERSION=1`, `MAX_LINE=4 MiB`, `MAX_SNAPSHOT_LINE=64 MiB` (`src/helper.rs:1-29`); `Request::validate` (`:88-130`) rejects `prefix()==0` whole-address-space block/near (`:105-115`).
+- **Shield bridge socket (macOS)**: `0600` in `0700` dir, `getpeereid` uid==getuid, audit token at connect, `mayChange = consoleUID()==uid` (`main.swift:93-98,108-112,179-207,257-277`); approval prompt "Don't Allow" default (`:118-131`).
+- **XPC bridge→extension (root)**: code-sign requirement `anchor apple generic … identifier "…bridge"`, fail-closed without team id (`shield/Filter/XPCServer.swift:60-78`); extension re-validates every request (`Protocol.swift:44-120`).
+- **NE content filter**: `handleNewFlow`/`evaluate` verdicts (`shield/Filter/FilterDataProvider.swift:81,154-190`); zone classification + rules (`ShieldCore/Rules.swift`, `Net.swift`).
+- **Untrusted parsed bytes**: nettop CSV (`src/collector/nettop.rs`), `/proc` + sock_diag netlink (`src/collector/linux_parse.rs`, `linux.rs`), macOS libproc/codesign/IORegistry FFI (`src/collector/macos/*`), systemd-resolved varlink (`src/collector/resolved.rs`), eBPF flow records (`src/collector/ebpf.rs`), `--fixture` JSONL (`src/collector/mod.rs:65-131`), ASN table binary (`xtask`), config/trust/rules TOML + blocklists (`src/config.rs`, `src/policy.rs`, `src/paths.rs`).
+- **State files**: `status.json`, history JSONL, `trust.toml`, `rules.json`/`rules.toml` (`src/statefile.rs`, `src/history.rs`, `src/app.rs:63-79`).
+
+## 5. Trust boundaries and strongest source-visible control
+
+| Boundary | Strongest source-visible control |
+|---|---|
+| farfieldd socket peer | `SO_PEERCRED` + `Auth::Group` re-check (`src/daemon.rs:64-104`) |
+| Linux rule authority | requester restrict/loosen gate (`src/daemon.rs:247-251`; `src/enforce/mod.rs:111-127`) |
+| Shield bridge peer | `getpeereid` uid gate + console-user + audit token + approval prompt (`main.swift:257-277`) |
+| XPC client | code-sign requirement, fail-closed (`XPCServer.swift:60-78`) |
+| Rule validation | `Request::validate` prefix-0 refusal (`src/helper.rs:105-115`); `Protocol.swift:100-110` |
+| Enforcement sync | enforce-before-ack + rollback, fail-closed (`src/daemon.rs:252-259,152-176`) |
+| Privacy invariant | doctor self-check + privacy-check.sh grep/`nm` (`src/doctor.rs:60-80`; `scripts/privacy-check.sh`) |
+| Root daemon sandbox | systemd caps/addr/syscall filters (`farfieldd.service:22-60`) |
+
+Deployment facts NOT in source (need `needs_validation` if decisive): Developer ID/notary keychain, `seal.yml` reviewer requirement, macOS NE/login-item approval, group membership + `systemctl enable`, eBPF drop-in install, env-var socket overrides (`FARFIELD_SHIELD_SOCKET`/`FARFIELDD_SOCKET` — same-user substitution boundary), Gatekeeper ticket validity.
+
+## 6. Starting paths
+
+`src/main.rs`, `src/cli.rs`, `src/app.rs`, `src/daemon.rs`, `src/helper.rs`, `src/bin/farfieldd.rs`, `src/collector/*`, `src/engine/*`, `src/enforce/*`, `src/statefile.rs`, `src/config.rs`, `src/policy.rs`, `src/paths.rs`, `src/doctor.rs`, `shield/Filter/*`, `shield/Sources/ShieldCore/*`, `shield/Sources/farfield-shield-bridge/*`, `shield/App/*`, `scripts/*`, `.github/workflows/*`, `contrib/*`, `data/ai_runtimes.toml`, `deny.toml`.
+
+## 7. Prior coverage
+
+No prior skill-format `coverage-ledger.json`/`findings.json` exists for this repo. `AUDIT.md` is prior **external** evidence (1 High, 16 Medium, 52 Low, same commit) used only to prioritize seeding and ensure the deep run re-covers the same subsystems with fresh eyes; its specific findings are NOT fed to hunters as exemplars. Alignment/divergence is noted in the final report.
+
+## 8. Companion selection
+
+Selected because reconnaissance found the described trust-sensitive boundaries:
+- **DESKTOP-MOBILE-AND-LOCAL-IPC.md** — local daemon, Unix sockets, XPC bridge, privileged helper, console-user authority.
+- **MEMORY-SAFETY-AND-BINARY.md** — Rust `unsafe` FFI (libproc/codesign/netlink), eBPF bytecode, untrusted parsers, concurrent thread model.
+- **RESOURCE-EXHAUSTION-AND-AVAILABILITY.md** — adversarial input driving CPU/memory (parsers, rule sync), daemon availability, unbounded accumulation.
+- **PROTOCOLS-RPC-AND-MESSAGING.md** — custom newline-JSON helper protocol, event/flow messages, version/canonicalization, reply correlation.
+- **SUPPLY-CHAIN-AND-RELEASE.md** — CI workflows, release signing/notarization, packaging, dependency policy, ASN table download.
+
+Excluded: WEB-PROTOCOL-AND-AUTH (no HTTP/auth surface), CLIENT-SIDE (no browser/webview), AI-AND-LLM (AI catalog is process detection, not an LLM/agent target), CLOUD-AND-DEPLOYMENT (no cloud/IAM; systemd/packaging covered above), DATA-ISOLATION-AND-LIFECYCLE (single-user local tool; file lifecycle covered under resource/file handling + desktop).
+## Complete coverage ledger (each unit carries its assignment block map: ordinary_attack_class_block, selected_companion_blocks, excluded_blocks)
+
+[
+ {
+  "coverage_id": ".github%2Fworkflows%23ci%2C%20release%2C%20seal%20triggers%20and%20permissions::.github%2Fworkflows%23trigger%2C%20checkout%20ref%2C%20secrets%2C%20environment%20gates::.github%2Fworkflows::SUPPLY-CHAIN-AND-RELEASE.md%23Untrusted%20code%20in%20a%20privileged%20workflow",
+  "canonical_refs": {
+   "surface": ".github/workflows#ci, release, seal triggers and permissions",
+   "boundary": ".github/workflows#trigger, checkout ref, secrets, environment gates",
+   "subsystem": ".github/workflows",
+   "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Untrusted code in a privileged workflow"
+  },
+  "surface": ".github/workflows#ci, release, seal triggers and permissions",
+  "boundary": ".github/workflows#trigger, checkout ref, secrets, environment gates",
+  "subsystem": ".github/workflows",
+  "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Untrusted code in a privileged workflow",
+  "starting_paths": [
+   ".github/workflows/ci.yml",
+   ".github/workflows/release.yml",
+   ".github/workflows/seal.yml"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "SUPPLY-CHAIN-AND-RELEASE.md#Core discipline",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Untrusted code in a privileged workflow",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Workflow command and expression confusion",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Cache, artifact, and workspace trust mixing",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Release authorization and signing-policy gaps",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Universal moves",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "supply-ci-workflows"
+  }
+ },
+ {
+  "coverage_id": ".github%2Fworkflows%2Frelease.yml%23iptoasn%20download::.github%2Fworkflows%2Frelease.yml%23curl%7Cgunzip%20integrity%20pinning::.github%2Fworkflows::SUPPLY-CHAIN-AND-RELEASE.md%23Mutable%20and%20unbound%20build%20inputs::release",
+  "canonical_refs": {
+   "surface": ".github/workflows/release.yml#iptoasn download",
+   "boundary": ".github/workflows/release.yml#curl|gunzip integrity pinning",
+   "subsystem": ".github/workflows",
+   "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Mutable and unbound build inputs",
+   "lifecycle": "release"
+  },
+  "surface": ".github/workflows/release.yml#iptoasn download",
+  "boundary": ".github/workflows/release.yml#curl|gunzip integrity pinning",
+  "subsystem": ".github/workflows",
+  "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Mutable and unbound build inputs",
+  "lifecycle": "release",
+  "starting_paths": [
+   ".github/workflows/release.yml",
+   "xtask/src/main.rs"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "SUPPLY-CHAIN-AND-RELEASE.md#Core discipline",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Mutable and unbound build inputs",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Generated-source and codegen provenance gaps",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Universal moves",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "supply-asn-download"
+  }
+ },
+ {
+  "coverage_id": "contrib%2Fdebian%20%2B%20contrib%2Frpm%23maintainer%20scripts::contrib%2Fdebian%2Fpostrm%20%2B%20contrib%2Frpm%2Fpre_uninstall.sh%23purge%20cleanup::contrib::ATTACK-CLASSES.md%23Resource%20and%20file%20handling::deploy",
+  "canonical_refs": {
+   "surface": "contrib/debian + contrib/rpm#maintainer scripts",
+   "boundary": "contrib/debian/postrm + contrib/rpm/pre_uninstall.sh#purge cleanup",
+   "subsystem": "contrib",
+   "attack_class": "ATTACK-CLASSES.md#Resource and file handling",
+   "lifecycle": "deploy"
+  },
+  "surface": "contrib/debian + contrib/rpm#maintainer scripts",
+  "boundary": "contrib/debian/postrm + contrib/rpm/pre_uninstall.sh#purge cleanup",
+  "subsystem": "contrib",
+  "attack_class": "ATTACK-CLASSES.md#Resource and file handling",
+  "lifecycle": "deploy",
+  "starting_paths": [
+   "contrib/debian/postrm",
+   "contrib/rpm/pre_uninstall.sh",
+   "contrib/rpm/post_install.sh",
+   "contrib/debian/postinst"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Resource and file handling",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Install, update, and repair path trust",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "supply-packaging-scripts"
+  }
+ },
+ {
+  "coverage_id": "contrib%2Fsystemd%23farfieldd%20service%20and%20eBPF%20drop-in::contrib%2Fsystemd%2Ffarfieldd.service%23capability%20and%20sandbox%20sets::contrib%2Fsystemd::ATTACK-CLASSES.md%23Access%20control::deploy",
+  "canonical_refs": {
+   "surface": "contrib/systemd#farfieldd service and eBPF drop-in",
+   "boundary": "contrib/systemd/farfieldd.service#capability and sandbox sets",
+   "subsystem": "contrib/systemd",
+   "attack_class": "ATTACK-CLASSES.md#Access control",
+   "lifecycle": "deploy"
+  },
+  "surface": "contrib/systemd#farfieldd service and eBPF drop-in",
+  "boundary": "contrib/systemd/farfieldd.service#capability and sandbox sets",
+  "subsystem": "contrib/systemd",
+  "attack_class": "ATTACK-CLASSES.md#Access control",
+  "lifecycle": "deploy",
+  "starting_paths": [
+   "contrib/systemd/farfieldd.service",
+   "contrib/systemd/farfieldd-ebpf.conf",
+   "contrib/systemd/farfield.sysusers"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Access control",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Privileged helper as confused deputy",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Core discipline",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Automation identity overreach",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Universal moves",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "supply-systemd-hardening"
+  }
+ },
+ {
+  "coverage_id": "deny.toml%20%2B%20Cargo.lock%23dependency%20policy::deny.toml%23ban%20coverage%20incl%20fuzz%20workspace::root::SUPPLY-CHAIN-AND-RELEASE.md%23Dependency%20source%20and%20namespace%20confusion",
+  "canonical_refs": {
+   "surface": "deny.toml + Cargo.lock#dependency policy",
+   "boundary": "deny.toml#ban coverage incl fuzz workspace",
+   "subsystem": "root",
+   "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Dependency source and namespace confusion"
+  },
+  "surface": "deny.toml + Cargo.lock#dependency policy",
+  "boundary": "deny.toml#ban coverage incl fuzz workspace",
+  "subsystem": "root",
+  "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Dependency source and namespace confusion",
+  "starting_paths": [
+   "deny.toml",
+   "Cargo.toml",
+   "Cargo.lock",
+   "fuzz/Cargo.toml"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "SUPPLY-CHAIN-AND-RELEASE.md#Core discipline",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Dependency source and namespace confusion",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Build-context inclusion",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Universal moves",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "supply-dependency-policy"
+  }
+ },
+ {
+  "coverage_id": "scripts%2Fprivacy-check.sh%23privacy%20invariant%20gate::scripts%2Fprivacy-check.sh%23grep%20and%20nm%20scope::scripts::ATTACK-CLASSES.md%23Obvious%20things",
+  "canonical_refs": {
+   "surface": "scripts/privacy-check.sh#privacy invariant gate",
+   "boundary": "scripts/privacy-check.sh#grep and nm scope",
+   "subsystem": "scripts",
+   "attack_class": "ATTACK-CLASSES.md#Obvious things"
+  },
+  "surface": "scripts/privacy-check.sh#privacy invariant gate",
+  "boundary": "scripts/privacy-check.sh#grep and nm scope",
+  "subsystem": "scripts",
+  "attack_class": "ATTACK-CLASSES.md#Obvious things",
+  "starting_paths": [
+   "scripts/privacy-check.sh",
+   ".github/workflows/ci.yml",
+   "deny.toml"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Obvious things",
+  "selected_companion_blocks": [
+   "SUPPLY-CHAIN-AND-RELEASE.md#Core discipline",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Automation identity overreach",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Universal moves",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "privacy-gate-coverage"
+  }
+ },
+ {
+  "coverage_id": "scripts%2Frelease-macos.sh%23notary%20submission::scripts%2Frelease-macos.sh%23password%20handling%20and%20process-table%20exposure::scripts::ATTACK-CLASSES.md%23Obvious%20things::release",
+  "canonical_refs": {
+   "surface": "scripts/release-macos.sh#notary submission",
+   "boundary": "scripts/release-macos.sh#password handling and process-table exposure",
+   "subsystem": "scripts",
+   "attack_class": "ATTACK-CLASSES.md#Obvious things",
+   "lifecycle": "release"
+  },
+  "surface": "scripts/release-macos.sh#notary submission",
+  "boundary": "scripts/release-macos.sh#password handling and process-table exposure",
+  "subsystem": "scripts",
+  "attack_class": "ATTACK-CLASSES.md#Obvious things",
+  "lifecycle": "release",
+  "starting_paths": [
+   "scripts/release-macos.sh",
+   "scripts/shield-macos.sh"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Obvious things",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Credential-store and local-secret boundary mismatch",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Core discipline",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Release authorization and signing-policy gaps",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Universal moves",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "supply-release-secrets"
+  }
+ },
+ {
+  "coverage_id": "scripts%2Fshield-macos.sh%23entitlement%20gate::scripts%2Fshield-macos.sh%23get-task-allow%20check%20failure%20behavior::scripts::SUPPLY-CHAIN-AND-RELEASE.md%23Release%20authorization%20and%20signing-policy%20gaps::release",
+  "canonical_refs": {
+   "surface": "scripts/shield-macos.sh#entitlement gate",
+   "boundary": "scripts/shield-macos.sh#get-task-allow check failure behavior",
+   "subsystem": "scripts",
+   "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Release authorization and signing-policy gaps",
+   "lifecycle": "release"
+  },
+  "surface": "scripts/shield-macos.sh#entitlement gate",
+  "boundary": "scripts/shield-macos.sh#get-task-allow check failure behavior",
+  "subsystem": "scripts",
+  "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Release authorization and signing-policy gaps",
+  "lifecycle": "release",
+  "starting_paths": [
+   "scripts/shield-macos.sh",
+   "shield/project.yml"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "SUPPLY-CHAIN-AND-RELEASE.md#Core discipline",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Release authorization and signing-policy gaps",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Universal moves",
+   "SUPPLY-CHAIN-AND-RELEASE.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "supply-shield-script-gate"
+  }
+ },
+ {
+  "coverage_id": "shield%2FApp%2FShieldApp.swift%23filter%20state%20reporting::shield%2FApp%2FShieldApp.swift%23refresh%20liveness%20vs%20preferences::shield%2Fapp::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "shield/App/ShieldApp.swift#filter state reporting",
+   "boundary": "shield/App/ShieldApp.swift#refresh liveness vs preferences",
+   "subsystem": "shield/app",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "shield/App/ShieldApp.swift#filter state reporting",
+  "boundary": "shield/App/ShieldApp.swift#refresh liveness vs preferences",
+  "subsystem": "shield/app",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "shield/App/ShieldApp.swift",
+   "shield/Filter/FilterDataProvider.swift",
+   "src/cli.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Pending-action and user-presence confusion",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-shield-enforce",
+  "reviewed_paths": [
+   "shield/App/ShieldApp.swift",
+   "SPEC.md",
+   "docs/shield.md",
+   "src/cli.rs",
+   "src/app.rs",
+   "src/doctor.rs",
+   "src/helper.rs",
+   "src/report.rs",
+   "shield/Sources/farfield-shield-bridge/main.swift",
+   "shield/Filter/FilterDataProvider.swift",
+   "shield/Filter/XPCServer.swift"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "shield/App/ShieldApp.swift",
+     "SPEC.md",
+     "docs/shield.md"
+    ],
+    "invariant": "The app's 'Filter'/'Bridge to farfield' state lines and `active` reflect actual enforcement liveness (F-ACT-7, SPEC.md:379; SPEC.md:808 treats System Settings deactivation as an anticipated state).",
+    "method": "source",
+    "result": "Not established from source, and the derivation is weak by construction: `on = mgr.isEnabled && mgr.providerConfiguration != nil`, `active = on && agent.status == .enabled`, bridge `.enabled` rendered as 'Running' (ShieldApp.swift:86-99). Nothing queries whether the extension is loaded, approved, or running; no runtime/provider-state API is used anywhere in the app. Whether macOS keeps those signals true after System Settings deactivation, approval revocation, or a startFilter failure is platform behavior — candidate shield-reported-liveness-vs-enforcement (variants A and B).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "src/cli.rs",
+     "src/app.rs",
+     "src/doctor.rs",
+     "src/helper.rs",
+     "src/report.rs",
+     "shield/Sources/farfield-shield-bridge/main.swift",
+     "shield/Filter/FilterDataProvider.swift",
+     "shield/Filter/XPCServer.swift"
+    ],
+    "invariant": "The CLI/doctor never claim enforcement that is not happening (F-ACT-7, SPEC.md:379): helper state must reflect real enforcement capability.",
+    "method": "source",
+    "result": "Holds on the main paths: the bridge answers an error ack whenever the extension does not answer within 3 s (bridge main.swift:53-70), hello failure surfaces as helper_problem in `status`/`rules` (src/cli.rs:276-279, 460-464), `silence`/`airlock` bail with missing_text without the helper cap (src/app.rs:345-367, 375), silence writes rules.toml only after the helper acks (src/app.rs:381-387), and `release --all` handles a gone bridge by deleting the rules file via the admin prompt (src/app.rs:407-429). One exception folded into the liveness candidate (variant C): XPCServer.activate precedes apply(settings) (FilterDataProvider.swift:46, 62-67), so a hello can succeed — and doctor can report WatchShield + caps — even when the filter settings failed to apply, provided the extension process survives the start failure (platform-dependent).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "src/cli.rs",
+     "src/app.rs"
+    ],
+    "invariant": "rules.toml versus enforced rules are reported without over-claiming when the helper is absent or partially enforcing.",
+    "method": "source",
+    "result": "Holds: `farfield rules` prints 'These rules are not enforced.' / 'No helper is running, so these rules are not enforced.' when rules exist but no helper answers (src/cli.rs:456-464), helper-only 'until restart' silences are labelled as such (src/cli.rs:457-458), and App.load re-syncs rules.toml into a live helper on connect (src/app.rs:176-187).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "shield/App/ShieldApp.swift"
+    ],
+    "invariant": "launch()/refresh() cannot present stale state indefinitely or leave the state machine stuck.",
+    "method": "source",
+    "result": "Mostly holds, with one transient gap: launch() awaits submitActivation() before refresh(), and the continuation resumes only on didFinish/didFail; while an activation request waits on System Settings approval (requestNeedsUserApproval only sets a message, ShieldApp.swift:229-233), the window shows stale 'Checking…' with buttons disabled (busy). It self-heals when the request completes. Hardening note only.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "shield-reported-liveness-vs-enforcement"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "shield-app-liveness"
+  }
+ },
+ {
+  "coverage_id": "shield%2FFilter%2FFilterDataProvider.swift%23NE%20flow%20verdicts::shield%2FFilter%2FFilterDataProvider.swift%23evaluate%2FhandleNewFlow%20fail-open%20vs%20fail-closed::shield%2Ffilter::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "shield/Filter/FilterDataProvider.swift#NE flow verdicts",
+   "boundary": "shield/Filter/FilterDataProvider.swift#evaluate/handleNewFlow fail-open vs fail-closed",
+   "subsystem": "shield/filter",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "shield/Filter/FilterDataProvider.swift#NE flow verdicts",
+  "boundary": "shield/Filter/FilterDataProvider.swift#evaluate/handleNewFlow fail-open vs fail-closed",
+  "subsystem": "shield/filter",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "shield/Filter/FilterDataProvider.swift",
+   "shield/Sources/ShieldCore/Rules.swift",
+   "shield/Sources/ShieldCore/Net.swift"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Privileged helper as confused deputy",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-shield-enforce",
+  "reviewed_paths": [
+   "shield/Filter/FilterDataProvider.swift",
+   "shield/Sources/ShieldCore/Rules.swift",
+   "shield/Tests/ShieldCoreTests/RulesTests.swift",
+   "shield/Filter/IdentityResolver.swift",
+   "docs/shield.md",
+   "SPEC.md",
+   "src/report.rs",
+   "src/doctor.rs",
+   "shield/Sources/ShieldCore/ServiceID.swift",
+   "shield/Tests/ShieldCoreTests/ServiceTests.swift",
+   "shield/Sources/ShieldCore/ShieldService.swift",
+   "shield/Filter/XPCServer.swift",
+   "shield/Support/Filter-Info.plist",
+   "shield/Support/Filter.entitlements",
+   "shield/project.yml"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "shield/Filter/FilterDataProvider.swift",
+     "shield/Sources/ShieldCore/Rules.swift",
+     "shield/Tests/ShieldCoreTests/RulesTests.swift"
+    ],
+    "invariant": "Every far-field verdict on a socket flow resolves fail-closed when identity or remote is unknown: blocked destinations checked first, unknown remote counts as far field, unknown identity dropped while any silence/airlock is in force (docs/shield.md:45, FilterDataProvider.swift:146).",
+    "method": "source",
+    "result": "Holds for socket flows with a numeric remote: isBlocked checked before identity (FilterDataProvider.swift:160), zone defaults to .far when remote is nil (line 158), unknown identity drops while hasIdentityRules (line 170; Rules.swift:95), decide treats nil remote as far (Rules.swift:80; RulesTests.swift:37-46), evicted/unknown flows re-evaluate rather than pass (FilterDataProvider.swift:192-193). Two fail-open exceptions found: non-socket flows (line 154) and hostname/nil-remote far flows (line 183) — candidates shield-nonsocket-traffic-unfiltered and shield-hostname-remote-skip-block-cut.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "shield/Sources/ShieldCore/Rules.swift",
+     "shield/Filter/IdentityResolver.swift",
+     "shield/Tests/ShieldCoreTests/RulesTests.swift",
+     "docs/shield.md",
+     "SPEC.md"
+    ],
+    "invariant": "Airlock covers the airlocked runtime and all its descendants (SPEC.md:451, SPEC.md:497, SPEC.md:692).",
+    "method": "source",
+    "result": "Descendant scope is a ppid-walk ancestor list truncated at launchd (IdentityResolver.swift:86-95, `while pid > 1`) and cached 300 s per (pid, pidversion) (lines 27, 54-62). A reparented descendant (double-fork) or launchd/XPC-launched descendant has ppid=1, so its ancestor list is empty and decide allows its far-field traffic (Rules.swift:85). Direct-child case pinned by RulesTests.swift:25; reparented case untested and unreachable at unit level. The same empty-ancestors gap defeats restricts() (Rules.swift:99-101; ShieldService.swift:141-150). Candidate shield-airlock-ppid-ancestry-escape.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "shield/Filter/FilterDataProvider.swift",
+     "SPEC.md",
+     "docs/shield.md",
+     "src/report.rs",
+     "src/doctor.rs"
+    ],
+    "invariant": "F-ACT-3: silencing a service cuts its existing far-field flows mid-stream (SPEC.md:364; SPEC.md:806 specifies peekInboundBytes:0/peekOutboundBytes:0).",
+    "method": "source",
+    "result": "stillAllowed re-checks rules at every data callback (FilterDataProvider.swift:192-200), and the flow table keeps service identity past process exit, but callbacks are throttled by peekWindow = 1<<20 (lines 30, 99-100, 118) versus SPEC.md:806's zero-peek design; SPEC's fallback ('state it in doctor') is not implemented — no peek mention in src/report.rs:15-22 LIMITATIONS, src/doctor.rs, or docs/shield.md, while docs/shield.md:151 claims mid-download cut unconditionally. Candidate shield-f3-peek-window-1mib.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "shield/Filter/IdentityResolver.swift",
+     "shield/Sources/ShieldCore/ServiceID.swift",
+     "shield/Tests/ShieldCoreTests/ServiceTests.swift"
+    ],
+    "invariant": "Service identity cannot be inherited by a reused pid, a forged/copied bundle id, or an edited Info.plist; delegated traffic is attributed to the originating app (SPEC.md §6.5).",
+    "method": "source",
+    "result": "Holds: identity cache keyed on (pid, pidversion) (IdentityResolver.swift:54-58); running-code facts from SecCode with the flow's audit token, returning nil on a stale token instead of falling back to the pid (lines 123-142); bundle id used only when the bundle's own valid signature vouches for the running code (line 113; ServiceID.swift:137-142); platform bundle id dropped off the sealed volume (ServiceID.swift:80); unsigned/adhoc/invalid code identified by path, so same-path replacement stays silenced. Delegation: owner = sourceAppAuditToken identity when it resolves to a different pid, else source process, fail-safe on unresolvable tokens (FilterDataProvider.swift:173-177). A silenced daemon talking for an unsilenced app is attributed to the app by design, not a bypass.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "shield/Filter/FilterDataProvider.swift",
+     "shield/Sources/ShieldCore/ShieldService.swift",
+     "shield/Sources/ShieldCore/Rules.swift",
+     "shield/Tests/ShieldCoreTests/ServiceTests.swift"
+    ],
+    "invariant": "Rule state feeding verdicts is fresh: external rules-file changes picked up within ~1 s, and silence expiry is time-checked at decision time, not only at expire().",
+    "method": "source",
+    "result": "Holds: reloadIfChanged on a 1 s timer (FilterDataProvider.swift:49-58; ShieldService.swift:155-169; ServiceTests.swift:46-58 pins own-write-not-reloaded and deletion-releases-all); activeSilence time-checks `until` at decide (Rules.swift:90-92; RulesTests.swift:65-72); expired silences over-count in hasIdentityRules only in the fail-closed (over-drop) direction; persist failure affects only durability, not in-memory enforcement.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-enforce",
+    "reviewed_paths": [
+     "shield/Filter/FilterDataProvider.swift",
+     "shield/Filter/XPCServer.swift",
+     "shield/Support/Filter-Info.plist",
+     "shield/Support/Filter.entitlements",
+     "shield/project.yml"
+    ],
+    "invariant": "The filter's lifecycle and XPC activation match enforcement lifecycle, and the extension accepts only the same-team bridge (fail-closed).",
+    "method": "source",
+    "result": "Mostly holds: activate/deactivate bracket startFilter/stopFilter, listener persists across stop/start cycles (XPCServer.swift:26-47; FilterDataProvider.swift:44-79); XPC requirement is `anchor apple generic` + team OU + bridge identifier and rejects all clients when FarfieldTeamID is absent (XPCServer.swift:60-78; Filter-Info.plist carries FarfieldTeamID/NEMachServiceName). Deviation noted: XPCServer.activate runs before apply(settings) and an apply failure is only logged (FilterDataProvider.swift:46, 62-67), which feeds the liveness candidate under shield-app-liveness.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "shield-f3-peek-window-1mib",
+   "shield-airlock-ppid-ancestry-escape",
+   "shield-hostname-remote-skip-block-cut",
+   "shield-nonsocket-traffic-unfiltered"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "shield-filter-verdicts"
+  }
+ },
+ {
+  "coverage_id": "shield%2FFilter%2FFilterDataProvider.swift%23flow%20id%20lifecycle%20across%20restarts::shield%2FFilter%2FFilterDataProvider.swift%23FlowTable.next%20id%20generation::shield%2Ffilter::PROTOCOLS-RPC-AND-MESSAGING.md%23Out-of-order%20and%20stale%20message%20acceptance::restart",
+  "canonical_refs": {
+   "surface": "shield/Filter/FilterDataProvider.swift#flow id lifecycle across restarts",
+   "boundary": "shield/Filter/FilterDataProvider.swift#FlowTable.next id generation",
+   "subsystem": "shield/filter",
+   "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Out-of-order and stale message acceptance",
+   "lifecycle": "restart"
+  },
+  "surface": "shield/Filter/FilterDataProvider.swift#flow id lifecycle across restarts",
+  "boundary": "shield/Filter/FilterDataProvider.swift#FlowTable.next id generation",
+  "subsystem": "shield/filter",
+  "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Out-of-order and stale message acceptance",
+  "lifecycle": "restart",
+  "starting_paths": [
+   "shield/Filter/FilterDataProvider.swift",
+   "src/collector/events.rs"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Core discipline",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Out-of-order and stale message acceptance",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Duplicate delivery and idempotency gaps",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Universal moves",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "shield-flow-id-restart"
+  }
+ },
+ {
+  "coverage_id": "shield%2FFilter%2FXPCServer.swift%23XPC%20request%20forwarding%20to%20extension::shield%2FFilter%2FXPCServer.swift%23code-sign%20requirement%20and%20mayChange%2Fapproved%20passthrough::shield%2Ffilter::ATTACK-CLASSES.md%23Access%20control",
+  "canonical_refs": {
+   "surface": "shield/Filter/XPCServer.swift#XPC request forwarding to extension",
+   "boundary": "shield/Filter/XPCServer.swift#code-sign requirement and mayChange/approved passthrough",
+   "subsystem": "shield/filter",
+   "attack_class": "ATTACK-CLASSES.md#Access control"
+  },
+  "surface": "shield/Filter/XPCServer.swift#XPC request forwarding to extension",
+  "boundary": "shield/Filter/XPCServer.swift#code-sign requirement and mayChange/approved passthrough",
+  "subsystem": "shield/filter",
+  "attack_class": "ATTACK-CLASSES.md#Access control",
+  "starting_paths": [
+   "shield/Filter/XPCServer.swift",
+   "shield/Sources/ShieldCore/ShieldService.swift",
+   "shield/Sources/ShieldCore/Protocol.swift"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Access control",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Claimed principal versus channel identity",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Privileged helper as confused deputy",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-shield-auth",
+  "reviewed_paths": [
+   "shield/Filter/XPCServer.swift",
+   "shield/project.yml",
+   "scripts/shield-macos.sh",
+   "shield/Support/Filter-Info.plist",
+   "shield/Sources/ShieldCore/ShieldService.swift",
+   "shield/Filter/IdentityResolver.swift",
+   "shield/Sources/ShieldCore/Protocol.swift",
+   "src/app.rs",
+   "shield/Filter/FilterDataProvider.swift",
+   "docs/shield.md",
+   "shield/Sources/farfield-shield-bridge/main.swift"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "shield/Filter/XPCServer.swift",
+     "shield/project.yml",
+     "scripts/shield-macos.sh",
+     "shield/Support/Filter-Info.plist"
+    ],
+    "invariant": "Only the code-signed farfield bridge may connect to the extension's XPC service",
+    "method": "source",
+    "result": "shouldAcceptNewConnection fails closed when FarfieldTeamID is absent or non-alphanumeric (XPCServer.swift:61-71). The requirement is 'anchor apple generic and certificate leaf[subject.OU] = \"<team>\" and identifier \"com.nearfield.farfield.shield.bridge\"' (XPCServer.swift:63); the team is validated alphanumeric so the string cannot be injected. setCodeSigningRequirement is set (XPCServer.swift:73); per NSXPCConnection.h a malformed requirement throws and a non-matching message invalidates the connection. project.yml signs the bridge with --identifier com.nearfield.farfield.shield.bridge under team 2363CD2MP7, and scripts/shield-macos.sh verifies TeamIdentifier, hardened runtime, secure timestamp, and absence of get-task-allow. A tree grep confirms the bridge is the only NSXPCConnection client; no other component reaches the mach service.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "shield/Filter/XPCServer.swift",
+     "shield/Sources/ShieldCore/ShieldService.swift",
+     "shield/Filter/IdentityResolver.swift",
+     "shield/Sources/ShieldCore/Protocol.swift"
+    ],
+    "invariant": "The extension authorizes each request and does not trust caller-declared fields beyond the pinned channel",
+    "method": "source",
+    "result": "The extension re-parses every line (Request.parse, Protocol.swift), re-resolves the requester from the forwarded connect-time audit token (XPCServer.swift:86; IdentityResolver keys the cache by pid+pidversion so a reused or exec'd pid fails the check), and re-checks restricts/loosens/refusal (ShieldService.swift:98,103,141-146). mayChange and approved are the only bridge-supplied trust inputs and are passed straight to handle (XPCServer.swift:91). Unknown requesters may only tighten; silenced/airlocked services and their descendants may not loosen (ShieldService.swift:141-146, Rules.loosens). The residual trust in the two booleans is recorded as a needs_validation candidate.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "src/app.rs",
+     "shield/Filter/FilterDataProvider.swift",
+     "docs/shield.md"
+    ],
+    "invariant": "No weaker path reaches the same rule-state change",
+    "method": "source",
+    "result": "The only other access path to the rule state is 'release --all' with the bridge gone, which deletes the root-owned rules file via osascript 'with administrator privileges' (src/app.rs clear_shield_rules_file): the command is a fixed const path with no input interpolation, gated by macOS administrator authorization, and system_shield is off for test roots. That is a stronger check than the console-user path, not a weaker one. stopFilter(.configurationRemoved)->forgetAll (FilterDataProvider.swift) is gated by the macOS uninstall flow. No inconsistent/weaker second path found.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "shield/Filter/XPCServer.swift",
+     "shield/Sources/ShieldCore/ShieldService.swift",
+     "shield/Sources/farfield-shield-bridge/main.swift"
+    ],
+    "invariant": "The code-sign gate is sufficient to authenticate the bridge that asserts mayChange/approved",
+    "method": "source",
+    "result": "The requirement is clause-only (anchor/OU/identifier) with no explicit signature-validity clause. Whether requirement evaluation rejects a client whose signature was invalidated after signing is not observable from source; if it does not, a post-signing-tampered bridge could assert approved=true and the root extension would apply a loosening change without the consent prompt. Returned as needs_validation with the exact blockers.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "shield-xpc-approved-assertion-clause-only-requirement"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "shield-xpc-forwarding"
+  }
+ },
+ {
+  "coverage_id": "shield%2FSources%2FShieldCore%2FRules.swift%23rule%20application::shield%2FSources%2FShieldCore%2FRules.swift%23apply%20caps%20vs%20Rust%20MAX_RULES::shield%2Fcore::RESOURCE-EXHAUSTION-AND-AVAILABILITY.md%23Unbounded%20buffering%20and%20cardinality",
+  "canonical_refs": {
+   "surface": "shield/Sources/ShieldCore/Rules.swift#rule application",
+   "boundary": "shield/Sources/ShieldCore/Rules.swift#apply caps vs Rust MAX_RULES",
+   "subsystem": "shield/core",
+   "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality"
+  },
+  "surface": "shield/Sources/ShieldCore/Rules.swift#rule application",
+  "boundary": "shield/Sources/ShieldCore/Rules.swift#apply caps vs Rust MAX_RULES",
+  "subsystem": "shield/core",
+  "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+  "starting_paths": [
+   "shield/Sources/ShieldCore/Rules.swift",
+   "src/enforce/mod.rs"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "shield-rule-caps"
+  }
+ },
+ {
+  "coverage_id": "shield%2FSources%2FShieldCore%2FShieldService.swift%23rules.json%20persistence::shield%2FSources%2FShieldCore%2FShieldService.swift%23persist%20permissions%2C%20boot-id%2C%20atomic%20write::shield%2Fcore::ATTACK-CLASSES.md%23Resource%20and%20file%20handling",
+  "canonical_refs": {
+   "surface": "shield/Sources/ShieldCore/ShieldService.swift#rules.json persistence",
+   "boundary": "shield/Sources/ShieldCore/ShieldService.swift#persist permissions, boot-id, atomic write",
+   "subsystem": "shield/core",
+   "attack_class": "ATTACK-CLASSES.md#Resource and file handling"
+  },
+  "surface": "shield/Sources/ShieldCore/ShieldService.swift#rules.json persistence",
+  "boundary": "shield/Sources/ShieldCore/ShieldService.swift#persist permissions, boot-id, atomic write",
+  "subsystem": "shield/core",
+  "attack_class": "ATTACK-CLASSES.md#Resource and file handling",
+  "starting_paths": [
+   "shield/Sources/ShieldCore/ShieldService.swift",
+   "shield/Sources/ShieldCore/Rules.swift"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Resource and file handling",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Local file ownership and TOCTOU",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules",
+   "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+   "MEMORY-SAFETY-AND-BINARY.md#Shared-state races and TOCTOU",
+   "MEMORY-SAFETY-AND-BINARY.md#Universal moves",
+   "MEMORY-SAFETY-AND-BINARY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "shield-rule-persistence"
+  }
+ },
+ {
+  "coverage_id": "shield%2FSources%2Ffarfield-shield-bridge%23user%20shield%20socket::shield%2FSources%2Ffarfield-shield-bridge%2Fmain.swift%23uid%20gate%2C%20console%20user%2C%20approval%20prompt::shield%2Fbridge::ATTACK-CLASSES.md%23Access%20control",
+  "canonical_refs": {
+   "surface": "shield/Sources/farfield-shield-bridge#user shield socket",
+   "boundary": "shield/Sources/farfield-shield-bridge/main.swift#uid gate, console user, approval prompt",
+   "subsystem": "shield/bridge",
+   "attack_class": "ATTACK-CLASSES.md#Access control"
+  },
+  "surface": "shield/Sources/farfield-shield-bridge#user shield socket",
+  "boundary": "shield/Sources/farfield-shield-bridge/main.swift#uid gate, console user, approval prompt",
+  "subsystem": "shield/bridge",
+  "attack_class": "ATTACK-CLASSES.md#Access control",
+  "starting_paths": [
+   "shield/Sources/farfield-shield-bridge/main.swift",
+   "shield/Support/com.nearfield.farfield.shield.bridge.plist"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Access control",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#IPC peer-authentication gaps",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Pending-action and user-presence confusion",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#IPC lifecycle and correlation confusion",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-shield-auth",
+  "reviewed_paths": [
+   "shield/Sources/farfield-shield-bridge/main.swift",
+   "shield/Sources/ShieldCore/ShieldService.swift",
+   "docs/shield.md"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "shield/Sources/farfield-shield-bridge/main.swift"
+    ],
+    "invariant": "Only processes with the bridge's uid may connect to the user shield socket",
+    "method": "source",
+    "result": "serve() checks getpeereid(fd) == getuid() once at connect (main.swift:257); getpeereid is the kernel-supplied peer credential (main.swift:108-110) and a getpeereid failure is fail-closed. Root and other-uid processes are rejected. The audit token is captured once at connect via LOCAL_PEERTOKEN (main.swift:101-106), so a later exec/pid-reuse cannot lend the connection a new identity.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "shield/Sources/farfield-shield-bridge/main.swift",
+     "shield/Sources/ShieldCore/ShieldService.swift"
+    ],
+    "invariant": "Only the console user's rule changes are accepted",
+    "method": "source",
+    "result": "mayChange = consoleUID() == uid is recomputed per request line (main.swift:268); consoleUID() uses SCDynamicStoreCopyConsoleUser and maps 'loginwindow'/failure to nil (main.swift:93-97), fail-closed. The extension re-checks mayChange before any mutation (ShieldService.swift:93), so a non-console verdict is refused even with a prior approval.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "shield/Sources/farfield-shield-bridge/main.swift"
+    ],
+    "invariant": "Loosening rule changes require explicit user consent with a safe default",
+    "method": "source",
+    "result": "CFUserNotificationDisplayAlert with a 120 s timeout, caution level, and default button 'Don't Allow' (main.swift:130-133); allowed = r==0 && (response & 0x3) == kCFUserNotificationAlternateResponse (main.swift:134). Per the macOS SDK CFUserNotification.h, kCFUserNotificationDefaultResponse==0, AlternateResponse==1, OtherResponse==2, CancelResponse==3, so a default-button click (0), cancel/Esc (3), and timeout all fail closed; only the 'Allow' button (1) passes. The asking program is named via proc_pidpath_audittoken from the connect-time audit token (main.swift:146), not the reusable pid; a dead/exec'd token yields nil and no prompt (fail closed). One prompt at a time (Approval.lock); a refusal sets a 30 s per-connection cooldown (main.swift:276).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "shield/Sources/farfield-shield-bridge/main.swift",
+     "docs/shield.md"
+    ],
+    "invariant": "Approval is bound to the specific operation/resource being confirmed",
+    "method": "source",
+    "result": "One approval sets approved=true for the whole connection, so all later loosening ops on that connection apply without further prompts (main.swift:272-273). The prompt body discloses this ('this program can loosen Farfield Shield's rules until it quits') and docs/shield.md:27-28 documents per-connection approval ('so a farfield session asks at most once'). The displayed action is narrower than the granted scope; recorded as hardening, not a finding, because the scope is disclosed and intended.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "shield/Sources/farfield-shield-bridge/main.swift"
+    ],
+    "invariant": "Socket file is 0600 in a private directory and not hijackable across users",
+    "method": "source",
+    "result": "umask 0177 before bind makes the socket 0600 (main.swift:202-204); mkdir 0700 (main.swift:181, return unchecked when the directory pre-exists); lstat refuses to replace a path that is not our own socket (main.swift:185-189); isLive prevents taking over from a still-serving bridge (main.swift:190-192); SIGTERM unlinks the socket. FARFIELD_SHIELD_SOCKET can override the path (bridge requires a leading '/', main.swift:154) — a same-user env substitution only, not a principal crossing.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-shield-auth",
+    "reviewed_paths": [
+     "shield/Sources/farfield-shield-bridge/main.swift",
+     "shield/Sources/ShieldCore/ShieldService.swift"
+    ],
+    "invariant": "The console-user verdict is current at the moment the change is applied",
+    "method": "source",
+    "result": "mayChange is computed once per line before Approval.ask (main.swift:268) and reused for the post-approval re-request (main.swift:273) across a prompt that blocks up to 120 s. If the console user changes during that window, the re-request still carries the stale true and the extension applies the change (ShieldService.swift:93,111). The decisive facts (console change during the prompt window, prompt answerability) are runtime/platform and not settleable from source, so this is returned as needs_validation.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "shield-bridge-approval-stale-maychange"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "shield-bridge-auth"
+  }
+ },
+ {
+  "coverage_id": "src%2Fapp.rs%23demo%20mode%20state%20and%20helper%20connect::src%2Fpaths.rs%23for_root%20scoping%20of%20farfieldd%2Fshield%20sockets::src%2Fapp::ATTACK-CLASSES.md%23Business%20logic::demo",
+  "canonical_refs": {
+   "surface": "src/app.rs#demo mode state and helper connect",
+   "boundary": "src/paths.rs#for_root scoping of farfieldd/shield sockets",
+   "subsystem": "src/app",
+   "attack_class": "ATTACK-CLASSES.md#Business logic",
+   "lifecycle": "demo"
+  },
+  "surface": "src/app.rs#demo mode state and helper connect",
+  "boundary": "src/paths.rs#for_root scoping of farfieldd/shield sockets",
+  "subsystem": "src/app",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "lifecycle": "demo",
+  "starting_paths": [
+   "src/app.rs",
+   "src/paths.rs",
+   "src/tui/mod.rs",
+   "src/helper.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#IPC lifecycle and correlation confusion",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-cli-demo",
+  "reviewed_paths": [
+   "src/tui/mod.rs",
+   "src/app.rs",
+   "src/paths.rs",
+   "src/helper.rs",
+   "src/cli.rs",
+   "shield/Sources/farfield-shield-bridge/main.swift",
+   "tests/cli.rs",
+   "contrib/systemd/farfieldd.service",
+   "src/daemon.rs",
+   "src/enforce/mod.rs",
+   "src/policy.rs",
+   "src/config.rs",
+   "src/demo.rs",
+   "src/engine/grouping.rs"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-cli-demo",
+    "reviewed_paths": [
+     "src/tui/mod.rs",
+     "src/app.rs",
+     "src/paths.rs",
+     "src/helper.rs",
+     "src/cli.rs"
+    ],
+    "invariant": "Demo/fixture synthetic sessions must not reach the real farfieldd/shield helper; for_root must scope every machine-shared endpoint",
+    "method": "source",
+    "result": "State isolation holds (demo config/state/runtime under an exclusive 0700 tempfile dir via Paths::for_root, src/tui/mod.rs:903-907; system_shield=false blocks clear_shield_rules_file, src/app.rs:69-77; status.json and history gated off, src/tui/mod.rs:909-911,923). But farfieldd_socket() ignores Paths entirely (env FARFIELDD_SOCKET or absolute /run/farfield/farfieldd.sock, src/paths.rs:70-72), App::load calls helper::try_connect unconditionally with no demo/fixture parameter (src/app.rs:162-175, src/tui/mod.rs:908), and TUI enforcement keys s/u/b/A (src/tui/mod.rs:497-502) plus helper_for reconnect (src/app.rs:345-362) have no demo gate. On Linux, `farfield --demo` therefore targets and connects to the real daemon's socket path.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-cli-demo",
+    "reviewed_paths": [
+     "src/paths.rs",
+     "shield/Sources/farfield-shield-bridge/main.swift",
+     "tests/cli.rs",
+     "contrib/systemd/farfieldd.service"
+    ],
+    "invariant": "Sibling equivalence: both helper sockets must be scoped under for_root",
+    "method": "source",
+    "result": "Asymmetric. shield_socket() default is home-relative (src/paths.rs:63-68), so under for_root it resolves inside the demo tempdir and the macOS bridge default (NSHomeDirectory()/Library/Application Support/farfield/shield.sock, main.swift:155) is unreachable from demo — macOS demo is isolated by default. farfieldd_socket() default is absolute and matches the systemd listener exactly (/run/farfield/farfieldd.sock, farfieldd.service:16, farfieldd-ebpf.conf:13) — Linux demo is not isolated. The repo's own integration tests neutralize both defaults with env vars (tests/cli.rs:33-34), confirming the defaults escape test roots.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-cli-demo",
+    "reviewed_paths": [
+     "src/daemon.rs",
+     "src/enforce/mod.rs"
+    ],
+    "invariant": "Daemon-side controls bound what a demo-originated connection can change (peer-owned boundary relied on by this unit)",
+    "method": "source",
+    "result": "farfieldd accepts the demo client like any authenticated peer (SO_PEERCRED + Auth::Group; daemon-auth is peer-owned): Hello returns [Attribution] watch-only or [+Silence,+BlockDest,+Airlock] with an enforcer (daemon.rs:214-220). Zones is acknowledged even without an enforcer (daemon.rs:240-243) and with one passes through the restricts/loosens gate and requester resolution (daemon.rs:250-254, enforce/mod.rs:111-126; Zones loosens only when it adds near field, enforce/mod.rs:123), then applies to the machine-wide RuleSet (enforce/mod.rs:88-91), syncs, persists and logs with the requesting uid (daemon.rs:255-264). No demo-specific handling exists anywhere on either side.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-cli-demo",
+    "reviewed_paths": [
+     "src/app.rs",
+     "src/tui/mod.rs",
+     "src/policy.rs",
+     "src/config.rs",
+     "src/demo.rs",
+     "src/engine/grouping.rs"
+    ],
+    "invariant": "Demo-mode writes and derived state stay inside the tempdir, and demo ops carry only demo-derived data",
+    "method": "source",
+    "result": "Trust/rules/config writes go to the demo dir (Store over for_root paths; load_rules missing-file -> default, policy.rs:206; tempdir removed on exit, tui/mod.rs:1001-1003). Demo config is defaults (config.rs:120 NotFound -> Config::default; lan=Near, near=[] at config.rs:99-100), which is what demo pushes as zones. Demo ops carry demo-derived targets: real public IPs in frames (demo.rs:90-125, e.g. 142.250.185.78) usable via 'b' -> block_dest (app.rs:431-439), and mac:-scheme ids from signed demo processes (engine/grouping.rs:116-119: mac:com.spotify.client, mac:ollama) usable via silence/airlock; drive_airlock reconciles against the real daemon's seals and can send airlock-off for demo-detected liftable runtimes (app.rs:476-520,543-551), and release_session_airlocks runs on exit (tui/mod.rs:996).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-cli-demo",
+    "reviewed_paths": [
+     "src/paths.rs",
+     "src/tui/mod.rs",
+     "contrib/systemd/farfieldd.service",
+     "shield/Sources/farfield-shield-bridge/main.swift"
+    ],
+    "invariant": "IPC lifecycle: no unprivileged attacker can impersonate the helper at a path demo resolves to",
+    "method": "source",
+    "result": "No cross-principal impersonation vector found. /run/farfield is root-owned 0755 via systemd RuntimeDirectory (farfieldd.service:28-29), so non-root cannot plant the default farfieldd socket; the demo shield socket path lives inside the exclusive 0700 tempfile dir; the bridge refuses to replace a foreign socket (main.swift:185-195). FARFIELDD_SOCKET/FARFIELD_SHIELD_SOCKET overrides are honored even under for_root (src/paths.rs:64,71) but are same-user environment substitution, which per core discipline is not a boundary violation — recorded as hardening, not a candidate.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "paths-farfieldd-socket-unscoped-demo-connect"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "cli-demo-isolation"
+  }
+ },
+ {
+  "coverage_id": "src%2Fapp.rs%23release%20and%20release_all::src%2Fapp.rs%23helper-result%20vs%20rules-file%20clear%20ordering::src%2Fapp::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/app.rs#release and release_all",
+   "boundary": "src/app.rs#helper-result vs rules-file clear ordering",
+   "subsystem": "src/app",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/app.rs#release and release_all",
+  "boundary": "src/app.rs#helper-result vs rules-file clear ordering",
+  "subsystem": "src/app",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/app.rs",
+   "src/cli.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Pending-action and user-presence confusion",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "cli-release-releaseall"
+  }
+ },
+ {
+  "coverage_id": "src%2Fcollector%2Fevents.rs%23Shield%20flow%2Fevent%20merge::src%2Fcollector%2Fevents.rs%23EventMerger%20pid%20trust%20and%20staleness::src%2Fcollector::PROTOCOLS-RPC-AND-MESSAGING.md%23Out-of-order%20and%20stale%20message%20acceptance",
+  "canonical_refs": {
+   "surface": "src/collector/events.rs#Shield flow/event merge",
+   "boundary": "src/collector/events.rs#EventMerger pid trust and staleness",
+   "subsystem": "src/collector",
+   "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Out-of-order and stale message acceptance"
+  },
+  "surface": "src/collector/events.rs#Shield flow/event merge",
+  "boundary": "src/collector/events.rs#EventMerger pid trust and staleness",
+  "subsystem": "src/collector",
+  "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Out-of-order and stale message acceptance",
+  "starting_paths": [
+   "src/collector/events.rs",
+   "shield/Sources/ShieldCore/Events.swift"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Core discipline",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Out-of-order and stale message acceptance",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Callback and reply-correlation confusion",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Universal moves",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "collector-event-merger"
+  }
+ },
+ {
+  "coverage_id": "src%2Fcollector%2Flinux.rs%23%2Fproc%20and%20sock_diag%20netlink::src%2Fcollector%2Flinux_parse.rs%23proc%2Fnetlink%20parsing%20bounds::src%2Fcollector::ATTACK-CLASSES.md%23Injection",
+  "canonical_refs": {
+   "surface": "src/collector/linux.rs#/proc and sock_diag netlink",
+   "boundary": "src/collector/linux_parse.rs#proc/netlink parsing bounds",
+   "subsystem": "src/collector",
+   "attack_class": "ATTACK-CLASSES.md#Injection"
+  },
+  "surface": "src/collector/linux.rs#/proc and sock_diag netlink",
+  "boundary": "src/collector/linux_parse.rs#proc/netlink parsing bounds",
+  "subsystem": "src/collector",
+  "attack_class": "ATTACK-CLASSES.md#Injection",
+  "starting_paths": [
+   "src/collector/linux.rs",
+   "src/collector/linux_parse.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Injection",
+  "selected_companion_blocks": [
+   "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+   "MEMORY-SAFETY-AND-BINARY.md#Integer overflow, underflow, truncation, and signedness",
+   "MEMORY-SAFETY-AND-BINARY.md#Out-of-bounds read or write",
+   "MEMORY-SAFETY-AND-BINARY.md#Universal moves",
+   "MEMORY-SAFETY-AND-BINARY.md#Validation rules",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "covered",
+  "agent_id": "hunter-collectors",
+  "reviewed_paths": [
+   "src/collector/linux_parse.rs",
+   "src/collector/linux.rs",
+   "src/enforce/linux.rs"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-collectors",
+    "reviewed_paths": [
+     "src/collector/linux_parse.rs"
+    ],
+    "invariant": "every /proc, sock_diag netlink, proc-connector and inotify parse is bounds-checked and panic-free on malformed input (SEC-5), including hostile lengths and short buffers",
+    "method": "source",
+    "result": "Holds. parse_diag (linux_parse.rs:349) and parse_proc_events (:266) check len >= 16 and off + len <= buf.len() before slicing, and advance by (len + 3) & !3 only after that check passes, so no overflow or short read. parse_diag_msg (:374) requires body >= 72 bytes before reading family/state/ports/addresses, reads uid@64/inode@68/cookie@44-52 inside that bound, and walks rtattrs with alen >= 4 and off + alen <= b.len(). parse_ack (:221) requires 20 <= len <= buf.len() before reading the error field. parse_inotify (:299) breaks when off + 16 + len > buf.len(). All little-endian/native reads go through u16_ne/u32_ne/u64_ne using slice .get(). parse_stat (:93) counts fields from rfind(')'), which is always the real comm closer because later fields are numeric, so comm containing parentheses/spaces is handled (tested); cpu_ticks uses saturating_add. parse_hex_endpoint (:60) only accepts 8/32-hex-digit addresses. parse_proc_net (:41) requires 10 whitespace fields. proptest parsers_never_panic (:596-613) fuzzes all of them. No candidate.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-collectors",
+    "reviewed_paths": [
+     "src/collector/linux.rs",
+     "src/enforce/linux.rs"
+    ],
+    "invariant": "parser callers bound recv buffers and per-sample accumulation so hostile kernel-side volume cannot exhaust the collector or daemon",
+    "method": "source",
+    "result": "Holds. Diag::dump (linux.rs:859) uses a 64 KiB recv buffer with at most 10,000 iterations per dump and a 1 s SO_RCVTIMEO, so a dump is bounded (~10k entries) and fails over to /proc/net/tcp on timeout. The farfieldd event thread (enforce/linux.rs:593) uses a 256 KiB buffer for proc-connector/inotify recv, and the proc socket caps its buffer at 4 MiB via SO_RCVBUFFORCE (enforce/linux.rs:560). Per-sample accumulation is capped: scan_fds takes 65,536 fds per pid (linux.rs:273), udp_peers keeps MAX_PEERS=64 per cookie (:735, :446, :535) and is retained against open sockets each sample, cgroup_paths stops at 50,000 entries with depth 12 (:157), known/inodes/orphans maps are retained per sample, seen_alive is replaced each sample. Only residual growth is PackageCache.map (hardening note). No candidate.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "collector-linux-parsers"
+  }
+ },
+ {
+  "coverage_id": "src%2Fcollector%2Fmacos%2Fmod.rs%23nettop%20stream%20error%20handling::src%2Fcollector%2Fmacos%2Fmod.rs%23last_net%20reuse%20and%20staleness::src%2Fcollector::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/collector/macos/mod.rs#nettop stream error handling",
+   "boundary": "src/collector/macos/mod.rs#last_net reuse and staleness",
+   "subsystem": "src/collector",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/collector/macos/mod.rs#nettop stream error handling",
+  "boundary": "src/collector/macos/mod.rs#last_net reuse and staleness",
+  "subsystem": "src/collector",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/collector/macos/mod.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Retry storm and fail-open amplification",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "collector-nettop-staleness"
+  }
+ },
+ {
+  "coverage_id": "src%2Fcollector%2Fmod.rs%23--fixture%20JSONL%20replay::src%2Fcollector%2Fmod.rs%23FixtureCollector%20untrusted-input%20handling::src%2Fcollector::ATTACK-CLASSES.md%23Injection::fixture",
+  "canonical_refs": {
+   "surface": "src/collector/mod.rs#--fixture JSONL replay",
+   "boundary": "src/collector/mod.rs#FixtureCollector untrusted-input handling",
+   "subsystem": "src/collector",
+   "attack_class": "ATTACK-CLASSES.md#Injection",
+   "lifecycle": "fixture"
+  },
+  "surface": "src/collector/mod.rs#--fixture JSONL replay",
+  "boundary": "src/collector/mod.rs#FixtureCollector untrusted-input handling",
+  "subsystem": "src/collector",
+  "attack_class": "ATTACK-CLASSES.md#Injection",
+  "lifecycle": "fixture",
+  "starting_paths": [
+   "src/collector/mod.rs",
+   "src/cli.rs",
+   "src/engine/mod.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Injection",
+  "selected_companion_blocks": [
+   "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+   "MEMORY-SAFETY-AND-BINARY.md#Integer overflow, underflow, truncation, and signedness",
+   "MEMORY-SAFETY-AND-BINARY.md#Universal moves",
+   "MEMORY-SAFETY-AND-BINARY.md#Validation rules",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-collectors",
+  "reviewed_paths": [
+   "src/collector/mod.rs",
+   "src/app.rs",
+   "src/snapshot.rs",
+   "src/engine/mod.rs",
+   "src/engine/grouping.rs",
+   "src/tui/view.rs",
+   "src/cli.rs",
+   "src/tui/mod.rs"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-collectors",
+    "reviewed_paths": [
+     "src/collector/mod.rs",
+     "src/app.rs",
+     "src/snapshot.rs",
+     "src/engine/mod.rs",
+     "src/engine/grouping.rs",
+     "src/tui/view.rs"
+    ],
+    "invariant": "attacker-controlled snapshot fields in an untrusted --fixture file must not reach the terminal past the designated sanitize control (Snapshot::is_clean/sanitize, added because 'text from other processes reaches the terminal')",
+    "method": "source",
+    "result": "Control has a source-visible omission. FixtureCollector::load (collector/mod.rs:93-105) deserializes each JSONL line as Snapshot with no field validation; ServiceId is #[serde(transparent)] (model.rs:32) so blocked[].service accepts any string including C0/C1 and bidi characters. Snapshot::is_clean (snapshot.rs:167-181) and sanitize (:186-220) cover process name/exe/group/ai models/service_hint/state_text/hostnames/warnings — service_hint is even validated via ServiceId::parse (:213) — but they never check or fix Snapshot.blocked[].service or ProcessRecord.identity.team/ident. app.ingest (app.rs:269-275) therefore skips sanitize for a fixture carrying only those fields. Downstream: engine turns blocked ids into present services (engine/mod.rs:464-472) and, lacking a process group, builds display_name = raw id.value() (:499), bypassing grouping::group's clean_name (grouping.rs:21); group()'s empty-name fallback also copies raw id.value() (grouping.rs:23); signed_id puts identity.ident into the ServiceId value (grouping.rs:116-122). Sinks render these raw via put -> ratatui set_stringn -> crossterm: display_name at tui/view.rs:573,652,863,933, s.id.as_str() at :736, identity.describe() at :739 (describe interpolates ident/team, model.rs:133). The repo's own threat model confirms the sink class: format.rs:148-156 exists to strip terminal escapes and the snapshot test (snapshot.rs:229) uses an OSC-52 clipboard payload. A crafted fixture (bug-report attachment, shared demo) can thus inject terminal escapes or spoof service identity past the control. Decisive confirmation needs a runtime render observation, which this source-only pass may not run — returned as needs_validation.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-collectors",
+    "reviewed_paths": [
+     "src/collector/mod.rs",
+     "src/cli.rs",
+     "src/tui/mod.rs"
+    ],
+    "invariant": "fixture replay stays within the requester's own process and does not pollute shared state files",
+    "method": "source",
+    "result": "Mostly holds: status.json is only written by the TUI and gated off in fixture mode (tui/mod.rs:923 writes_status, :953-954), status reads are gated (cli.rs:257,525), history is not enabled in TUI fixture mode (tui/mod.rs:909), and FixtureCollector::new/live/sample never touch enforcement. Residual same-principal weaknesses: load() has no line/file-size cap and rebase arithmetic can underflow on out-of-order fixture timestamps (collector/mod.rs:120 span, :128-130 s.at - base — debug panic, release wrap to garbage Millis). Recorded as hardening, not a finding (self-principal, no shared effect).",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "collector-fixture"
+  }
+ },
+ {
+  "coverage_id": "src%2Fcollector%2Fnettop.rs%23nettop%20CSV%20stream::src%2Fcollector%2Fnettop.rs%23CSV%20line%20parsing%20and%20split::src%2Fcollector::ATTACK-CLASSES.md%23Injection",
+  "canonical_refs": {
+   "surface": "src/collector/nettop.rs#nettop CSV stream",
+   "boundary": "src/collector/nettop.rs#CSV line parsing and split",
+   "subsystem": "src/collector",
+   "attack_class": "ATTACK-CLASSES.md#Injection"
+  },
+  "surface": "src/collector/nettop.rs#nettop CSV stream",
+  "boundary": "src/collector/nettop.rs#CSV line parsing and split",
+  "subsystem": "src/collector",
+  "attack_class": "ATTACK-CLASSES.md#Injection",
+  "starting_paths": [
+   "src/collector/nettop.rs",
+   "src/collector/macos/mod.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Injection",
+  "selected_companion_blocks": [
+   "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+   "MEMORY-SAFETY-AND-BINARY.md#Integer overflow, underflow, truncation, and signedness",
+   "MEMORY-SAFETY-AND-BINARY.md#Out-of-bounds read or write",
+   "MEMORY-SAFETY-AND-BINARY.md#Universal moves",
+   "MEMORY-SAFETY-AND-BINARY.md#Validation rules",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-collectors",
+  "reviewed_paths": [
+   "src/collector/nettop.rs",
+   "src/collector/macos/mod.rs"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-collectors",
+    "reviewed_paths": [
+     "src/collector/nettop.rs"
+    ],
+    "invariant": "parse_sample and every helper (columns, is_header, proto_len, flow_prefix, parse_process, parse_endpoint, parse_ip_scoped) must be panic-free and bounds-safe on hostile CSV, and flow attribution must not be steerable by attacker-chosen process names",
+    "method": "source",
+    "result": "Panic-safety holds: all field access uses Vec::get / Option combinators, all numeric parses use .parse().ok(), rsplit_once/split_once are total, proto_len never indexes out of bounds (flow_prefix requires a space first), parse_ip_scoped trims and parses via std. proptest 'never_panics' covers structured garbage. run_once caps nettop stdout at 16 MiB (macos/mod.rs:408) with a 3 s deadline and kills the child on timeout. However the parser structurally trusts CSV shape carried by attacker-chosen executable names (the low-trust principal controls its own process name): a process line whose name starts with a flow kind prefix (e.g. 'tcp6 2001:db8::1.53<->2001:db8::2.443') parses as a flow row attributed to the previously listed pid (parse_sample:71-129, flow_prefix:143), because the v6 '.' separator absorbs the appended '.pid' suffix; a name starting with ',' or 'time,' containing 'bytes_in'/'state' triggers is_header mid-sample (nettop.rs:42,71), resetting pid attribution and remapping columns for all following rows. No cross-check re-validates a flow row against the process table. Reachability hinges on /usr/bin/nettop emitting such names verbatim and unescaped — external system-binary behavior not settleable from source — so this is returned as a needs_validation candidate, not confirmed.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-collectors",
+    "reviewed_paths": [
+     "src/collector/nettop.rs",
+     "src/collector/macos/mod.rs"
+    ],
+    "invariant": "the streaming sample path bounds buffering and does not depend on dead code",
+    "method": "source",
+    "result": "SampleSplitter (nettop.rs:188-211) guards a 16 MiB per-sample buffer but has no production caller — run_once (macos/mod.rs:401-419) parses each one-shot nettop sample directly, so the streaming guard is dead code; the live bound is the take(16 << 20) plus 3 s deadline, which holds. Hardening note recorded.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "src/collector/nettop.rs:parse_sample-structural-trust-of-names"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "collector-nettop-parser"
+  }
+ },
+ {
+  "coverage_id": "src%2Fconfig.rs%23config.toml%20validation::src%2Fconfig.rs%23validate%28%29%20numeric%20range%20checks::src%2Fconfig::ATTACK-CLASSES.md%23Business%20logic::config",
+  "canonical_refs": {
+   "surface": "src/config.rs#config.toml validation",
+   "boundary": "src/config.rs#validate() numeric range checks",
+   "subsystem": "src/config",
+   "attack_class": "ATTACK-CLASSES.md#Business logic",
+   "lifecycle": "config"
+  },
+  "surface": "src/config.rs#config.toml validation",
+  "boundary": "src/config.rs#validate() numeric range checks",
+  "subsystem": "src/config",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "lifecycle": "config",
+  "starting_paths": [
+   "src/config.rs",
+   "src/cli.rs",
+   "src/engine/mod.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "config-validate-gaps"
+  }
+ },
+ {
+  "coverage_id": "src%2Fdaemon.rs%23farfieldd%20unix-socket%20rule%20requests::src%2Fdaemon.rs%23Auth%3A%3Aallows%20peer-credential%20check::src%2Fdaemon::ATTACK-CLASSES.md%23Access%20control",
+  "canonical_refs": {
+   "surface": "src/daemon.rs#farfieldd unix-socket rule requests",
+   "boundary": "src/daemon.rs#Auth::allows peer-credential check",
+   "subsystem": "src/daemon",
+   "attack_class": "ATTACK-CLASSES.md#Access control"
+  },
+  "surface": "src/daemon.rs#farfieldd unix-socket rule requests",
+  "boundary": "src/daemon.rs#Auth::allows peer-credential check",
+  "subsystem": "src/daemon",
+  "attack_class": "ATTACK-CLASSES.md#Access control",
+  "starting_paths": [
+   "src/daemon.rs",
+   "src/helper.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Access control",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#IPC peer-authentication gaps",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Claimed principal versus channel identity",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "covered",
+  "agent_id": "hunter-daemon",
+  "reviewed_paths": [
+   "src/daemon.rs",
+   "contrib/systemd/farfieldd.service",
+   "src/helper.rs"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-daemon",
+    "reviewed_paths": [
+     "src/daemon.rs",
+     "contrib/systemd/farfieldd.service"
+    ],
+    "invariant": "Only root or farfield-group members may connect and issue rule requests; peer credentials are kernel-derived and re-checked per connection.",
+    "method": "source",
+    "result": "Socket bound 0660 group farfield (daemon.rs:449) under UMask=0077 with root-owned 0755 RuntimeDirectory (farfieldd.service:26-29), so connect() requires group membership at the kernel fs layer. serve() re-checks every connection: peer_of() reads SO_PEERCRED (daemon.rs:83-106, fail-closed on error, drops connection daemon.rs:326-332); Auth::Group allows uid==0 || gid==g || supplementary_groups(pid) from /proc/<pid>/status (daemon.rs:64-69,75-80). Non-members get a refusal reply (daemon.rs:337-346). The /proc group re-check is kernel-derived and can only false-reject because connect() was already gated by socket permissions; no bypass found. Tests pin refusal of strangers (daemon.rs:693-697) and group logic (daemon.rs:731-740).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-daemon",
+    "reviewed_paths": [
+     "src/daemon.rs"
+    ],
+    "invariant": "bind() never takes over a live socket or a non-socket path; only stale sockets are replaced.",
+    "method": "source",
+    "result": "bind() uses symlink_metadata + is_socket, bails on a live listener ('another farfieldd'), bails on non-socket paths, and replaces only stale sockets (daemon.rs:420-451); tests confirm (daemon.rs:716-729). Under systemd the runtime dir is root-owned 0755, so a lower-trust principal cannot unlink/replace; a symlink swap before bind fails closed (EEXIST).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-daemon",
+    "reviewed_paths": [
+     "src/daemon.rs",
+     "src/helper.rs"
+    ],
+    "invariant": "Authorization is bound to the connecting peer for the whole connection; peer credentials are immutable after connect.",
+    "method": "source",
+    "result": "serve() checks auth.allows once (daemon.rs:337) then loops reply() for the same peer (daemon.rs:351-364). SO_PEERCRED is fixed at connect, so per-op re-auth is unnecessary. fd handoff via fork/SCM_RIGHTS from an already-authorized process is inherent to Unix sockets and grants nothing new (the hander was already root/group). A pid reused before the /proc check can only cause a false refusal, never a false accept.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "daemon-auth"
+  }
+ },
+ {
+  "coverage_id": "src%2Fdaemon.rs%23rule-change%20requests%20from%20group%20members::src%2Fdaemon.rs%23requester%20restrict%2Floosen%20gate::src%2Fdaemon::ATTACK-CLASSES.md%23Access%20control",
+  "canonical_refs": {
+   "surface": "src/daemon.rs#rule-change requests from group members",
+   "boundary": "src/daemon.rs#requester restrict/loosen gate",
+   "subsystem": "src/daemon",
+   "attack_class": "ATTACK-CLASSES.md#Access control"
+  },
+  "surface": "src/daemon.rs#rule-change requests from group members",
+  "boundary": "src/daemon.rs#requester restrict/loosen gate",
+  "subsystem": "src/daemon",
+  "attack_class": "ATTACK-CLASSES.md#Access control",
+  "starting_paths": [
+   "src/daemon.rs",
+   "src/enforce/mod.rs",
+   "src/enforce/linux.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Access control",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Privileged helper as confused deputy",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-daemon",
+  "reviewed_paths": [
+   "src/daemon.rs",
+   "src/enforce/mod.rs",
+   "src/enforce/linux.rs",
+   "src/enforce/plan.rs",
+   "src/engine/grouping.rs",
+   "src/collector/ebpf.rs"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-daemon",
+    "reviewed_paths": [
+     "src/daemon.rs",
+     "src/enforce/mod.rs"
+    ],
+    "invariant": "A silenced/airlocked service (or a process it started) cannot change rules; an unidentified process cannot loosen.",
+    "method": "source",
+    "result": "change() gates on enforcer.requester(peer.pid) (daemon.rs:250-254): Known/Unvouched whose ids satisfy r.set.restricts() are refused for EVERY op (RESTRICTED); Unknown/Unvouched with r.set.loosens(op) are refused ('could not identify'). restricts() (enforce/mod.rs:111-113) matches active silences/airlocks across the requester's own+ancestor+remembered ids; loosens() (enforce/mod.rs:116-126) flags Release/ReleaseAll/UnblockDest, Airlock{on:false}, Silence{already-silenced id}, and Zones Far->Near / added near networks. Match-arm guards verified case-by-case: every loosening direction is classified, tightening from Unknown is safe, Unvouched fails closed for both refusal and loosening. Watch-only mode refuses all rule ops with NO_GUARD except Zones acked-but-not-applied (daemon.rs:240-244). Enforce-before-ack with rollback on sync failure (daemon.rs:255-259). Tests pin the intended behavior (daemon.rs:641-660). No logic inversion or missing classification found.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-daemon",
+    "reviewed_paths": [
+     "src/enforce/linux.rs",
+     "src/enforce/plan.rs",
+     "src/engine/grouping.rs"
+    ],
+    "invariant": "The requester identity is derived from kernel-controlled process facts, never from a caller-declared field; exec cannot drop a restriction when observed.",
+    "method": "source",
+    "result": "requester() (linux.rs:160-190) resolves peer.pid via read_proc (/proc/<pid> stat/cgroup/exe) plus remembered memory (known map or parent, linux.rs:288-300) and a live ppid ancestor walk capped at 64 (linux.rs:173-184). ServiceId comes from cgroup unit/app or exe path (grouping.rs:88-91,231-241); comm fallback only when exe is unreadable and is prefixed '/?/' to avoid collision (grouping.rs:124-132). carry()/forked() keep the old service in lineage across exec and fork (plan.rs:204-228), so an observed process cannot exec out of its silenced service. No request field selects the requester.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-daemon",
+    "reviewed_paths": [
+     "src/collector/ebpf.rs",
+     "src/daemon.rs"
+    ],
+    "invariant": "The gate is the only control for silenced peers, because the kernel guard does not filter their socket connects.",
+    "method": "source",
+    "result": "The eBPF guard attaches cgroup sock_addr hooks to connect for IPv4/IPv6 only and UDP sendmsg (collector/ebpf.rs:13,21-23); AF_UNIX connect is not hooked, so a silenced/airlocked process's connection to farfieldd's Unix socket is not refused by the kernel. The restrict/loosen gate is therefore load-bearing, confirming the threat model (RESTRICTED message, daemon.rs:41-43).",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "farfieldd-requester-pid-namespace-identity"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "daemon-rule-authority"
+  }
+ },
+ {
+  "coverage_id": "src%2Fdaemon.rs%23startup%20rule%20load%20and%201s%20tick%20sync::src%2Fdaemon.rs%23enforce-before-ack%20rollback%20and%20fail-closed::src%2Fdaemon::ATTACK-CLASSES.md%23Business%20logic::startup-and-tick",
+  "canonical_refs": {
+   "surface": "src/daemon.rs#startup rule load and 1s tick sync",
+   "boundary": "src/daemon.rs#enforce-before-ack rollback and fail-closed",
+   "subsystem": "src/daemon",
+   "attack_class": "ATTACK-CLASSES.md#Business logic",
+   "lifecycle": "startup-and-tick"
+  },
+  "surface": "src/daemon.rs#startup rule load and 1s tick sync",
+  "boundary": "src/daemon.rs#enforce-before-ack rollback and fail-closed",
+  "subsystem": "src/daemon",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "lifecycle": "startup-and-tick",
+  "starting_paths": [
+   "src/daemon.rs",
+   "src/bin/farfieldd.rs",
+   "src/enforce/mod.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unsafe recovery and capacity rollback",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "daemon-startup-recovery"
+  }
+ },
+ {
+  "coverage_id": "src%2Fdoctor.rs%23P1%20privacy%20self-check::src%2Fdoctor.rs%23far%3D%3D0%20assertion%20scope::src%2Fdoctor::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/doctor.rs#P1 privacy self-check",
+   "boundary": "src/doctor.rs#far==0 assertion scope",
+   "subsystem": "src/doctor",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/doctor.rs#P1 privacy self-check",
+  "boundary": "src/doctor.rs#far==0 assertion scope",
+  "subsystem": "src/doctor",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/doctor.rs",
+   "src/present.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "doctor-selfcheck"
+  }
+ },
+ {
+  "coverage_id": "src%2Fenforce%2Flinux.rs%23eBPF%20map%20stale-key%20removal::src%2Fenforce%2Flinux.rs%23write_map%20remove%2Fset%20accounting::src%2Fenforce::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/enforce/linux.rs#eBPF map stale-key removal",
+   "boundary": "src/enforce/linux.rs#write_map remove/set accounting",
+   "subsystem": "src/enforce",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/enforce/linux.rs#eBPF map stale-key removal",
+  "boundary": "src/enforce/linux.rs#write_map remove/set accounting",
+  "subsystem": "src/enforce",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/enforce/linux.rs",
+   "src/enforce/plan.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+   "MEMORY-SAFETY-AND-BINARY.md#Shared-state races and TOCTOU",
+   "MEMORY-SAFETY-AND-BINARY.md#Universal moves",
+   "MEMORY-SAFETY-AND-BINARY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "enforce-write-map"
+  }
+ },
+ {
+  "coverage_id": "src%2Fenforce%2Flinux.rs%23socket%20map%20sync%20from%20sock_diag::src%2Fenforce%2Flinux.rs%23Diag%3A%3Adump%20cap%20and%20skip-on-error::src%2Fenforce::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/enforce/linux.rs#socket map sync from sock_diag",
+   "boundary": "src/enforce/linux.rs#Diag::dump cap and skip-on-error",
+   "subsystem": "src/enforce",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/enforce/linux.rs#socket map sync from sock_diag",
+  "boundary": "src/enforce/linux.rs#Diag::dump cap and skip-on-error",
+  "subsystem": "src/enforce",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/enforce/linux.rs",
+   "src/collector/linux.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Privileged helper as confused deputy",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-enforce",
+  "reviewed_paths": [
+   "src/enforce/linux.rs",
+   "src/daemon.rs",
+   "src/collector/ebpf.rs",
+   "src/enforce/plan.rs",
+   "src/collector/linux.rs",
+   "src/collector/linux_parse.rs"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-enforce",
+    "reviewed_paths": [
+     "src/enforce/linux.rs",
+     "src/daemon.rs"
+    ],
+    "invariant": "A sync whose sock_diag dumps fail must not ack the rule change as fully enforced (enforce-before-ack, fail-closed per daemon.rs:235-236 and the rollback at :255-259).",
+    "method": "source",
+    "result": "Failure: Inner::sockets skips each failed dump with a bare `if let Ok(entries) = diag.dump(...)` (src/enforce/linux.rs:349) — no log, no caveat, no retry state — and sync still returns Ok, so change() acks ok:true and commits the rule. write_map then removes every previously written cookie key not in the (now empty/partial) want set (linux.rs:510-514), so one transient dump failure un-tags existing connections that were already tagged. Map-write failures propagate and trigger rollback; the dump skip is the only sync sub-step whose failure is swallowed.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-enforce",
+    "reviewed_paths": [
+     "src/collector/ebpf.rs",
+     "src/enforce/plan.rs",
+     "src/enforce/linux.rs"
+    ],
+    "invariant": "Existing connections of a silenced/airlocked or blocked-destination service are cut at the packet layer even if the cookie map lacks an entry.",
+    "method": "source",
+    "result": "Failure: the packet program resolves the owner as cookies[cookie] ?: cgroups[skb_cgroup_id] ?: 0 (src/collector/ebpf.rs:331-339, :340-360) — it never consults the tgids map. The cgroups map only carries named-cgroup services (cgroup_service returns None for session scopes/slices, src/enforce/plan.rs:243-252; plan_owners :343-350), so for path/exec-grouped services the cookie map is the only packet-path owner lookup. When dumps fail, their existing connections keep flowing (packets counted and passed); only new connect()/sendmsg() calls are refused, via tgids in the flow program (ebpf.rs:494-513). The gap is bounded to already-established connections but persists as long as dumps fail.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-enforce",
+    "reviewed_paths": [
+     "src/enforce/linux.rs",
+     "src/collector/linux.rs",
+     "src/collector/linux_parse.rs"
+    ],
+    "invariant": "The sock_diag dump path has an explicit, low cardinality bound and surfaces unavailability.",
+    "method": "source",
+    "result": "Partial: Diag::dump has no entry cap — `out` grows with every chunk; the only ceilings are 10_000 recv iterations and a 64 KiB buffer (src/collector/linux.rs:859-880), i.e. ~640 MiB of netlink bytes per dump (~millions of entries, hundreds of MB peak in farfieldd per tick). Exceeding the ceiling or any recv/kernel error returns Err and the family is silently skipped. Reaching the ceiling needs ~2M sockets (impractical for an attacker), so it acts as a backstop rather than an attack surface, but memory grows linearly with host socket cardinality per tick. Diag::open() failure is swallowed at src/enforce/linux.rs:117 (`Diag::open().ok()`): diag=None makes sockets() always empty (linux.rs:346) with no caveat in status() (:192-212); the systemd unit loads tcp_diag/udp_diag non-fatally (contrib/systemd/farfieldd.service:12-15), so hosts without those modules silently lose TCP/UDP socket tracking. parse_ack/parse_diag ignore nlmsg_seq (src/collector/linux_parse.rs:221-224, :349-372), so datagrams left queued by an aborted dump could be misread by the next recv on the shared fd — kernel queue behavior is not source-settleable.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "src/enforce/linux.rs:sockdiag-skip-fail-open"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "enforce-sockdiag-cap"
+  }
+ },
+ {
+  "coverage_id": "src%2Fenforce%2Fplan.rs%23rule-to-eBPF-map%20sync::src%2Fenforce%2Fplan.rs%23dest_table%20prefix%20matching::src%2Fenforce::RESOURCE-EXHAUSTION-AND-AVAILABILITY.md%23Superlinear%20parsing%2C%20matching%2C%20or%20evaluation",
+  "canonical_refs": {
+   "surface": "src/enforce/plan.rs#rule-to-eBPF-map sync",
+   "boundary": "src/enforce/plan.rs#dest_table prefix matching",
+   "subsystem": "src/enforce",
+   "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Superlinear parsing, matching, or evaluation"
+  },
+  "surface": "src/enforce/plan.rs#rule-to-eBPF-map sync",
+  "boundary": "src/enforce/plan.rs#dest_table prefix matching",
+  "subsystem": "src/enforce",
+  "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Superlinear parsing, matching, or evaluation",
+  "starting_paths": [
+   "src/enforce/plan.rs",
+   "src/enforce/mod.rs",
+   "src/daemon.rs"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Superlinear parsing, matching, or evaluation",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Worker, pool, and priority starvation",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "candidate",
+  "agent_id": "hunter-enforce",
+  "reviewed_paths": [
+   "src/enforce/plan.rs",
+   "src/enforce/mod.rs",
+   "src/helper.rs",
+   "src/daemon.rs",
+   "src/enforce/linux.rs",
+   "src/net.rs",
+   "src/collector/linux.rs"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-enforce",
+    "reviewed_paths": [
+     "src/enforce/plan.rs",
+     "src/enforce/mod.rs",
+     "src/helper.rs",
+     "src/daemon.rs",
+     "src/enforce/linux.rs"
+    ],
+    "invariant": "Rule-set cardinality feeding dest_table matching is capped on every wire and file path, so the per-sync matching cost stays bounded.",
+    "method": "source",
+    "result": "Caps hold: MAX_BLOCKED=4096 (src/enforce/mod.rs:24, enforced in RuleSet::apply :67-72 and decode :177), MAX_NEAR_NETWORKS=256 (src/helper.rs:73, enforced in Request::validate :109-117 and decode src/enforce/mod.rs:180), prefix-0 refusal (src/helper.rs:104-116), request line <=64 KiB (src/daemon.rs:30). Table size K <= ~4266 unique entries, under the kernel map's MAX_DESTS=8192 (src/collector/ebpf.rs:70). No uncapped path into dest_table found.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-enforce",
+    "reviewed_paths": [
+     "src/enforce/plan.rs",
+     "src/enforce/linux.rs",
+     "src/daemon.rs",
+     "src/net.rs"
+    ],
+    "invariant": "dest_table prefix matching is correct: a longest-prefix lookup gives an address's complete flags, IPv4-mapped addresses never inherit IPv6 ranges, and classification agrees with the engine's ZoneMap.",
+    "method": "source",
+    "result": "Settled, no finding. The barrier entry (Domain::V4, 96, MAPPED, flags 0) inserted at src/enforce/plan.rs:93 wins max_by_key (prefix 96) over every kept IPv6 range for mapped addresses unless a V4 entry with prefix >=97 matches, implementing the documented barrier; entry() drops V6 ranges whose own address sits in the mapped space at prefix >=96 (plan.rs:60-64). The proptest table_matches_zone_map (plan.rs:486-505) pins flags==ZoneMap classification over random pools including ::/1-class ranges and mapped addresses. in_prefix/bytes handle both domains (plan.rs:43-55).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-enforce",
+    "reviewed_paths": [
+     "src/enforce/plan.rs",
+     "src/enforce/linux.rs",
+     "src/daemon.rs",
+     "src/collector/linux.rs"
+    ],
+    "invariant": "The cost of dest_table/lookup matching per enforcement sync is bounded and does not amplify with attacker-controlled state.",
+    "method": "source",
+    "result": "Failure: dest_table's flag aggregation is quadratic in table size (plan.rs:99-104 scans every entry for every key, in_prefix up to 128 iterations), lookup is a linear scan (plan.rs:108-111) invoked per connected socket in plan_sockets (plan.rs:386), and both are recomputed on every sync. Sync runs every 1s while any rule is active (src/daemon.rs:271-295, ticker :370-376) and on every rule-change request (:255). Socket count S is uncapped below ~millions (dump ceiling 10_000 recv x 64 KiB, src/collector/linux.rs:863-879) and influenceable by any unprivileged local process; the sync holds the enforcer mutex for its whole duration (src/enforce/linux.rs:134-136), blocking the event thread (:622) and client threads. Worst case is seconds-to-minutes of root CPU per tick; wall-time confirmation needs a bounded check.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [
+   "src/enforce/plan.rs:dest-match-cost-unbounded"
+  ],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "enforce-dest-table"
+  }
+ },
+ {
+  "coverage_id": "src%2Fengine%2Fai.rs%23AI%20runtime%20catalog%20classification::src%2Fengine%2Fai.rs%23classify%20slot%20resolution%20determinism::src%2Fengine::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/engine/ai.rs#AI runtime catalog classification",
+   "boundary": "src/engine/ai.rs#classify slot resolution determinism",
+   "subsystem": "src/engine",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/engine/ai.rs#AI runtime catalog classification",
+  "boundary": "src/engine/ai.rs#classify slot resolution determinism",
+  "subsystem": "src/engine",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/engine/ai.rs",
+   "data/ai_runtimes.toml"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "engine-ai-catalog"
+  }
+ },
+ {
+  "coverage_id": "src%2Fengine%2Fai.rs%23spawned%20pid%20tracking::src%2Fengine%2Fai.rs%23pid-reuse%20guard%20and%20set%20growth::src%2Fengine::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/engine/ai.rs#spawned pid tracking",
+   "boundary": "src/engine/ai.rs#pid-reuse guard and set growth",
+   "subsystem": "src/engine",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/engine/ai.rs#spawned pid tracking",
+  "boundary": "src/engine/ai.rs#pid-reuse guard and set growth",
+  "subsystem": "src/engine",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/engine/ai.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+   "MEMORY-SAFETY-AND-BINARY.md#Shared-state races and TOCTOU",
+   "MEMORY-SAFETY-AND-BINARY.md#Universal moves",
+   "MEMORY-SAFETY-AND-BINARY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "engine-spawned-pids"
+  }
+ },
+ {
+  "coverage_id": "src%2Fengine%2Fmod.rs%23service%20identity%20selection::src%2Fengine%2Fmod.rs%23worst_identity%20downgrade%20order::src%2Fengine::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/engine/mod.rs#service identity selection",
+   "boundary": "src/engine/mod.rs#worst_identity downgrade order",
+   "subsystem": "src/engine",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/engine/mod.rs#service identity selection",
+  "boundary": "src/engine/mod.rs#worst_identity downgrade order",
+  "subsystem": "src/engine",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/engine/mod.rs",
+   "src/engine/grouping.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "engine-identity-downgrade"
+  }
+ },
+ {
+  "coverage_id": "src%2Fengine%2Frules.rs%23D1%20temp-location%20verdict::src%2Fengine%2Frules.rs%23in_temp_location%20AppTranslocation%20exclusion::src%2Fengine::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/engine/rules.rs#D1 temp-location verdict",
+   "boundary": "src/engine/rules.rs#in_temp_location AppTranslocation exclusion",
+   "subsystem": "src/engine",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/engine/rules.rs#D1 temp-location verdict",
+  "boundary": "src/engine/rules.rs#in_temp_location AppTranslocation exclusion",
+  "subsystem": "src/engine",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/engine/rules.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "engine-temp-exclusion"
+  }
+ },
+ {
+  "coverage_id": "src%2Fhelper.rs%23Request%20wire%20protocol%20rule%20ops::src%2Fhelper.rs%23Request%3A%3Avalidate%20CIDR%2Fprefix%20rules::src%2Fhelper::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/helper.rs#Request wire protocol rule ops",
+   "boundary": "src/helper.rs#Request::validate CIDR/prefix rules",
+   "subsystem": "src/helper",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/helper.rs#Request wire protocol rule ops",
+  "boundary": "src/helper.rs#Request::validate CIDR/prefix rules",
+  "subsystem": "src/helper",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/helper.rs",
+   "src/enforce/mod.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Core discipline",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Message boundary and canonicalization disagreement",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Universal moves",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "covered",
+  "agent_id": "hunter-helper",
+  "reviewed_paths": [
+   "src/helper.rs",
+   "src/daemon.rs",
+   "src/enforce/plan.rs",
+   "src/enforce/linux.rs",
+   "src/enforce/mod.rs",
+   "src/bin/farfieldd.rs",
+   "shield/Sources/ShieldCore/Protocol.swift"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-helper",
+    "reviewed_paths": [
+     "src/helper.rs",
+     "src/daemon.rs"
+    ],
+    "invariant": "Every request line farfieldd serves passes Request::validate before dispatch: version equality, ServiceId::parse for silence/release/airlock ids, until within (now, MAX_TIMESTAMP], prefix-0 refusal for block/unblock and zones near, near count <= 256.",
+    "method": "source",
+    "result": "Daemon::reply (src/daemon.rs:205-213) parses then validates every line before the op match; Request::validate (src/helper.rs:88-121) covers every rule-changing op. Cidr::from_str (src/net.rs:78-112) bounds prefix to <=32/<=128 and masks host bits, so '10.1.2.3/8' is stored as 10.0.0.0/8 and no host-bit ambiguity reaches the rule set; ServiceId::parse (src/model.rs:61-79) enforces the scheme allowlist, 1024-byte cap, control/bidi rejection, and absolute-path requirement. No unvalidated value reaches RuleSet::apply (src/enforce/mod.rs:49-95).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-helper",
+    "reviewed_paths": [
+     "src/helper.rs",
+     "src/enforce/plan.rs",
+     "src/enforce/linux.rs"
+    ],
+    "invariant": "The prefix-0 whole-address-space refusal cannot be used to gain authority beyond an already-authorized principal, and accepted CIDRs cannot silently mis-enforce in a loosening direction.",
+    "method": "source",
+    "result": "block/unblock accept any prefix >= 1; a farfield-group member can cover 0.0.0.0/0 with two prefix-1 ops, but that principal already holds machine-wide rule authority (src/daemon.rs:45-54), so no boundary is crossed. IPv4-mapped V6 ranges inside ::ffff:0.0.0.0/96 pass validate but plan::entry discards them (src/enforce/plan.rs:57-66) and the Domain::V4/96 barrier keeps mapped addresses out of V6 ranges (src/enforce/plan.rs:90-93), so such a block acks ok and enforces nothing rather than over-blocking. Zones feed dest_table (src/enforce/linux.rs:230); prefix-0 near is refused and mapped V6 near entries are discarded the same way. Recorded as hardening, not a candidate.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-helper",
+    "reviewed_paths": [
+     "src/daemon.rs",
+     "src/enforce/mod.rs",
+     "src/bin/farfieldd.rs"
+    ],
+    "invariant": "Watch-only farfieldd (no eBPF guard) refuses every rule op and cannot be driven into an enforcing state by wire input.",
+    "method": "source",
+    "result": "Daemon::change (src/daemon.rs:237-243) returns NO_GUARD for all non-Zones ops and acks Zones without storing them when no enforcer exists; pinned by src/daemon.rs:544-549. The rule set gains an enforcer only via with_enforcer at startup (src/daemon.rs:161-186), which requires the loaded eBPF guard (src/bin/farfieldd.rs:39-58). Zones are inert without an enforcer, so the watch-only ack has no enforcement effect.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-helper",
+    "reviewed_paths": [
+     "shield/Sources/ShieldCore/Protocol.swift",
+     "src/helper.rs"
+    ],
+    "invariant": "The Swift mirror enforces the same security rules as Request::validate, so no wire value is handled with a security-relevant divergence between the two platform helpers.",
+    "method": "source",
+    "result": "Protocol.swift:49-115 mirrors version equality, per-op unknown-field rejection, id parse via ServiceID(parsing:), until bounds (u > now, u <= maxTimestamp year 2200), prefix-0 refusal for block/unblock and zones near, and the 256 near cap. Remaining divergences are leniency-only (float v/until accepted via NSNumber, duplicate JSON keys last-wins, 4 MiB line cap vs farfieldd's 64 KiB) with no security-relevant divergent decoded value; safe rejection by either side prevents impact. Recorded as hardening.",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "helper-protocol-validation"
+  }
+ },
+ {
+  "coverage_id": "src%2Fhelper.rs%23Request%2FAck%20line%20parsing::src%2Fhelper.rs%23version%2C%20deny_unknown_fields%2C%20timestamp%20and%20line%20bounds::src%2Fhelper::PROTOCOLS-RPC-AND-MESSAGING.md%23Union%2C%20enum%2C%20and%20default%20confusion",
+  "canonical_refs": {
+   "surface": "src/helper.rs#Request/Ack line parsing",
+   "boundary": "src/helper.rs#version, deny_unknown_fields, timestamp and line bounds",
+   "subsystem": "src/helper",
+   "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Union, enum, and default confusion"
+  },
+  "surface": "src/helper.rs#Request/Ack line parsing",
+  "boundary": "src/helper.rs#version, deny_unknown_fields, timestamp and line bounds",
+  "subsystem": "src/helper",
+  "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Union, enum, and default confusion",
+  "starting_paths": [
+   "src/helper.rs",
+   "src/daemon.rs"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Core discipline",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Message boundary and canonicalization disagreement",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Envelope and payload identity mismatch",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Universal moves",
+   "PROTOCOLS-RPC-AND-MESSAGING.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 1,
+  "status": "covered",
+  "agent_id": "hunter-helper",
+  "reviewed_paths": [
+   "src/daemon.rs",
+   "src/helper.rs",
+   "shield/Sources/ShieldCore/Protocol.swift",
+   "src/enforce/mod.rs",
+   "contrib/systemd/farfieldd.service",
+   "src/bin/farfieldd.rs",
+   "src/collector/probe.rs"
+  ],
+  "local_checks": [
+   {
+    "agent_id": "hunter-helper",
+    "reviewed_paths": [
+     "src/daemon.rs",
+     "src/helper.rs"
+    ],
+    "invariant": "Line bounds hold in both directions and cannot be exceeded by an adversarial peer.",
+    "method": "source",
+    "result": "farfieldd reads each request with take(MAX_REQUEST=64 KiB), refuses an over-long line and hangs up (src/daemon.rs:350-358; pinned src/daemon.rs:708-713), with <=32 clients and a 300 s idle timeout (src/daemon.rs:31-34,347). The client reads replies with take(MAX_LINE=4 MiB, MAX_SNAPSHOT_LINE=64 MiB for snapshot) and marks the connection broken on an over-long or mid-exchange-failed reply (src/helper.rs:377-406; pinned src/helper.rs:626-648). The subscription reader shrinks its budget per partial line and ends the stream on an over-long line (src/helper.rs:254-266), with a bounded 65536-event channel and Lost accounting (src/helper.rs:247-283). farfieldd also caps its own snapshot reply at MAX_SNAPSHOT_LINE (src/daemon.rs:317-319).",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-helper",
+    "reviewed_paths": [
+     "src/helper.rs",
+     "src/daemon.rs",
+     "shield/Sources/ShieldCore/Protocol.swift"
+    ],
+    "invariant": "PROTOCOL_VERSION is enforced on every request and on the hello reply.",
+    "method": "source",
+    "result": "farfieldd checks v == 1 in Request::validate before dispatch (src/helper.rs:89-91; pinned src/daemon.rs:702-706, src/helper.rs:533); Shield checks it in Protocol.swift:54-55; the client checks HelloReply.v at handshake (src/helper.rs:361-363). Ack/RulesReply/SnapshotReply versions are not checked client-side — hardening note only, since the helper is the enforcement authority and no principal is confused.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-helper",
+    "reviewed_paths": [
+     "src/helper.rs",
+     "shield/Sources/ShieldCore/Protocol.swift"
+    ],
+    "invariant": "deny_unknown_fields rejects unknown wire fields and ambiguous duplicate keys, so no field confusion can change an op's decoded semantics.",
+    "method": "source",
+    "result": "With serde 1.0.230 (Cargo.lock), struct variants of the internally-tagged Op reject unknown keys (no __other arm under deny_unknown_fields; serde_derive src/de/struct_.rs:279-296) — pinned by src/helper.rs:534 through the Request flatten. A duplicate 'op' tag errors duplicate_field (serde src/private/de.rs TaggedContentVisitor::visit_map) and duplicate variant fields error duplicate_field (serde_derive struct_.rs field arms). Unit variants are the exception: InternallyTaggedUnitVisitor (serde src/private/de.rs:2956-3000) ignores every map entry, so unknown fields on hello/snapshot/subscribe/rules/release_all are silently accepted by farfieldd while the Swift mirror rejects them (Protocol.swift:79-83). No handler consumes those fields and farfieldd is the sole consumer, so no decoded op semantics diverge — hardening note.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-helper",
+    "reviewed_paths": [
+     "src/helper.rs",
+     "src/enforce/mod.rs",
+     "contrib/systemd/farfieldd.service",
+     "src/bin/farfieldd.rs",
+     "src/collector/probe.rs"
+    ],
+    "invariant": "Timestamps are bounded on the wire and cannot be planted as permanent silences by a lower-trust principal.",
+    "method": "source",
+    "result": "Wire: until must lie in (now, MAX_TIMESTAMP=year 2200] (src/helper.rs:27,95-98) using the daemon's fresh clock per request (src/daemon.rs:210-212); probe::now_ms cannot panic (unwrap_or(0), src/collector/probe.rs:158-160). Storage: RuleSet::decode drops until <= now and foreign-boot until_restart silences but does not cap until at MAX_TIMESTAMP (src/enforce/mod.rs:168-176); the rules file is root-only (/var/lib/farfield/rules.json; StateDirectoryMode=0700, User=root: contrib/systemd/farfieldd.service:21,30-31; src/bin/farfieldd.rs:33,57), so no lower-trust principal can exploit the missing cap — hardening note.",
+    "artifact": null
+   },
+   {
+    "agent_id": "hunter-helper",
+    "reviewed_paths": [
+     "src/helper.rs",
+     "src/daemon.rs"
+    ],
+    "invariant": "Reply correlation cannot be crossed: a late reply cannot be read as the answer to a different request, and subscribe events cannot interleave with rule-call replies.",
+    "method": "source",
+    "result": "Each call is synchronous one-request-one-reply; any mid-exchange failure sets broken and retires the connection (src/helper.rs:332-335,382-405; pinned src/helper.rs:626-648). farfieldd writes exactly one reply per request line (src/daemon.rs:350-364). Subscribe events flow only on a dedicated second connection whose stream is moved to a reader thread after the subscribe ack (src/helper.rs:236-251).",
+    "artifact": null
+   }
+  ],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "helper-protocol-bounds"
+  }
+ },
+ {
+  "coverage_id": "src%2Flabels%2Fasn.rs%23ASN%20table%20discovery::src%2Flabels%2Fasn.rs%23discover%20first-candidate%20fallback::src%2Flabels::ATTACK-CLASSES.md%23Business%20logic",
+  "canonical_refs": {
+   "surface": "src/labels/asn.rs#ASN table discovery",
+   "boundary": "src/labels/asn.rs#discover first-candidate fallback",
+   "subsystem": "src/labels",
+   "attack_class": "ATTACK-CLASSES.md#Business logic"
+  },
+  "surface": "src/labels/asn.rs#ASN table discovery",
+  "boundary": "src/labels/asn.rs#discover first-candidate fallback",
+  "subsystem": "src/labels",
+  "attack_class": "ATTACK-CLASSES.md#Business logic",
+  "starting_paths": [
+   "src/labels/asn.rs",
+   "xtask/src/main.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+  "selected_companion_blocks": [],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "labels-asn-discover"
+  }
+ },
+ {
+  "coverage_id": "src%2Fmain.rs%23root%20refusal%2C%20TUI%20overlays%20and%20selection::src%2Fmain.rs%23geteuid%20refusal%20and%20src%2Ftui%20position-based%20selection::src%2Ftui::ATTACK-CLASSES.md%23Wildcard",
+  "canonical_refs": {
+   "surface": "src/main.rs#root refusal, TUI overlays and selection",
+   "boundary": "src/main.rs#geteuid refusal and src/tui position-based selection",
+   "subsystem": "src/tui",
+   "attack_class": "ATTACK-CLASSES.md#Wildcard"
+  },
+  "surface": "src/main.rs#root refusal, TUI overlays and selection",
+  "boundary": "src/main.rs#geteuid refusal and src/tui position-based selection",
+  "subsystem": "src/tui",
+  "attack_class": "ATTACK-CLASSES.md#Wildcard",
+  "starting_paths": [
+   "src/main.rs",
+   "src/cli.rs",
+   "src/tui/mod.rs",
+   "src/tui/view.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Wildcard",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Privileged helper as confused deputy",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "cli-root-tui-wildcard"
+  }
+ },
+ {
+  "coverage_id": "src%2Fpaths.rs%23user%20config%2Ftrust%2Frules%20writes::src%2Fpaths.rs%23atomic%200600%20write%20and%200700%20dirs::src%2Fpaths::ATTACK-CLASSES.md%23Resource%20and%20file%20handling",
+  "canonical_refs": {
+   "surface": "src/paths.rs#user config/trust/rules writes",
+   "boundary": "src/paths.rs#atomic 0600 write and 0700 dirs",
+   "subsystem": "src/paths",
+   "attack_class": "ATTACK-CLASSES.md#Resource and file handling"
+  },
+  "surface": "src/paths.rs#user config/trust/rules writes",
+  "boundary": "src/paths.rs#atomic 0600 write and 0700 dirs",
+  "subsystem": "src/paths",
+  "attack_class": "ATTACK-CLASSES.md#Resource and file handling",
+  "starting_paths": [
+   "src/paths.rs",
+   "src/statefile.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Resource and file handling",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Local file ownership and TOCTOU",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "paths-atomic-write"
+  }
+ },
+ {
+  "coverage_id": "src%2Fpolicy.rs%23D6%20blocklist%20evaluation::src%2Fpolicy.rs%23blocklist%20lookup%20complexity::src%2Fpolicy::RESOURCE-EXHAUSTION-AND-AVAILABILITY.md%23Superlinear%20parsing%2C%20matching%2C%20or%20evaluation",
+  "canonical_refs": {
+   "surface": "src/policy.rs#D6 blocklist evaluation",
+   "boundary": "src/policy.rs#blocklist lookup complexity",
+   "subsystem": "src/policy",
+   "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Superlinear parsing, matching, or evaluation"
+  },
+  "surface": "src/policy.rs#D6 blocklist evaluation",
+  "boundary": "src/policy.rs#blocklist lookup complexity",
+  "subsystem": "src/policy",
+  "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Superlinear parsing, matching, or evaluation",
+  "starting_paths": [
+   "src/policy.rs",
+   "src/engine/rules.rs"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Superlinear parsing, matching, or evaluation",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "policy-blocklist-scan"
+  }
+ },
+ {
+  "coverage_id": "src%2Frunner.rs%23collector%20thread%20and%20bounded%20channel::src%2Frunner.rs%23send%20failure%20drops%20collector::src%2Frunner::RESOURCE-EXHAUSTION-AND-AVAILABILITY.md%23Reachable%20fatal%20error%20or%20deadlock",
+  "canonical_refs": {
+   "surface": "src/runner.rs#collector thread and bounded channel",
+   "boundary": "src/runner.rs#send failure drops collector",
+   "subsystem": "src/runner",
+   "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Reachable fatal error or deadlock"
+  },
+  "surface": "src/runner.rs#collector thread and bounded channel",
+  "boundary": "src/runner.rs#send failure drops collector",
+  "subsystem": "src/runner",
+  "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Reachable fatal error or deadlock",
+  "starting_paths": [
+   "src/runner.rs",
+   "src/tui/mod.rs",
+   "src/app.rs"
+  ],
+  "ordinary_attack_class_block": null,
+  "selected_companion_blocks": [
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Reachable fatal error or deadlock",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Detached work after cancellation",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+   "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+    "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+   },
+   {
+    "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+    "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "collector-thread-lifecycle"
+  }
+ },
+ {
+  "coverage_id": "src%2Fstatefile.rs%23status.json%20read%2Fremove::src%2Fstatefile.rs%23symlink%20check%20then%20read%20and%20remove::src%2Fstatefile::ATTACK-CLASSES.md%23Resource%20and%20file%20handling",
+  "canonical_refs": {
+   "surface": "src/statefile.rs#status.json read/remove",
+   "boundary": "src/statefile.rs#symlink check then read and remove",
+   "subsystem": "src/statefile",
+   "attack_class": "ATTACK-CLASSES.md#Resource and file handling"
+  },
+  "surface": "src/statefile.rs#status.json read/remove",
+  "boundary": "src/statefile.rs#symlink check then read and remove",
+  "subsystem": "src/statefile",
+  "attack_class": "ATTACK-CLASSES.md#Resource and file handling",
+  "starting_paths": [
+   "src/statefile.rs",
+   "src/paths.rs"
+  ],
+  "ordinary_attack_class_block": "ATTACK-CLASSES.md#Resource and file handling",
+  "selected_companion_blocks": [
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Local file ownership and TOCTOU",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+   "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules",
+   "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+   "MEMORY-SAFETY-AND-BINARY.md#Shared-state races and TOCTOU",
+   "MEMORY-SAFETY-AND-BINARY.md#Universal moves",
+   "MEMORY-SAFETY-AND-BINARY.md#Validation rules"
+  ],
+  "excluded_blocks": [
+   {
+    "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+    "reason": "Bounded inputs and no shared availability/cost amplification path in this unit."
+   },
+   {
+    "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+    "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+   },
+   {
+    "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+    "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+   }
+  ],
+  "prior_status": "none",
+  "attempts": [],
+  "wave": 2,
+  "status": "planned",
+  "agent_id": null,
+  "reviewed_paths": [],
+  "local_checks": [],
+  "result_fingerprints": [],
+  "unresolved": [],
+  "bookkeeping": {
+   "label": "statefile-toctou"
+  }
+ }
+]
+## Current candidate fingerprints and proposed states
+
+[
+ {
+  "agent": "hunter-cli-demo",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "paths-farfieldd-socket-unscoped-demo-connect",
+  "title": "Demo/fixture sessions connect to and operate the real farfieldd: for_root does not scope the farfieldd socket and no synthetic-mode gate exists on the helper connect"
+ },
+ {
+  "agent": "hunter-collectors",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity",
+  "title": "Crafted --fixture snapshots bypass the terminal-sanitize control via blocked[].service and ProcessRecord.identity"
+ },
+ {
+  "agent": "hunter-collectors",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "src/collector/nettop.rs:parse_sample-structural-trust-of-names",
+  "title": "nettop CSV structure is steerable by attacker-chosen process names (flow-row impersonation and mid-sample header injection)"
+ },
+ {
+  "agent": "hunter-daemon",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "farfieldd-requester-pid-namespace-identity",
+  "title": "Requester identity resolved from SO_PEERCRED pid via /proc without pid-namespace handling can evaluate the wrong process's rule chain"
+ },
+ {
+  "agent": "hunter-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "src/enforce/plan.rs:dest-match-cost-unbounded",
+  "title": "Unbounded dest-table matching cost per enforcement sync: quadratic in rule count, linear in every socket on the host"
+ },
+ {
+  "agent": "hunter-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "src/enforce/linux.rs:sockdiag-skip-fail-open",
+  "title": "sock_diag dump failure silently degrades existing-connection enforcement while rule changes still ack as fully enforced"
+ },
+ {
+  "agent": "hunter-shield-auth",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-bridge-approval-stale-maychange",
+  "title": "Console-user verdict is not re-checked after the approval prompt, so a loosening rule change can apply with a stale mayChange=true"
+ },
+ {
+  "agent": "hunter-shield-auth",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-xpc-approved-assertion-clause-only-requirement",
+  "title": "Root extension's rule-change authority rests on bridge-asserted mayChange/approved, pinned only by a clause-only code-sign requirement"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-f3-peek-window-1mib",
+  "title": "F-ACT-3 mid-stream cut is throttled by a 1 MiB peek window that deviates from the SPEC's zero-peek design"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-airlock-ppid-ancestry-escape",
+  "title": "Airlock's spawned scope misses descendants reparented to launchd (double-fork or launchd-launched), and the same ancestry gap bypasses the rule-change refusal gate"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-hostname-remote-skip-block-cut",
+  "title": "Flows whose remote endpoint is a hostname (or otherwise unparseable) skip block_dest matching, mid-stream cut, and event visibility — they get .allow() with no further callbacks"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-nonsocket-traffic-unfiltered",
+  "title": "Non-socket traffic (e.g. ICMP tunnels from unprivileged ping) is outside the filter's verdicts: the app configures filterPackets = false, and evaluate fails open on any flow that is not an NEFilterSocketFlow"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-reported-liveness-vs-enforcement",
+  "title": "Reported Shield liveness derives from configuration/registration/handshake signals that do not observe enforcement: the app shows 'Filter: On'/active from NEFilterManager preferences alone, 'Bridge … Running' from SMAppService .enabled, and the CLI hello can succeed even when filter settings failed to apply"
+ }
+]
+## Hunter-reported uncovered surfaces (assess each: a real source-backed coverage gap needing its own unit, or already covered / out of scope)
+
+[
+ {
+  "agent": "hunter-collectors",
+  "surface": "src/collector/macos/libproc.rs (cs_identity via csops CS_OPS_IDENTITY, cs_blob :338-352)",
+  "boundary": "ProcessRecord.identity strings -> engine svc.identity (src/engine/mod.rs:512) -> CodeIdentity.describe() / signed_id ServiceId value -> TUI rendering (src/tui/view.rs:736,739)",
+  "subsystem": "src/collector",
+  "attack_class": "ATTACK-CLASSES.md#Injection",
+  "starting_paths": [
+   "src/collector/macos/libproc.rs",
+   "src/collector/macos/macos/mod.rs",
+   "src/collector/macos/mod.rs",
+   "src/engine/grouping.rs",
+   "src/tui/view.rs"
+  ],
+  "reason": "The same is_clean/sanitize omission (fingerprint src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity) is reachable from the real macOS collector, not just fixtures: cs_team is filtered to ASCII-alphanumeric (libproc.rs:358) but cs_identity passes the kernel's signing identifier through unfiltered (bounded to 255 bytes, no character filtering), and signed_id (grouping.rs:116) places it into the ServiceId value rendered raw at view.rs:736. If an attacker can carry control/bidi characters in a self-signed (ad-hoc `codesign --identifier`) signing identifier, their own process could inject terminal escapes or spoof service identity in the victim user's TUI. Whether codesign identifiers may contain control characters, and what csops returns for them, is a platform fact outside the repository, and the macOS libproc/codesign collector is not covered by any assigned coverage unit — it needs its own deterministic coverage unit and a codesign-semantics check."
+ },
+ {
+  "agent": "hunter-daemon",
+  "surface": "farfield CLI helper-socket selection (FARFIELDD_SOCKET / FARFIELD_SHIELD_SOCKET environment overrides)",
+  "boundary": "the client chooses which unix socket it trusts as the privileged helper before sending rule-change requests",
+  "subsystem": "src/paths.rs, src/helper.rs, shield bridge",
+  "attack_class": "ATTACK-CLASSES.md#Access control (claimed principal versus channel identity)",
+  "starting_paths": [
+   "src/paths.rs",
+   "src/helper.rs",
+   "shield/Sources/farfield-shield-bridge/main.swift"
+  ],
+  "reason": "The CLI resolves its helper socket from environment variables (paths.rs:64,71), so a process that controls the caller's environment can redirect rule-change requests to a rogue socket and have them silently dropped or answered with fabricated state, breaking the 'enforcement actually happened' invariant. This is a client-side channel-identity boundary adjacent to daemon-auth but owned by the client/helper units (cli-demo-isolation / helper-protocol-validation / shield-bridge-auth); the daemon itself binds a fixed root-owned path and is unaffected, so it is returned here for routing rather than hunted as a finding."
+ },
+ {
+  "agent": "hunter-enforce",
+  "surface": "src/enforce/plan.rs#Slots owner bookkeeping in rule-to-eBPF-map sync",
+  "boundary": "src/enforce/plan.rs#Slots never pruned (cumulative growth across the daemon's lifetime)",
+  "subsystem": "src/enforce",
+  "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+  "starting_paths": [
+   "src/enforce/plan.rs",
+   "src/enforce/mod.rs",
+   "src/daemon.rs"
+  ],
+  "reason": "Slots.ids/index gains one permanent entry per distinct service that ever carries a rule and is observed on a process (own/held/lineage/ancestors match, src/enforce/plan.rs:258-279, :284-298); MAX_RULES caps the current rule set, not the cumulative count, and there is no pruning API. A farfield-group member churning silences across new ServiceIds (each <=1024 bytes, src/model.rs:36) while processes bearing them are observed (e.g. exec churn) grows farfieldd memory without bound across its lifetime. Linear per op and a semi-trusted principal, so likely hardening-grade, but it lies outside both assigned boundaries (dest_table matching, sock_diag dump cap) and needs its own deterministic coverage unit to settle the growth and the observation precondition."
+ }
+]
+## Prior-ledger gap summary
+
+No prior skill-format coverage-ledger.json exists for this repository, so there are no prior gaps to carry. AUDIT.md is prior external evidence (not a skill ledger) and is not a gap source.
+
+## Your task
+Compare the architecture's entry surfaces, trust boundaries, parallel paths, lifecycle modes, and every selected companion attack class against the ledger. Look specifically for: unmapped entry points; unchecked parallel paths (e.g. multiple ways to reach the same enforcement effect); missing lifecycle modes (startup/recovery, restart, reconnect, cancel/shutdown); selected companion classes with no unit; unjustified exclusions; units closed without paths/checks; and any prior needs_validation or changed-source gaps no unit addresses.
+
+## Required output — exactly this JSON, no prose, no fences
+{
+ "missing_units": [
+  {
+   "surface": "...",
+   "boundary": "...",
+   "subsystem": "...",
+   "attack_class": "...",
+   "starting_paths": [
+    "repo/relative/path"
+   ],
+   "selected_companion_blocks": [
+    "FILE.md#section"
+   ],
+   "excluded_blocks": [
+    {
+     "block": "FILE.md#section",
+     "reason": "..."
+    }
+   ],
+   "reason": "source-backed coverage gap"
+  }
+ ],
+ "reassign_ids": [
+  "existing-coverage-id-that-did-not-close"
+ ],
+ "resolved_prior_leads": [
+  "fingerprint"
+ ],
+ "stop": false
+}
+
+Rules: every missing_unit must be a source-backed coverage gap inside the review scope (source/local boundary), with repo-relative starting paths. reassign_ids name existing coverage_ids whose live evidence did not close the unit and that need a fresh owner. resolved_prior_leads is empty here (no prior ledger). stop=true ONLY if you accept zero missing_units AND zero reassign_ids. You propose coverage, never findings.

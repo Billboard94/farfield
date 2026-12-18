@@ -1,0 +1,62 @@
+{
+  "run_id": "run-1",
+  "repo": "farfield",
+  "target": "/Users/valmirganiu/Documents/Coding/farfield",
+  "source_ref": {
+    "commit": "22eca10793d81f883a205c93c16199de55b4db59",
+    "version": "v0.1.3",
+    "worktree": "clean except untracked AUDIT.md (a prior audit artifact, not source)"
+  },
+  "profile": "deep",
+  "scope_paths": [
+    "src/",
+    "shield/",
+    "tests/",
+    "xtask/",
+    "fuzz/",
+    "scripts/",
+    ".github/workflows/",
+    "contrib/",
+    "data/",
+    "deny.toml",
+    "Cargo.toml",
+    "Cargo.lock"
+  ],
+  "budget": null,
+  "execution_policy": "sandboxed-source-and-local-only",
+  "execution_notes": "Source-first for all delegated agents (read-only). Bounded local execution is performed only by trusted parent-side code using a verified OS-enforced sandbox (env -i empty allowlisted environment, sandbox-exec profile denying outbound network and confining writes to scratch, ulimit CPU/process/file-size bounds, wall-clock timeout, offline cargo with a complete local registry cache). Platform/runtime/race facts that cannot be settled within those controls are recorded as needs_validation with the exact blocker and a safe owner-observed or local plan.",
+  "sandbox_verification": {
+    "sandbox_exec": "/usr/bin/sandbox-exec (present)",
+    "toolchain": "rustc/cargo 1.97.1 at ~/.rustup/toolchains/stable-aarch64-apple-darwin",
+    "offline_cache": "~/.cargo/registry has 543 cached crates; cargo build --offline --lib succeeds in ~32s with source read-only and CARGO_TARGET_DIR in scratch",
+    "probe_results": "scratch write allowed; out-of-scratch write denied; outbound network denied; /dev/null usable"
+  },
+  "selected_companion_files": [
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md",
+    "MEMORY-SAFETY-AND-BINARY.md",
+    "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md",
+    "PROTOCOLS-RPC-AND-MESSAGING.md",
+    "SUPPLY-CHAIN-AND-RELEASE.md"
+  ],
+  "excluded_companion_files": {
+    "WEB-PROTOCOL-AND-AUTH.md": "No HTTP/web server, no browser auth surface; local tool only.",
+    "CLIENT-SIDE.md": "No browser/webview/DOM surface.",
+    "AI-AND-LLM.md": "The 'AI runtime' catalog identifies local AI-runtime processes; farfield is not an LLM/agent/MCP integration target.",
+    "CLOUD-AND-DEPLOYMENT.md": "No cloud/IAM/Kubernetes surface; systemd/packaging authority is covered under SUPPLY-CHAIN-AND-RELEASE and DESKTOP-MOBILE-AND-LOCAL-IPC.",
+    "DATA-ISOLATION-AND-LIFECYCLE.md": "Single-user local tool; no multi-tenant store. Local file lifecycle (statefile/rules/history) is covered under Resource-and-file-handling and the desktop companion."
+  },
+  "prior_run_paths": {
+    "skill_ledger": null,
+    "external_evidence": "AUDIT.md (untracked, dated 2026-12-16, same commit 22eca10): a prior external security & correctness review reporting 1 High, 16 Medium, 52 Low. It is NOT a skill-format coverage-ledger.json/findings.json and carries no fingerprints, so it is not a carried prior ledger. It is used only to prioritize ledger seeding and to ensure the deep run re-covers the same subsystems with fresh eyes. Its specific findings are NOT fed to hunters as exemplars (anti-pattern 8). The final report cites it as prior external evidence and notes alignment/divergence."
+  },
+  "shared_file_owners": {
+    "run-metadata.json": "parent",
+    "architecture.md": "parent",
+    "coverage-ledger.json": "parent",
+    "findings.json": "parent",
+    "REPORT.md": "parent",
+    "FINDINGS-DETAIL.md": "parent",
+    "NEEDS-VALIDATION.md": "parent"
+  },
+  "run_status": "complete"
+}

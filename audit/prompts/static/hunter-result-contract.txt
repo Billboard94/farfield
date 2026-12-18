@@ -1,0 +1,47 @@
+{
+  "units": [
+    {
+      "coverage_id": "one assigned ID",
+      "disposition": "covered|candidate|blocked",
+      "reviewed_paths": ["repo/relative/path"],
+      "checks": [
+        {
+          "agent_id": "canonical owner of this check",
+          "reviewed_paths": ["repo/relative/path owned by this check"],
+          "invariant": "specific control checked for this unit",
+          "method": "source|local",
+          "result": "what source or the bounded check established",
+          "artifact": "agents/<agent-id>/artifacts/file for local, null for source"
+        }
+      ],
+      "candidate_fingerprints": [],
+      "unresolved": []
+    }
+  ],
+  "candidates": [
+    {
+      "proposed_verdict": "confirmed",
+      "record": { "an object exactly matching the proposed_verdict branch of the findings schema" }
+    }
+  ],
+  "hardening": ["concrete non-finding note"],
+  "uncovered": [
+    {
+      "surface": "...",
+      "boundary": "...",
+      "subsystem": "...",
+      "attack_class": "...",
+      "starting_paths": ["repo/relative/path"],
+      "reason": "why this needs its own deterministic coverage unit"
+    }
+  ]
+}
+
+Candidate rules:
+Each candidate is exactly {"proposed_verdict": "confirmed"|"needs_validation", "record": {...}}.
+The "record" object must exactly match the proposed_verdict branch of the findings schema (both branches are included in your packet).
+A "confirmed" record has fields: verdict, fingerprint, title, description, root_cause, intended_behavior, trace, evidence, conditions, execution, remediation, severity, confidence. It must NOT include claimed_root_cause, blockers, validation_plan, or reason.
+A "needs_validation" record has fields: verdict, fingerprint, title, description, claimed_root_cause, trace, evidence, blockers, validation_plan. It must NOT include severity, execution, remediation, root_cause, or reason. Never assign severity to a needs_validation record.
+"fingerprint" must match ^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$ and stay stable for the same source-derived root cause.
+trace: first entry kind "entrypoint", last "sink", middle entries "propagation"; or a single "entrypoint" or "sink" entry.
+Return one JSON object. Do not wrap the whole result in markdown fences or add prose around it.

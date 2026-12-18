@@ -1,0 +1,20 @@
+{
+  "phase": "3",
+  "harness": "sandboxed cargo test --test phase3_harness",
+  "sandbox": "run-1/_probe/scratch/farfield copy + profile.sb (deny network-outbound, allow scratch writes), env -i, rustup stable-aarch64-apple-darwin, CARGO_HOME registry offline (543 crates), CARGO_TARGET_DIR=_probe/scratch/target",
+  "date": "2026-12-17",
+  "build": "fresh target; ~120 deps compiled in 39.03s; original repo source untouched (git clean except untracked AUDIT.md)",
+  "all_tests_passed": "3 passed; 0 failed; 0 ignored",
+  "observations": [
+    {
+      "fingerprint": "engine/rules.rs/in_temp_location/apptranslocation-substring-bypass",
+      "test": "h_in_temp_location_apptranslocation_substring_bypass",
+      "observed_result": "in_temp_location(/tmp/AppTranslocation/x/evil)=false [D1 bypassed although path starts with /tmp/]; in_temp_location(/tmp/x/evil)=true [correct temp detection]; in_temp_location(/private/var/folders/xy/T/AppTranslocation/ABC/d/Foo)=false [intended Gatekeeper exemption]. The s.contains(\"/AppTranslocation/\") substring check exempts any crafted path containing that substring, including /tmp ones, from the D1 temp-location danger rule."
+    },
+    {
+      "fingerprint": "src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity",
+      "test": "h_sanitize_omits_identity_and_blocked_service + h_sanitize_contrast_hostile_name_caught_identity_missed",
+      "observed_result": "is_clean() returns true for a Snapshot whose only hostile fields are ProcessRecord.identity (CodeIdentity::Signed ident 'evil\\u{202e}ident') and blocked[0].service ('evil\\u{202e}svc'); sanitize() leaves both strings unchanged (bidi retained). Contrast test: a hostile process NAME is caught (is_clean=false) and cleaned by sanitize ('evil?name'), while the identity on the same record is not — proving the omission is specific to identity and blocked[].service, not a global failure."
+    }
+  ]
+}

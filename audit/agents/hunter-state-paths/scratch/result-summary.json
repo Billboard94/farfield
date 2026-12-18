@@ -1,0 +1,13 @@
+{
+  "agent_id": "hunter-state-paths",
+  "candidates": [],
+  "hardening": [
+    "src/history.rs:199-209: day-file append follows a pre-planted symlink and keeps an existing file's mode (mode(0o600) applies only at creation); open with O_NOFOLLOW plus an fstat regular-file/ownership check would close it, though reaching it already requires write access to the user-private 0700 history directory.",
+    "src/history.rs:106: fs::set_permissions(dir, 0o700) follows a symlinked history directory; operating descriptor-relative on a no-follow-opened directory would make the 0700 re-application robust against a planted link in state_dir.",
+    "src/history.rs:245-248: the fresh Read::take(MAX_LINE) per loop iteration misaligns parsing after an oversized line (later chunks of that line are consumed as pseudo-lines and skipped); tracking a single bounded line buffer across iterations would keep framing exact. Impact is limited to discarding content of a same-principal file.",
+    "src/paths.rs:28-30,63-72: require non-empty absolute paths for FARFIELD_CONFIG_DIR/FARFIELD_STATE_DIR/FARFIELD_RUNTIME_DIR/FARFIELD_SHIELD_SOCKET/FARFIELDD_SOCKET (and a non-empty HOME), matching the daemon's absolute-only --socket (src/daemon.rs:494-496) and the bridge's '/'-prefix rule (main.swift:154); today relative/empty values resolve against cwd.",
+    "src/app.rs:419: release --all falls back to deleting the machine-wide Shield rules file whenever no helper answered; steering FARFIELD_SHIELD_SOCKET to a dead path routes a user who intends to release rules into the admin-prompt deletion. The command is fixed and consent-gated, but the fallback could be restricted to the case where the default socket path is dead.",
+    "src/paths.rs:65 vs shield/Sources/farfield-shield-bridge/main.swift:155: the CLI derives the default shield socket from $HOME while the bridge uses NSHomeDirectory(); using the same OS-derived home on both sides would remove a fail-closed mismatch that also confuses doctor output when HOME is spoofed or unset."
+  ],
+  "uncovered": []
+}

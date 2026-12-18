@@ -1,0 +1,550 @@
+{
+ "units": [
+  {
+   "coverage_id": "shield%2FFilter%2FFilterDataProvider.swift%23NE%20flow%20verdicts::shield%2FFilter%2FFilterDataProvider.swift%23evaluate%2FhandleNewFlow%20fail-open%20vs%20fail-closed::shield%2Ffilter::ATTACK-CLASSES.md%23Business%20logic",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "shield/Filter/FilterDataProvider.swift",
+    "shield/Filter/IdentityResolver.swift",
+    "shield/Filter/XPCServer.swift",
+    "shield/Sources/ShieldCore/Rules.swift",
+    "shield/Sources/ShieldCore/Net.swift",
+    "shield/Sources/ShieldCore/ShieldService.swift",
+    "shield/Sources/ShieldCore/ServiceID.swift",
+    "shield/Sources/ShieldCore/Events.swift",
+    "shield/Tests/ShieldCoreTests/RulesTests.swift",
+    "shield/Tests/ShieldCoreTests/ServiceTests.swift",
+    "shield/Support/Filter-Info.plist",
+    "shield/Support/Filter.entitlements",
+    "shield/project.yml",
+    "SPEC.md",
+    "docs/shield.md"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "shield/Filter/FilterDataProvider.swift",
+      "shield/Sources/ShieldCore/Rules.swift",
+      "shield/Tests/ShieldCoreTests/RulesTests.swift"
+     ],
+     "invariant": "Every far-field verdict on a socket flow resolves fail-closed when identity or remote is unknown: blocked destinations checked first, unknown remote counts as far field, unknown identity dropped while any silence/airlock is in force (docs/shield.md:45, FilterDataProvider.swift:146).",
+     "method": "source",
+     "result": "Holds for socket flows with a numeric remote: isBlocked checked before identity (FilterDataProvider.swift:160), zone defaults to .far when remote is nil (line 158), unknown identity drops while hasIdentityRules (line 170; Rules.swift:95), decide treats nil remote as far (Rules.swift:80; RulesTests.swift:37-46), evicted/unknown flows re-evaluate rather than pass (FilterDataProvider.swift:192-193). Two fail-open exceptions found: non-socket flows (line 154) and hostname/nil-remote far flows (line 183) \u2014 candidates shield-nonsocket-traffic-unfiltered and shield-hostname-remote-skip-block-cut.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "shield/Sources/ShieldCore/Rules.swift",
+      "shield/Filter/IdentityResolver.swift",
+      "shield/Tests/ShieldCoreTests/RulesTests.swift",
+      "docs/shield.md",
+      "SPEC.md"
+     ],
+     "invariant": "Airlock covers the airlocked runtime and all its descendants (SPEC.md:451, SPEC.md:497, SPEC.md:692).",
+     "method": "source",
+     "result": "Descendant scope is a ppid-walk ancestor list truncated at launchd (IdentityResolver.swift:86-95, `while pid > 1`) and cached 300 s per (pid, pidversion) (lines 27, 54-62). A reparented descendant (double-fork) or launchd/XPC-launched descendant has ppid=1, so its ancestor list is empty and decide allows its far-field traffic (Rules.swift:85). Direct-child case pinned by RulesTests.swift:25; reparented case untested and unreachable at unit level. The same empty-ancestors gap defeats restricts() (Rules.swift:99-101; ShieldService.swift:141-150). Candidate shield-airlock-ppid-ancestry-escape.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "shield/Filter/FilterDataProvider.swift",
+      "SPEC.md",
+      "docs/shield.md",
+      "src/report.rs",
+      "src/doctor.rs"
+     ],
+     "invariant": "F-ACT-3: silencing a service cuts its existing far-field flows mid-stream (SPEC.md:364; SPEC.md:806 specifies peekInboundBytes:0/peekOutboundBytes:0).",
+     "method": "source",
+     "result": "stillAllowed re-checks rules at every data callback (FilterDataProvider.swift:192-200), and the flow table keeps service identity past process exit, but callbacks are throttled by peekWindow = 1<<20 (lines 30, 99-100, 118) versus SPEC.md:806's zero-peek design; SPEC's fallback ('state it in doctor') is not implemented \u2014 no peek mention in src/report.rs:15-22 LIMITATIONS, src/doctor.rs, or docs/shield.md, while docs/shield.md:151 claims mid-download cut unconditionally. Candidate shield-f3-peek-window-1mib.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "shield/Filter/IdentityResolver.swift",
+      "shield/Sources/ShieldCore/ServiceID.swift",
+      "shield/Tests/ShieldCoreTests/ServiceTests.swift"
+     ],
+     "invariant": "Service identity cannot be inherited by a reused pid, a forged/copied bundle id, or an edited Info.plist; delegated traffic is attributed to the originating app (SPEC.md \u00a76.5).",
+     "method": "source",
+     "result": "Holds: identity cache keyed on (pid, pidversion) (IdentityResolver.swift:54-58); running-code facts from SecCode with the flow's audit token, returning nil on a stale token instead of falling back to the pid (lines 123-142); bundle id used only when the bundle's own valid signature vouches for the running code (line 113; ServiceID.swift:137-142); platform bundle id dropped off the sealed volume (ServiceID.swift:80); unsigned/adhoc/invalid code identified by path, so same-path replacement stays silenced. Delegation: owner = sourceAppAuditToken identity when it resolves to a different pid, else source process, fail-safe on unresolvable tokens (FilterDataProvider.swift:173-177). A silenced daemon talking for an unsilenced app is attributed to the app by design, not a bypass.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "shield/Filter/FilterDataProvider.swift",
+      "shield/Sources/ShieldCore/ShieldService.swift",
+      "shield/Sources/ShieldCore/Rules.swift",
+      "shield/Tests/ShieldCoreTests/ServiceTests.swift"
+     ],
+     "invariant": "Rule state feeding verdicts is fresh: external rules-file changes picked up within ~1 s, and silence expiry is time-checked at decision time, not only at expire().",
+     "method": "source",
+     "result": "Holds: reloadIfChanged on a 1 s timer (FilterDataProvider.swift:49-58; ShieldService.swift:155-169; ServiceTests.swift:46-58 pins own-write-not-reloaded and deletion-releases-all); activeSilence time-checks `until` at decide (Rules.swift:90-92; RulesTests.swift:65-72); expired silences over-count in hasIdentityRules only in the fail-closed (over-drop) direction; persist failure affects only durability, not in-memory enforcement.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "shield/Filter/FilterDataProvider.swift",
+      "shield/Filter/XPCServer.swift",
+      "shield/Support/Filter-Info.plist",
+      "shield/Support/Filter.entitlements",
+      "shield/project.yml"
+     ],
+     "invariant": "The filter's lifecycle and XPC activation match enforcement lifecycle, and the extension accepts only the same-team bridge (fail-closed).",
+     "method": "source",
+     "result": "Mostly holds: activate/deactivate bracket startFilter/stopFilter, listener persists across stop/start cycles (XPCServer.swift:26-47; FilterDataProvider.swift:44-79); XPC requirement is `anchor apple generic` + team OU + bridge identifier and rejects all clients when FarfieldTeamID is absent (XPCServer.swift:60-78; Filter-Info.plist carries FarfieldTeamID/NEMachServiceName). Deviation noted: XPCServer.activate runs before apply(settings) and an apply failure is only logged (FilterDataProvider.swift:46, 62-67), which feeds the liveness candidate under shield-app-liveness.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "shield-f3-peek-window-1mib",
+    "shield-airlock-ppid-ancestry-escape",
+    "shield-hostname-remote-skip-block-cut",
+    "shield-nonsocket-traffic-unfiltered"
+   ],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "shield%2FApp%2FShieldApp.swift%23filter%20state%20reporting::shield%2FApp%2FShieldApp.swift%23refresh%20liveness%20vs%20preferences::shield%2Fapp::ATTACK-CLASSES.md%23Business%20logic",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "shield/App/ShieldApp.swift",
+    "shield/Filter/FilterDataProvider.swift",
+    "shield/Filter/XPCServer.swift",
+    "shield/Sources/farfield-shield-bridge/main.swift",
+    "src/cli.rs",
+    "src/app.rs",
+    "src/doctor.rs",
+    "src/helper.rs",
+    "src/report.rs",
+    "docs/shield.md",
+    "SPEC.md"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "shield/App/ShieldApp.swift",
+      "SPEC.md",
+      "docs/shield.md"
+     ],
+     "invariant": "The app's 'Filter'/'Bridge to farfield' state lines and `active` reflect actual enforcement liveness (F-ACT-7, SPEC.md:379; SPEC.md:808 treats System Settings deactivation as an anticipated state).",
+     "method": "source",
+     "result": "Not established from source, and the derivation is weak by construction: `on = mgr.isEnabled && mgr.providerConfiguration != nil`, `active = on && agent.status == .enabled`, bridge `.enabled` rendered as 'Running' (ShieldApp.swift:86-99). Nothing queries whether the extension is loaded, approved, or running; no runtime/provider-state API is used anywhere in the app. Whether macOS keeps those signals true after System Settings deactivation, approval revocation, or a startFilter failure is platform behavior \u2014 candidate shield-reported-liveness-vs-enforcement (variants A and B).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "src/cli.rs",
+      "src/app.rs",
+      "src/doctor.rs",
+      "src/helper.rs",
+      "src/report.rs",
+      "shield/Sources/farfield-shield-bridge/main.swift",
+      "shield/Filter/FilterDataProvider.swift",
+      "shield/Filter/XPCServer.swift"
+     ],
+     "invariant": "The CLI/doctor never claim enforcement that is not happening (F-ACT-7, SPEC.md:379): helper state must reflect real enforcement capability.",
+     "method": "source",
+     "result": "Holds on the main paths: the bridge answers an error ack whenever the extension does not answer within 3 s (bridge main.swift:53-70), hello failure surfaces as helper_problem in `status`/`rules` (src/cli.rs:276-279, 460-464), `silence`/`airlock` bail with missing_text without the helper cap (src/app.rs:345-367, 375), silence writes rules.toml only after the helper acks (src/app.rs:381-387), and `release --all` handles a gone bridge by deleting the rules file via the admin prompt (src/app.rs:407-429). One exception folded into the liveness candidate (variant C): XPCServer.activate precedes apply(settings) (FilterDataProvider.swift:46, 62-67), so a hello can succeed \u2014 and doctor can report WatchShield + caps \u2014 even when the filter settings failed to apply, provided the extension process survives the start failure (platform-dependent).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "src/cli.rs",
+      "src/app.rs"
+     ],
+     "invariant": "rules.toml versus enforced rules are reported without over-claiming when the helper is absent or partially enforcing.",
+     "method": "source",
+     "result": "Holds: `farfield rules` prints 'These rules are not enforced.' / 'No helper is running, so these rules are not enforced.' when rules exist but no helper answers (src/cli.rs:456-464), helper-only 'until restart' silences are labelled as such (src/cli.rs:457-458), and App.load re-syncs rules.toml into a live helper on connect (src/app.rs:176-187).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-enforce",
+     "reviewed_paths": [
+      "shield/App/ShieldApp.swift"
+     ],
+     "invariant": "launch()/refresh() cannot present stale state indefinitely or leave the state machine stuck.",
+     "method": "source",
+     "result": "Mostly holds, with one transient gap: launch() awaits submitActivation() before refresh(), and the continuation resumes only on didFinish/didFail; while an activation request waits on System Settings approval (requestNeedsUserApproval only sets a message, ShieldApp.swift:229-233), the window shows stale 'Checking\u2026' with buttons disabled (busy). It self-heals when the request completes. Hardening note only.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "shield-reported-liveness-vs-enforcement"
+   ],
+   "unresolved": []
+  }
+ ],
+ "candidates": [
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield-f3-peek-window-1mib",
+    "title": "F-ACT-3 mid-stream cut is throttled by a 1 MiB peek window that deviates from the SPEC's zero-peek design",
+    "description": "The watch verdict lets up to peekWindow = 1<<20 bytes pass per direction before handleInboundData/handleOutboundData re-run stillAllowed (shield/Filter/FilterDataProvider.swift:30, 99-100, 118). SPEC.md:806 specifies peekInboundBytes:0/peekOutboundBytes:0 so a flow silenced mid-stream is cut at its first data byte, and mandates that if the design proves costly it falls back to 'new flows only' and states it in `doctor` \u2014 neither the window nor the fallback is stated anywhere (no peek mention in src/report.rs:15-22 LIMITATIONS, src/doctor.rs, or docs/shield.md). Consequence: existing far-field flows of a service silenced later can pass up to ~1 MiB per direction before the cut callback fires, transfers smaller than the window may pass without any verdict callback until data completes (exact NE callback timing is a platform fact, see blockers), and idle existing flows are not cut until they carry data or complete. SPEC.md:364 (F-ACT-3) and docs/shield.md:151 ('Silencing a service mid-download cuts the open connection') do not disclose the window. Payload bytes are never read (P3 holds: only counts are used, FilterDataProvider.swift:107-118).",
+    "claimed_root_cause": "shield/Filter/FilterDataProvider.swift:30 sets `peekWindow = 1 << 20` and uses it as the peek size in the new-flow watch verdict (lines 99-100) and in every data verdict (line 118), deviating from SPEC.md:806's zero-peek design; the SPEC-mandated fallback disclosure ('state it in doctor') was not implemented.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 99,
+      "scope": "handleNewFlow",
+      "description": "Far-field watch verdict returned as filterDataVerdict(withFilterInbound:true, peekInboundBytes: peekWindow, filterOutbound:true, peekOutboundBytes: peekWindow) instead of SPEC.md:806's zero peek bytes."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 115,
+      "scope": "dataVerdict/stillAllowed",
+      "description": "Rule re-check happens only when a data callback fires; between callbacks up to peekWindow bytes pass (line 118: NEFilterDataVerdict(passBytes: count, peekBytes: peekWindow)). stillAllowed itself is correct (lines 192-200) \u2014 it re-reads current rules and keeps service identity past process exit."
+     },
+     {
+      "kind": "sink",
+      "file": "SPEC.md",
+      "line": 806,
+      "scope": "\u00a710.4 verdicts design",
+      "description": "Specified design: peek 0 for immediate mid-stream cut; fallback 'new flows only' must be stated in doctor. Neither the deviation nor the fallback is disclosed in shipped code/docs."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 30,
+      "description": "`private let peekWindow = 1 << 20` with comment 'How many bytes may pass before the next data callback. Larger is cheaper; smaller cuts newly-silenced flows sooner.'"
+     },
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 118,
+      "description": "`return stillAllowed(flow) ? NEFilterDataVerdict(passBytes: count, peekBytes: peekWindow) : .drop()` \u2014 next callback deferred by the window."
+     },
+     {
+      "file": "SPEC.md",
+      "line": 806,
+      "description": "Design specifies peekInboundBytes:0/peekOutboundBytes:0; fallback must be stated in `doctor`."
+     },
+     {
+      "file": "src/report.rs",
+      "line": 15,
+      "description": "LIMITATIONS does not mention the peek window or any F-ACT-3 cut latency."
+     },
+     {
+      "file": "docs/shield.md",
+      "line": 151,
+      "description": "Integration checklist: 'Silencing a service mid-download cuts the open connection.' \u2014 no window disclosure."
+     }
+    ],
+    "blockers": [
+     "Exact macOS NetworkExtension data-callback timing under a nonzero peek window (whether sub-window transfers trigger any callback, and how many bytes pass before the first callback) is platform behavior that cannot be settled from source.",
+     "Execution policy for this run forbids running/building the target and the promotion allowlist is empty, so no bounded local check of cut latency can be performed."
+    ],
+    "validation_plan": {
+     "local": "ShieldCore unit tests cannot settle NE callback timing (no NE runtime under swift test). A bounded owner-run harness on a test Mac: signed build, start a large download from a test service, silence it mid-download, measure bytes that pass before the cut; repeat with peekWindow = 0 to quantify the delta; additionally push a sub-window (<1 MiB) transfer on a flow whose service was silenced to see whether any callback fires at all.",
+     "deployment": "Owner observation on an installed signed Shield: same mid-download-silence measurement on the released build, plus `farfield doctor` output confirming the window/latency is not disclosed."
+    }
+   }
+  },
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield-airlock-ppid-ancestry-escape",
+    "title": "Airlock's spawned scope misses descendants reparented to launchd (double-fork or launchd-launched), and the same ancestry gap bypasses the rule-change refusal gate",
+    "description": "Airlock drops a far-field flow when the flow's service is airlocked or any ancestor is airlocked (shield/Sources/ShieldCore/Rules.swift:85). Ancestors are a ppid-walk truncated at launchd (shield/Filter/IdentityResolver.swift:86-95, `while pid > 1`) and cached 300 s per (pid, pidversion) (lines 27, 54-62). A descendant whose parent exited (double-fork) or was launched via launchd/XPC has ppid = 1, so its ancestor list is empty and its far-field traffic is allowed even though SPEC.md:451 says airlock covers 'the runtime and all its descendants' and SPEC.md:497/692 say it blocks 'the runtime and spawned scopes'. docs/shield.md:154-155 and RulesTests.swift:25 cover only a direct child. The same empty-ancestors gap defeats restricts() (Rules.swift:99-101, enforced at ShieldService.swift:141-150): a reparented descendant of a silenced service can request rule changes (e.g. release) without the 'a silenced or airlocked service (or a process it started) cannot change Farfield Shield's rules' refusal, remaining gated only by the console-user approval prompt that names the requester (docs/shield.md: 'A process that is silenced or airlocked, or was started by one, can't change rules even with approval'). The attacker starting point is code executing under an airlocked/silenced service (e.g. a steered or compromised AI runtime); airlock drops only network traffic, so a dropped child can still spawn and detach a grandchild that talks freely.",
+    "claimed_root_cause": "Ancestry is ppid-based and truncated at launchd (shield/Filter/IdentityResolver.swift:90 `while pid > 1`), so a reparented descendant presents an empty ancestor list and escapes both airlock's spawned-scope decision (shield/Sources/ShieldCore/Rules.swift:85) and the rule-change refusal gate (shield/Sources/ShieldCore/ShieldService.swift:143-144 via Rules.swift:99-101).",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 179,
+      "scope": "evaluate",
+      "description": "Verdict calls rules.decide(service: owner.service, ancestors: merged ancestors, remote, now); merged ancestors come from the identity resolver."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Filter/IdentityResolver.swift",
+      "line": 86,
+      "scope": "ancestors(from:)",
+      "description": "Walks ppid upward only while pid > 1; a descendant reparented to launchd (double-fork, or launchd/XPC launch) yields an empty ancestor list. Cached per (pid, pidversion) for 300 s (lines 27, 58-62)."
+     },
+     {
+      "kind": "sink",
+      "file": "shield/Sources/ShieldCore/Rules.swift",
+      "line": 85,
+      "scope": "RuleSet.decide",
+      "description": "`airlocked.contains(service) || ancestors.contains(where: airlocked.contains)` \u2014 a reparented descendant is not airlocked and its traffic is allowed; the same gap lets restricts() (Rules.swift:99-101) pass such a process through the rule-change refusal gate (ShieldService.swift:141-150)."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/Filter/IdentityResolver.swift",
+      "line": 90,
+      "description": "`while pid > 1, out.count < 16, seen.insert(pid).inserted` \u2014 launchd (pid 1) and everything above it is never an ancestor."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/Rules.swift",
+      "line": 85,
+      "description": "Airlock decision uses only the flow's service and the ancestor list; no kernel-side descendant tracking."
+     },
+     {
+      "file": "SPEC.md",
+      "line": 451,
+      "description": "Scope table: 'The runtime and all its descendants (Ollama's runner, a Python worker pool) | yes' for airlock."
+     },
+     {
+      "file": "SPEC.md",
+      "line": 497,
+      "description": "'it blocks the far field for the runtime and spawned scopes while a session is [active]'."
+     },
+     {
+      "file": "shield/Tests/ShieldCoreTests/RulesTests.swift",
+      "line": 25,
+      "description": "Only the direct-child case is pinned (`decide(service: curl, ancestors: [ollama], ...)` drops; line 26 pins the no-ancestor allow); the reparented case is not covered and cannot be produced at unit level."
+     },
+     {
+      "file": "docs/shield.md",
+      "line": 154,
+      "description": "Checklist: 'S10: airlock a runtime; a far-field request from it and from a child `curl` is dropped' \u2014 direct child only."
+     }
+    ],
+    "blockers": [
+     "End-to-end confirmation requires running code under an airlocked service on a signed, notarised install with human NE approval: the reparenting-to-launchd \u2192 empty-ancestors \u2192 allow chain is a libproc/launchd runtime fact plus the full verdict path, and this source-only run forbids execution (Swift toolchain not confirmed, promotion allowlist empty).",
+     "Whether the attacker-controlled descendant path (steered/compromised runtime spawning and detaching code) is reachable in a deployed airlock session is deployment behavior."
+    ],
+    "validation_plan": {
+     "local": "Unit level: ShieldCore tests can pin that decide(service: X, ancestors: [], remote: far) allows under an airlock on another service (RulesTests.swift:26 already pins this); the missing fact \u2014 that a reparented child's ppid-walk yields empty ancestors \u2014 is a runtime libproc/launchd fact. A bounded owner-run harness: a small launched process with a known ppid chain (direct child vs double-fork) printing the ancestors(from:) result.",
+     "deployment": "Owner observation on a test Mac: airlock a test runtime; have it spawn (a) a direct child making a far-field connection, (b) a double-forked child whose parent exits, (c) a child launched via launchd/XPC; observe which are dropped (extending the docs/shield.md:154-155 checklist). For the rule gate: from the reparented descendant run `farfield release --all` and observe whether the 'cannot change' refusal fires before the approval prompt."
+    }
+   }
+  },
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield-hostname-remote-skip-block-cut",
+    "title": "Flows whose remote endpoint is a hostname (or otherwise unparseable) skip block_dest matching, mid-stream cut, and event visibility \u2014 they get .allow() with no further callbacks",
+    "description": "Endpoints.remote returns nil when the flow's remote endpoint is a .name host, a non-hostPort endpoint, or an unparseable address (shield/Filter/FilterDataProvider.swift:273-291; docs/shield.md:52 acknowledges 'Hostnames in flow endpoints are ignored, never resolved'). When remote == nil: zone defaults to .far (line 158), isBlocked(nil) is false (shield/Sources/ShieldCore/Rules.swift:70-72) so blocked destinations can never match \u2014 including a hostname that resolves to a blocked IP \u2014 and decide still applies silence/airlock (Rules.swift:80-87, unknown remote counts as far, RulesTests.swift:37-46). But line 183 `guard zone == .far, let remote else { return .pass }` returns .allow(); per this file's own contract (lines 9-10) .allow() means no further callbacks, so F-ACT-3's mid-stream cut never applies to such flows (docs/shield.md:151 'Silencing a service mid-download cuts the open connection' does not hold for hostname-remote downloads), and no FlowRecord/event is logged (lines 185-187 are skipped), so such flows are invisible to the event stream even though src/collector/events.rs:6 states 'The Shield sees every far-field flow as it opens'. The silent .pass also contradicts the fail-closed claim at line 146 for destination-classified doubt.",
+    "claimed_root_cause": "shield/Filter/FilterDataProvider.swift:183 returns .pass for far flows with a nil remote (hostname / non-hostPort / unparseable endpoints), bypassing the block_dest check (isBlocked(nil) is always false, Rules.swift:71), the watch verdict that enables mid-stream cut, and flow event logging.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 157,
+      "scope": "evaluate / Endpoints.remote",
+      "description": "`Endpoints.remote(sf)` returns nil for .name hosts (line 279, 'never resolved here (P2)') and non-hostPort endpoints (line 274); on macOS 13/14 the legacy path also returns nil when remoteEndpoint is not an NWHostEndpoint or its hostname is not an IP (lines 287-291)."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 160,
+      "scope": "evaluate",
+      "description": "`rules.isBlocked(remote?.ip)` is false for nil remote (Rules.swift:71 `?? false`); zone defaults to .far (line 158) so silence/airlock still apply at line 179, but blocked destinations are unreachable by rule."
+     },
+     {
+      "kind": "sink",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 183,
+      "scope": "evaluate",
+      "description": "`guard zone == .far, let remote else { return .pass }` \u2014 a nil-remote far flow is allowed with no data filtering, no flow record, and (per lines 9-10) no further callbacks: no mid-stream cut and no event visibility."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 279,
+      "description": "`case .name: ip = nil // never resolved here (P2)` \u2014 hostname endpoints map to a nil remote."
+     },
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 183,
+      "description": "Nil-remote far flows return .pass (allowed, no watch)."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/Rules.swift",
+      "line": 71,
+      "description": "`remote.map { r in blocked.contains(where: { $0.contains(r) }) } ?? false` \u2014 a nil remote never matches a blocked CIDR."
+     },
+     {
+      "file": "docs/shield.md",
+      "line": 52,
+      "description": "'Hostnames in flow endpoints are ignored, never resolved.' \u2014 hostname endpoints are an expected reality."
+     },
+     {
+      "file": "src/collector/events.rs",
+      "line": 6,
+      "description": "'The Shield sees every far-field flow as it opens' \u2014 contradicted for nil-remote flows, which produce no event."
+     }
+    ],
+    "blockers": [
+     "Whether macOS actually reports attacker-chosen connections as .name/nil remote endpoints \u2014 and how often (hostname vs literal-IP destinations; macOS 13/14 legacy remoteEndpoint vs macOS 15 remoteFlowEndpoint) \u2014 is NE platform behavior; the code and docs imply such endpoints occur, but their frequency and class require observation on a signed install, which this source-only run forbids.",
+     "Whether block_dest then misses a blocked destination reached via a hostname, and whether a mid-hostname-download silence fails to cut, require the same observation."
+    ],
+    "validation_plan": {
+     "local": "None available without an NE runtime: ShieldCore tests pin decide()'s nil-remote behavior (RulesTests.swift:37-46) but not endpoint-class extraction (Endpoints.address wraps NE types). No bounded local check within this run's policy.",
+     "deployment": "Owner observation on a test Mac: install the signed Shield; log the endpoint class received in handleNewFlow (temporary build or unified log); connect a test app (a) to a literal IP inside a blocked CIDR, (b) to a hostname resolving to that IP, (c) to an unblocked hostname; observe drop/allow, whether flows appear in farfield events, and silence the test service mid-hostname-download to see whether the connection is cut."
+    }
+   }
+  },
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield-nonsocket-traffic-unfiltered",
+    "title": "Non-socket traffic (e.g. ICMP tunnels from unprivileged ping) is outside the filter's verdicts: the app configures filterPackets = false, and evaluate fails open on any flow that is not an NEFilterSocketFlow",
+    "description": "Two layers leave non-socket traffic unenforced. (1) shield/App/ShieldApp.swift:142-144 configures the content filter with `config.filterSockets = true; config.filterPackets = false`, so packet-level flows never reach the provider. (2) shield/Filter/FilterDataProvider.swift:154 `guard let sf = flow as? NEFilterSocketFlow else { return .pass }` allows any non-socket flow that does arrive, contradicting the fail-closed posture the file claims (lines 145-146 'Every doubt resolves towards the rules: fail closed') and docs/shield.md:45. An airlocked or silenced service can therefore tunnel data via ICMP echo payloads (unprivileged on macOS; no socket flow) that no verdict ever sees, and block_dest does not apply to ICMP destinations; the silence receipt's claim 'It keeps running, it just can't reach the far field' (src/app.rs:387) does not hold for such channels, and LIMITATIONS (src/report.rs:15-22) discloses kernel-originated traffic but not non-socket/ICMP coverage. Mitigating context: FOOTER says 'Observed, not guaranteed' (src/report.rs:24), and all NE content filters (LuLu, Little Snitch) share socket-only filtering \u2014 but the product's enforcement claims (S10/F-ACT receipts) are stated without this caveat for non-socket channels.",
+    "claimed_root_cause": "The app's filter configuration excludes packet flows (shield/App/ShieldApp.swift:144 `config.filterPackets = false`) and the verdict function fails open on any flow that is not an NEFilterSocketFlow (shield/Filter/FilterDataProvider.swift:154), so non-socket traffic is never verdicted.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/App/ShieldApp.swift",
+      "line": 142,
+      "scope": "ShieldModel.activate",
+      "description": "NEFilterProviderConfiguration with filterSockets = true, filterPackets = false \u2014 packet-level flows are excluded from the provider."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 154,
+      "scope": "evaluate",
+      "description": "`guard let sf = flow as? NEFilterSocketFlow else { return .pass }` \u2014 any non-socket flow that arrives is allowed without consulting any rule."
+     },
+     {
+      "kind": "sink",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 93,
+      "scope": "handleNewFlow",
+      "description": "Verdict switch: the .pass outcome becomes .allow() with no further callbacks; rules (silence, airlock, block_dest) are never consulted for such flows."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/App/ShieldApp.swift",
+      "line": 143,
+      "description": "`config.filterSockets = true` / `config.filterPackets = false` (line 144)."
+     },
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 154,
+      "description": "Fail-open on non-socket flows."
+     },
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 146,
+      "description": "'Every doubt resolves towards the rules: fail closed.' \u2014 the guard contradicts the stated posture."
+     },
+     {
+      "file": "src/app.rs",
+      "line": 387,
+      "description": "Silence receipt: 'It keeps running, it just can't reach the far field.' \u2014 an enforcement claim not true for non-socket channels."
+     },
+     {
+      "file": "src/report.rs",
+      "line": 15,
+      "description": "LIMITATIONS lists kernel-originated traffic but not non-socket/ICMP coverage."
+     }
+    ],
+    "blockers": [
+     "Whether macOS delivers non-socket flows (ICMP, raw IP) to NEFilterDataProvider under either configuration \u2014 i.e. whether this gap is a code choice (configuration plus the line-154 guard) or an inherent platform limit of NE content filtering \u2014 is platform behavior that cannot be settled from source; observation requires a signed install with human NE approval, which this source-only run forbids."
+    ],
+    "validation_plan": {
+     "local": "None available: NE flow delivery is platform behavior; no bounded local check within this run's policy.",
+     "deployment": "Owner observation on a test Mac: airlock/silence a test runtime; exfiltrate via ICMP echo payloads to an external collector (ping with large payloads, or an ICMP tunnel); observe whether anything is dropped, counted as an attempt, or shown. Separately, build a test variant with filterPackets = true and log the flow classes handleNewFlow receives, to determine whether the line-154 guard is reachable at all."
+    }
+   }
+  },
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield-reported-liveness-vs-enforcement",
+    "title": "Reported Shield liveness derives from configuration/registration/handshake signals that do not observe enforcement: the app shows 'Filter: On'/active from NEFilterManager preferences alone, 'Bridge \u2026 Running' from SMAppService .enabled, and the CLI hello can succeed even when filter settings failed to apply",
+    "description": "Three variants of one root cause \u2014 enforcement liveness is reported from signals that do not observe the data path. (A) App UI: shield/App/ShieldApp.swift:86-99 derives `on = mgr.isEnabled && mgr.providerConfiguration != nil` and `active = on && agent.status == .enabled`; it never queries whether the extension is loaded, approved, or running. SPEC.md:808 anticipates 'deactivating the extension in System Settings' as a normal state; if macOS keeps isEnabled/providerConfiguration true after such deactivation, after approval revocation, or after a startFilter failure, the app reports 'On' (and shows 'Turn off') while nothing is enforced. (B) Bridge row: ShieldApp.swift:91-97 maps SMAppService `.enabled` to 'Running'; `.enabled` means the login item is registered/enabled, not that the bridge process is currently running (a crashed or not-yet-started agent still reads `.enabled`). (C) CLI/extension ordering: XPCServer.activate runs before apply(settings) (shield/Filter/FilterDataProvider.swift:46, 62-67); if apply fails, the extension's XPC still answers hello (shield/Filter/XPCServer.swift:80-92 \u2192 ShieldService.handle hello \u2192 Wire.hello), and the bridge relays it (shield/Sources/farfield-shield-bridge/main.swift:53-70 falls back to an error ack only when the extension does not answer at all), so `farfield doctor`/`status` can report WatchShield with caps (src/app.rs:188-192, src/doctor.rs:59-66) although the filter settings were never applied. The CLI's other liveness paths are sound and consistent with F-ACT-7 (SPEC.md:379): bridge error ack when the extension is down (main.swift:55), helper_problem surfaced in status/rules (src/cli.rs:276-279, 460-464), silence/airlock bail without the helper cap (src/app.rs:345-367), rules.toml written only after helper acks (src/app.rs:375-387), release --all handling a gone bridge (src/app.rs:407-429).",
+    "claimed_root_cause": "Liveness claims are derived from NEFilterManager preferences, SMAppService registration state, and an XPC hello answered from XPCServer.activate's state (set before apply(settings), shield/Filter/FilterDataProvider.swift:46) rather than from any observed enforcement state; no code path queries the provider's runtime/approval state.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/App/ShieldApp.swift",
+      "line": 86,
+      "scope": "ShieldModel.refresh",
+      "description": "State lines read only NEFilterManager preferences (isEnabled, providerConfiguration) and SMAppService agent.status; no runtime/provider/approval query exists anywhere in the app."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 46,
+      "scope": "startFilter",
+      "description": "XPCServer.shared.activate(service:) runs before apply(settings) (lines 62-67); an apply error is only logged (line 65) while the XPC endpoint stays active (shield/Filter/XPCServer.swift:80-92 answers whenever `active` is set)."
+     },
+     {
+      "kind": "sink",
+      "file": "shield/App/ShieldApp.swift",
+      "line": 90,
+      "scope": "ShieldModel.refresh / ShieldView",
+      "description": "`filterState = on ? \"On\" : ...` and `active = on && agent.status == .enabled` (line 98) \u2014 reported liveness from preferences/registration alone; src/doctor.rs:59-66 likewise reports helper.running/caps from a hello that can succeed despite apply failure."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/App/ShieldApp.swift",
+      "line": 89,
+      "description": "`let on = mgr.isEnabled && mgr.providerConfiguration != nil` \u2014 the only inputs to 'On'/'active'."
+     },
+     {
+      "file": "shield/App/ShieldApp.swift",
+      "line": 91,
+      "description": "bridgeState `.enabled` rendered as 'Running' (lines 91-97)."
+     },
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 62,
+      "description": "apply(settings) after activate; failure logged only (line 65), completionHandler(error)."
+     },
+     {
+      "file": "shield/Filter/XPCServer.swift",
+      "line": 80,
+      "description": "request/events answered from `current` (set by activate), not from filter-settings success."
+     },
+     {
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 55,
+      "description": "Error ack 'filter is not active' only when the extension does not answer within 3 s (line 64)."
+     },
+     {
+      "file": "SPEC.md",
+      "line": 808,
+      "description": "'Fail-safe: releasing all rules, or deactivating the extension in System Settings, restores normal networking.' \u2014 deactivation is an anticipated state the UI should reflect."
+     },
+     {
+      "file": "SPEC.md",
+      "line": 379,
+      "description": "F-ACT-7: 'nothing claims a service was silenced when it was not.'"
+     }
+    ],
+    "blockers": [
+     "The mapping from macOS runtime provider state (System Settings toggle, approval revocation, startFilter/apply failure, extension crash) to NEFilterManager.isEnabled/providerConfiguration and SMAppService.status is platform behavior that cannot be settled from source.",
+     "Observation requires a signed, notarised install with human NE approval (docs/shield.md:143-146 integration checklist states hosted CI cannot run this); this source-only run forbids execution and the promotion allowlist is empty."
+    ],
+    "validation_plan": {
+     "local": "None available: the app's state lines depend on NE/SMAppService runtime state no unit test can produce; no bounded local check within this run's policy.",
+     "deployment": "Owner observation on a test Mac with the signed Shield on: (1) turn the filter on, then deactivate the extension in System Settings, revoke its approval, and kill the extension in turn \u2014 after each, open the app and run `farfield doctor`/`farfield status`, recording whether any surface still reports enforcement; (2) crash/kill the bridge agent while the login item stays enabled and observe the app's bridge row and doctor output; (3) enumerate the NEFilterManager state APIs available on the installed macOS version to see whether a runtime-state query exists that refresh() could use instead of preferences."
+    }
+   }
+  }
+ ],
+ "hardening": [
+  "ShieldService.persist logs write failures but the request still acks ok (shield/Sources/ShieldCore/ShieldService.swift:111-119, 194-196): rules are enforced in memory but not persisted, so they vanish on extension restart; the CLI re-syncs from rules.toml on the next connect (src/app.rs:181-185), so the gap self-heals, but surfacing persistence failure in the ack or doctor would close the F-ACT-8 visibility gap.",
+  "RuleSet.decode silently skips malformed entries (shield/Sources/ShieldCore/Rules.swift:143-159): a corrupted rules file under-enforces with no signal. The file is root-owned 0600 in a root-owned directory written only by the extension (ShieldService.swift:184-197), so the write boundary holds; a unified-log warning on skipped entries would aid diagnosis.",
+  "ShieldApp.launch() blocks refresh while an activation request awaits System Settings approval (shield/App/ShieldApp.swift:105-114, 229-233), leaving a transient stale 'Checking\u2026' with buttons disabled; refreshing before awaiting (or bounding the wait) would keep the state line honest during pending approval.",
+  "SPEC.md:806's own fallback ('fall back to new flows only and state it in doctor') is not reflected in doctor/LIMITATIONS (src/report.rs:15-22) or docs/shield.md; disclosing the peek-window cut-latency tradeoff and the socket-only (non-socket) coverage would align user-facing docs with the implementation. The underlying gaps are candidates shield-f3-peek-window-1mib and shield-nonsocket-traffic-unfiltered.",
+  "IdentityResolver's 300 s cache keeps a reparented child's stale ancestor list (shield/Filter/IdentityResolver.swift:27, 58-62), which over-restricts in the fail-safe direction after an airlocked parent exits; no action needed, recorded so the cache's direction is on file (the under-restricting direction is candidate shield-airlock-ppid-ancestry-escape)."
+ ],
+ "uncovered": []
+}

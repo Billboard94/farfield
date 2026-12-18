@@ -1,0 +1,133 @@
+{
+ "confirmed": [
+  {
+   "fp": "app.rs/release-all-rules-file-clear-vs-helper-outcome",
+   "sev": "low",
+   "title": "release --all clears and persists rules.toml even when the helper release fails, leaving permanent enforcement/source-of-truth divergence"
+  },
+  {
+   "fp": "cli.rs/fixture-mode-actions-write-real-state",
+   "sev": "low",
+   "title": "--fixture replay mode lets fixture-controlled service identities write the real trust.toml and push machine-wide enforcement"
+  },
+  {
+   "fp": "collector-events-delegation-pid-recount",
+   "sev": "low",
+   "title": "Delegated-flow pid re-attribution re-counts cumulative bytes in the engine's per-socket deltas"
+  },
+  {
+   "fp": "doctor.rs/self-check-vacuous-pass-on-empty-nettop-sample",
+   "sev": "low",
+   "title": "doctor P1 self-check passes vacuously when the macOS nettop sample fails or returns nothing"
+  },
+  {
+   "fp": "engine/rules.rs/in_temp_location/apptranslocation-substring-bypass",
+   "sev": "low",
+   "title": "AppTranslocation substring exemption lets crafted temp/download paths evade D1"
+  },
+  {
+   "fp": "release.yml/iptoasn-unpinned-dataset",
+   "sev": "low",
+   "title": "Release ASN table is built from an unpinned, mutable third-party dataset with no integrity gate"
+  },
+  {
+   "fp": "src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity",
+   "sev": "low",
+   "title": "Crafted --fixture snapshots bypass the terminal-sanitize backstop via blocked[].service and ProcessRecord.identity, reaching raw control bytes in `farfield list --all` output"
+  }
+ ],
+ "nv": [
+  {
+   "fp": "collector-linux-blocked-service-id-unvalidated",
+   "title": "farfieldd blocked-attempt service ids bypass ServiceId validation and the snapshot sanitize backstop; raw ids reach the TUI detail view, `list --all` output (process-less rows), and the resolve error"
+  },
+  {
+   "fp": "collector-macos-signing-ident-unsanitized",
+   "title": "macOS code-signing identifiers bypass the snapshot cleaning backstop and reach the TUI detail view uncleaned"
+  },
+  {
+   "fp": "engine/ai.rs/by_service-slot/hashmap-order-nondeterminism",
+   "title": "AI catalogue slot resolution depends on HashMap iteration order"
+  },
+  {
+   "fp": "engine/ai.rs/classify/comm-fallback-forged-exe-name",
+   "title": "classify falls back to prctl-forgeable comm when exe is unreadable (Linux)"
+  },
+  {
+   "fp": "engine/ai.rs/spawned-pids/pid-reuse-without-start-binding",
+   "title": "Spawned-pid accounting has no start-time binding: PID reuse misattributes far-field traffic to inference sessions"
+  },
+  {
+   "fp": "engine/mod.rs/worst_identity/unsigned-member-not-downgraded",
+   "title": "worst_identity downgrades only Invalid: unsigned/ad-hoc members hide behind signed ones (D3/N3 suppressed)"
+  },
+  {
+   "fp": "farfieldd-ebpf-dropin-capability-bounding-set-replacement",
+   "title": "Opt-in eBPF drop-in replaces farfieldd's capability bounding set, silently dropping the caps cross-user attribution needs"
+  },
+  {
+   "fp": "farfieldd-requester-pid-namespace-identity",
+   "title": "Requester identity resolved from SO_PEERCRED pid via /proc without pid-namespace handling can evaluate the wrong process's rule chain"
+  },
+  {
+   "fp": "paths-farfieldd-socket-unscoped-demo-connect",
+   "title": "Demo/fixture sessions connect to and operate the real farfieldd: for_root does not scope the farfieldd socket and no synthetic-mode gate exists on the helper connect"
+  },
+  {
+   "fp": "release-scripts/notarytool-password-argv-exposure",
+   "title": "Notary app-specific password exposed in the process table during macOS release submission"
+  },
+  {
+   "fp": "shield-airlock-ppid-ancestry-escape",
+   "title": "Airlock's spawned scope misses descendants reparented to launchd (double-fork or launchd-launched), and the same ancestry gap bypasses the rule-change refusal gate"
+  },
+  {
+   "fp": "shield-bridge-approval-stale-maychange",
+   "title": "Console-user verdict is not re-checked after the approval prompt, so a loosening rule change can apply with a stale mayChange=true"
+  },
+  {
+   "fp": "shield-f3-peek-window-1mib",
+   "title": "F-ACT-3 mid-stream cut is throttled by a 1 MiB peek window that deviates from the SPEC's zero-peek design"
+  },
+  {
+   "fp": "shield-hostname-remote-skip-block-cut",
+   "title": "Flows whose remote endpoint is a hostname (or otherwise unparseable) skip block_dest matching, mid-stream cut, and event visibility \u2014 they get .allow() with no further callbacks"
+  },
+  {
+   "fp": "shield-nonsocket-traffic-unfiltered",
+   "title": "Non-socket traffic (e.g. ICMP tunnels from unprivileged ping) is outside the filter's verdicts: the app configures filterPackets = false, and evaluate fails open on any flow that is not an NEFilterSocketFlow"
+  },
+  {
+   "fp": "shield-reported-liveness-vs-enforcement",
+   "title": "Reported Shield liveness derives from configuration/registration/handshake signals that do not observe enforcement: the app shows 'Filter: On'/active from NEFilterManager preferences alone, the bridge row shows 'Running' from SMAppService .enabled, and the CLI hello can succeed even when filter settings failed to apply"
+  },
+  {
+   "fp": "shield-xpc-approved-assertion-clause-only-requirement",
+   "title": "Root extension's rule-change authority rests on bridge-asserted mayChange/approved, pinned only by a clause-only code-sign requirement"
+  },
+  {
+   "fp": "shield/flow-id-restart-collision",
+   "title": "Flow ids restart at 1 on extension restart and collide with lingering flows in the Rust event merger"
+  },
+  {
+   "fp": "shield/rules-no-cardinality-cap",
+   "title": "Shield RuleSet enforces no rule-count cap, unlike farfieldd's MAX_RULES/MAX_BLOCKED"
+  },
+  {
+   "fp": "shield/rules-persist-tmp-exposure",
+   "title": "Shield rules temp file is world-readable during persist and stale temp files are never cleaned"
+  },
+  {
+   "fp": "src/collector/nettop.rs:parse_sample-structural-trust-of-names",
+   "title": "nettop CSV structure is steerable by attacker-chosen process names (flow-row impersonation and mid-sample header injection)"
+  },
+  {
+   "fp": "src/enforce/linux.rs:sockdiag-skip-fail-open",
+   "title": "sock_diag dump failure silently degrades existing-connection enforcement while rule changes still ack as fully enforced"
+  },
+  {
+   "fp": "src/enforce/plan.rs:dest-match-cost-unbounded",
+   "title": "Unbounded dest-table matching cost per enforcement sync: quadratic in rule count, linear in every socket on the host"
+  }
+ ]
+}

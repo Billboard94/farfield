@@ -1,0 +1,154 @@
+{
+ "units": [
+  {
+   "coverage_id": "src%2Fhelper.rs%23Request%20wire%20protocol%20rule%20ops::src%2Fhelper.rs%23Request%3A%3Avalidate%20CIDR%2Fprefix%20rules::src%2Fhelper::ATTACK-CLASSES.md%23Business%20logic",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/helper.rs",
+    "src/daemon.rs",
+    "src/enforce/mod.rs",
+    "src/enforce/plan.rs",
+    "src/enforce/linux.rs",
+    "src/net.rs",
+    "src/model.rs",
+    "shield/Sources/ShieldCore/Protocol.swift"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-helper",
+     "reviewed_paths": [
+      "src/helper.rs",
+      "src/daemon.rs"
+     ],
+     "invariant": "Every request line farfieldd serves passes Request::validate before dispatch: version equality, ServiceId::parse for silence/release/airlock ids, until within (now, MAX_TIMESTAMP], prefix-0 refusal for block/unblock and zones near, near count <= 256.",
+     "method": "source",
+     "result": "Daemon::reply (src/daemon.rs:205-213) parses then validates every line before the op match; Request::validate (src/helper.rs:88-121) covers every rule-changing op. Cidr::from_str (src/net.rs:78-112) bounds prefix to <=32/<=128 and masks host bits, so '10.1.2.3/8' is stored as 10.0.0.0/8 and no host-bit ambiguity reaches the rule set; ServiceId::parse (src/model.rs:61-79) enforces the scheme allowlist, 1024-byte cap, control/bidi rejection, and absolute-path requirement. No unvalidated value reaches RuleSet::apply (src/enforce/mod.rs:49-95).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-helper",
+     "reviewed_paths": [
+      "src/helper.rs",
+      "src/enforce/plan.rs",
+      "src/enforce/linux.rs"
+     ],
+     "invariant": "The prefix-0 whole-address-space refusal cannot be used to gain authority beyond an already-authorized principal, and accepted CIDRs cannot silently mis-enforce in a loosening direction.",
+     "method": "source",
+     "result": "block/unblock accept any prefix >= 1; a farfield-group member can cover 0.0.0.0/0 with two prefix-1 ops, but that principal already holds machine-wide rule authority (src/daemon.rs:45-54), so no boundary is crossed. IPv4-mapped V6 ranges inside ::ffff:0.0.0.0/96 pass validate but plan::entry discards them (src/enforce/plan.rs:57-66) and the Domain::V4/96 barrier keeps mapped addresses out of V6 ranges (src/enforce/plan.rs:90-93), so such a block acks ok and enforces nothing rather than over-blocking. Zones feed dest_table (src/enforce/linux.rs:230); prefix-0 near is refused and mapped V6 near entries are discarded the same way. Recorded as hardening, not a candidate.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-helper",
+     "reviewed_paths": [
+      "src/daemon.rs",
+      "src/enforce/mod.rs",
+      "src/bin/farfieldd.rs"
+     ],
+     "invariant": "Watch-only farfieldd (no eBPF guard) refuses every rule op and cannot be driven into an enforcing state by wire input.",
+     "method": "source",
+     "result": "Daemon::change (src/daemon.rs:237-243) returns NO_GUARD for all non-Zones ops and acks Zones without storing them when no enforcer exists; pinned by src/daemon.rs:544-549. The rule set gains an enforcer only via with_enforcer at startup (src/daemon.rs:161-186), which requires the loaded eBPF guard (src/bin/farfieldd.rs:39-58). Zones are inert without an enforcer, so the watch-only ack has no enforcement effect.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-helper",
+     "reviewed_paths": [
+      "shield/Sources/ShieldCore/Protocol.swift",
+      "src/helper.rs"
+     ],
+     "invariant": "The Swift mirror enforces the same security rules as Request::validate, so no wire value is handled with a security-relevant divergence between the two platform helpers.",
+     "method": "source",
+     "result": "Protocol.swift:49-115 mirrors version equality, per-op unknown-field rejection, id parse via ServiceID(parsing:), until bounds (u > now, u <= maxTimestamp year 2200), prefix-0 refusal for block/unblock and zones near, and the 256 near cap. Remaining divergences are leniency-only (float v/until accepted via NSNumber, duplicate JSON keys last-wins, 4 MiB line cap vs farfieldd's 64 KiB) with no security-relevant divergent decoded value; safe rejection by either side prevents impact. Recorded as hardening.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fhelper.rs%23Request%2FAck%20line%20parsing::src%2Fhelper.rs%23version%2C%20deny_unknown_fields%2C%20timestamp%20and%20line%20bounds::src%2Fhelper::PROTOCOLS-RPC-AND-MESSAGING.md%23Union%2C%20enum%2C%20and%20default%20confusion",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/helper.rs",
+    "src/daemon.rs",
+    "src/enforce/mod.rs",
+    "src/collector/probe.rs",
+    "shield/Sources/ShieldCore/Protocol.swift",
+    "contrib/systemd/farfieldd.service",
+    "src/bin/farfieldd.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-helper",
+     "reviewed_paths": [
+      "src/daemon.rs",
+      "src/helper.rs"
+     ],
+     "invariant": "Line bounds hold in both directions and cannot be exceeded by an adversarial peer.",
+     "method": "source",
+     "result": "farfieldd reads each request with take(MAX_REQUEST=64 KiB), refuses an over-long line and hangs up (src/daemon.rs:350-358; pinned src/daemon.rs:708-713), with <=32 clients and a 300 s idle timeout (src/daemon.rs:31-34,347). The client reads replies with take(MAX_LINE=4 MiB, MAX_SNAPSHOT_LINE=64 MiB for snapshot) and marks the connection broken on an over-long or mid-exchange-failed reply (src/helper.rs:377-406; pinned src/helper.rs:626-648). The subscription reader shrinks its budget per partial line and ends the stream on an over-long line (src/helper.rs:254-266), with a bounded 65536-event channel and Lost accounting (src/helper.rs:247-283). farfieldd also caps its own snapshot reply at MAX_SNAPSHOT_LINE (src/daemon.rs:317-319).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-helper",
+     "reviewed_paths": [
+      "src/helper.rs",
+      "src/daemon.rs",
+      "shield/Sources/ShieldCore/Protocol.swift"
+     ],
+     "invariant": "PROTOCOL_VERSION is enforced on every request and on the hello reply.",
+     "method": "source",
+     "result": "farfieldd checks v == 1 in Request::validate before dispatch (src/helper.rs:89-91; pinned src/daemon.rs:702-706, src/helper.rs:533); Shield checks it in Protocol.swift:54-55; the client checks HelloReply.v at handshake (src/helper.rs:361-363). Ack/RulesReply/SnapshotReply versions are not checked client-side \u2014 hardening note only, since the helper is the enforcement authority and no principal is confused.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-helper",
+     "reviewed_paths": [
+      "src/helper.rs",
+      "shield/Sources/ShieldCore/Protocol.swift"
+     ],
+     "invariant": "deny_unknown_fields rejects unknown wire fields and ambiguous duplicate keys, so no field confusion can change an op's decoded semantics.",
+     "method": "source",
+     "result": "With serde 1.0.230 (Cargo.lock), struct variants of the internally-tagged Op reject unknown keys (no __other arm under deny_unknown_fields; serde_derive src/de/struct_.rs:279-296) \u2014 pinned by src/helper.rs:534 through the Request flatten. A duplicate 'op' tag errors duplicate_field (serde src/private/de.rs TaggedContentVisitor::visit_map) and duplicate variant fields error duplicate_field (serde_derive struct_.rs field arms). Unit variants are the exception: InternallyTaggedUnitVisitor (serde src/private/de.rs:2956-3000) ignores every map entry, so unknown fields on hello/snapshot/subscribe/rules/release_all are silently accepted by farfieldd while the Swift mirror rejects them (Protocol.swift:79-83). No handler consumes those fields and farfieldd is the sole consumer, so no decoded op semantics diverge \u2014 hardening note.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-helper",
+     "reviewed_paths": [
+      "src/helper.rs",
+      "src/enforce/mod.rs",
+      "contrib/systemd/farfieldd.service",
+      "src/bin/farfieldd.rs",
+      "src/collector/probe.rs"
+     ],
+     "invariant": "Timestamps are bounded on the wire and cannot be planted as permanent silences by a lower-trust principal.",
+     "method": "source",
+     "result": "Wire: until must lie in (now, MAX_TIMESTAMP=year 2200] (src/helper.rs:27,95-98) using the daemon's fresh clock per request (src/daemon.rs:210-212); probe::now_ms cannot panic (unwrap_or(0), src/collector/probe.rs:158-160). Storage: RuleSet::decode drops until <= now and foreign-boot until_restart silences but does not cap until at MAX_TIMESTAMP (src/enforce/mod.rs:168-176); the rules file is root-only (/var/lib/farfield/rules.json; StateDirectoryMode=0700, User=root: contrib/systemd/farfieldd.service:21,30-31; src/bin/farfieldd.rs:33,57), so no lower-trust principal can exploit the missing cap \u2014 hardening note.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-helper",
+     "reviewed_paths": [
+      "src/helper.rs",
+      "src/daemon.rs"
+     ],
+     "invariant": "Reply correlation cannot be crossed: a late reply cannot be read as the answer to a different request, and subscribe events cannot interleave with rule-call replies.",
+     "method": "source",
+     "result": "Each call is synchronous one-request-one-reply; any mid-exchange failure sets broken and retires the connection (src/helper.rs:332-335,382-405; pinned src/helper.rs:626-648). farfieldd writes exactly one reply per request line (src/daemon.rs:350-364). Subscribe events flow only on a dedicated second connection whose stream is moved to a reader thread after the subscribe ack (src/helper.rs:236-251).",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  }
+ ],
+ "candidates": [],
+ "hardening": [
+  "src/helper.rs:29-70 \u2014 serde 1.0.230's InternallyTaggedUnitVisitor ignores every map entry, so Op's deny_unknown_fields does not apply to unit variants (hello, snapshot, subscribe, rules, release_all): farfieldd silently accepts unknown fields on those ops (e.g. {\"v\":1,\"op\":\"hello\",\"evil\":1}) while the Swift mirror rejects them (shield/Sources/ShieldCore/Protocol.swift:79-83, only([])). Harmless today \u2014 those ops consume no fields and farfieldd is the sole consumer \u2014 but a field later added to a unit op would be accepted on Linux and rejected on macOS. Consider rejecting unknown keys for unit variants to keep the mirrors equivalent.",
+  "src/helper.rs:104-116 \u2014 the prefix-0 refusal is an accident rail, not an authority boundary: an authenticated farfield-group member (who already holds machine-wide rule authority) can cover the whole address space with two prefix-1 block_dest ops, or declare it near via zones. IPv4-mapped ranges inside ::ffff:0.0.0.0/96 pass validate but are silently dropped by plan::entry (src/enforce/plan.rs:57-66), so such a block acks ok and enforces nothing. If the guard is meant as an invariant, refuse block sets whose union covers 0.0.0.0/0 and ::/0, or document it as advisory.",
+  "src/enforce/mod.rs:168-176 \u2014 RuleSet::decode drops until <= now and foreign-boot until_restart silences but does not cap until at MAX_TIMESTAMP, so a rules file with until beyond year 2200 loads and never expires, unlike the wire path (src/helper.rs:95-98). The file is root-only (/var/lib/farfield/rules.json; contrib/systemd/farfieldd.service:21,30-31), so no lower-trust principal can exploit it; capping at MAX_TIMESTAMP in decode would keep storage validation equal to wire validation.",
+  "src/helper.rs:361,409-435,455-465 \u2014 the client checks HelloReply.v but not Ack.v, RulesReply.v, or SnapshotReply.v; a helper misreporting its protocol version is accepted for those replies. The helper is the enforcement authority, so no principal is confused, but checking v on every reply would catch a mismatched helper at the first exchange.",
+  "Rust/Swift mirror divergences, all leniency-only with no security-relevant divergent value: request-line cap 64 KiB farfieldd (src/daemon.rs:30) vs 4 MiB Shield (Protocol.swift:16); {\"v\":1.0} and {\"until\":1.0} accepted by Swift's NSNumber path (Protocol.swift:54,88) but rejected by serde_json; duplicate JSON keys \u2014 JSONSerialization keeps the last, serde_json errors duplicate_field. The architecture doc also cites shield/Filter/Protocol.swift while the mirror lives at shield/Sources/ShieldCore/Protocol.swift.",
+  "src/daemon.rs:210-212 \u2014 until <= now is checked against the daemon's clock: a client with a slow clock has legitimate timed silences refused (fail-closed), a fast clock extends them up to MAX_TIMESTAMP (year 2200). Self-inflicted and limited to an already-authorized principal; no action required beyond awareness."
+ ],
+ "uncovered": []
+}

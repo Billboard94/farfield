@@ -1,0 +1,212 @@
+{
+  "agent_id": "hunter-collectors3",
+  "candidates": [
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "collector-linux-blocked-service-id-unvalidated",
+        "title": "farfieldd blocked-attempt service ids reach the CLI terminal unvalidated and unsanitized",
+        "description": "On Linux, when the user has at least one blocked destination, any local process whose executable path contains control/bidi/invisible bytes (Linux filenames allow any byte except NUL and '/') that is refused by the eBPF guard gets an AttemptRecord attributed to a ServiceId built from raw /proc facts: grouping::group cleans only display_name, exe_id keeps the raw path, and nothing on the producer side (LinuxEnforcer::attempts -> plan::service_of) or the consumer side (Snapshot::is_clean/sanitize omit blocked[].service) validates it — unlike the sibling macOS event path, which drops attempts whose service fails ServiceId::parse (events.rs:135,162), and Request::validate, which parses ids on every rule request (helper.rs:94,102). The tainted id becomes a service row (engine/mod.rs:466-499, display_name = id.value()) and is printed raw by `farfield list` (cli.rs:355) and `farfield status` (cli.rs:330, whose reason text embeds the name), and rendered by the TUI (view.rs:573,723,736). A process running from a session scope is grouped by executable path (normalize_cgroup returns (None,None) for session scopes), so an attacker needs only a blocked destination and a crafted exe name; the attempt also sets last_far_activity, so the row lingers, and for a /tmp exe rule D1 (engine/rules.rs:51-54) lifts it to Danger, which passes `farfield list`'s default filter. Effect: terminal escape injection (VT100 sequences; potential OSC 52 clipboard manipulation, display spoofing/hiding) in a security monitor whose core promise is trustworthy attribution; the project's own clean_name/printable/sanitize controls and the snapshot.rs:164-166 doc ('no string from the outside world carries control, bidi or invisible characters') prove the risk class. The gap is producer-agnostic: any snapshot source shipping blocked[].service hits it, though the Linux farfieldd path is the one established in source (the macOS collector ships blocked: Vec::new()).",
+        "claimed_root_cause": "The service-id validity rule (ServiceId::parse, model.rs:61-79, rejecting control/invisible/bidi characters) is applied on the request path (helper.rs:94,102) and the macOS event path (events.rs:135,162) but not on the Linux farfieldd blocked-attempt path, and the designated client backstop (Snapshot::is_clean/sanitize) omits blocked[].service from its field list.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/collector/ebpf.rs",
+            "line": 528,
+            "scope": "flow_program connect/sendmsg hook, deny path",
+            "description": "A process whose connect()/sendmsg() to a blocked destination is refused (EPERM) gets an AttemptRecord (rule slot 0, tgid, protocol, remote) written into the kernel attempts map; the record's tgid names the attacker's process."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/enforce/linux.rs",
+            "line": 152,
+            "scope": "LinuxEnforcer::attempts",
+            "description": "Each record is attributed to a service: the enforcer's known map, else read_proc(tgid) — root reads /proc/<pid>/exe and stat verbatim (:527-538) — then plan::service_of. No validation of the resulting id."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/enforce/plan.rs",
+            "line": 240,
+            "scope": "plan::service_of",
+            "description": "Builds a ProcessRecord from /proc facts (exe path, comm, cgroup) and returns grouping::group(&rec, false).id."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/engine/grouping.rs",
+            "line": 126,
+            "scope": "exe_id / group",
+            "description": "group() cleans only display_name (line 21); the ServiceId value keeps the raw exe path via ServiceId::new(\"path\", &e.to_string_lossy()). Linux filenames may contain any byte except NUL and '/', so the id can carry ESC/control bytes."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/daemon.rs",
+            "line": 311,
+            "scope": "Daemon::snapshot",
+            "description": "snapshot.blocked.extend(e.attempts()) ships the ids in SnapshotReply over the helper socket unvalidated, while the request direction validates (helper.rs:94,102) and the macOS event path validates (events.rs:135,162)."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/snapshot.rs",
+            "line": 167,
+            "scope": "Snapshot::is_clean / sanitize (client backstop)",
+            "description": "The backstop that 'cleans text from other processes before it reaches the terminal' (app.rs:269-274) checks process fields, service_hint, hostnames, warnings and socket state text — but not blocked[].service; sanitize() likewise skips it."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/engine/mod.rs",
+            "line": 499,
+            "scope": "engine::evaluate service rows",
+            "description": "The blocked attempt's id becomes a service row (present.extend, line 472) whose display_name is id.value() — the raw string; attempts>0 sets last_far_activity so the row lingers."
+          },
+          {
+            "kind": "sink",
+            "file": "src/cli.rs",
+            "line": 355,
+            "scope": "farfield list / status output",
+            "description": "println! writes the service name (line 355) and, in status, the reason text embedding the name (line 330) raw to the terminal; format::truncate does not strip control chars."
+          },
+          {
+            "kind": "sink",
+            "file": "src/tui/view.rs",
+            "line": 736,
+            "scope": "TUI list rows / detail view",
+            "description": "display_name, reason text and the identity row are rendered via ratatui (view.rs:573,723,736); whether ratatui 0.29/crossterm 0.28 pass control characters through is a library/runtime fact, but the println! sinks do not depend on it."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/collector/events.rs",
+            "line": 162,
+            "description": "Sibling control: the macOS Shield event path drops Attempt events whose service fails ServiceId::parse (Flow events likewise at :135) — the control exists but only on the macOS side."
+          },
+          {
+            "file": "src/helper.rs",
+            "line": 94,
+            "description": "Request::validate enforces ServiceId::parse on silence/release/airlock — the request direction validates service ids; snapshot responses do not."
+          },
+          {
+            "file": "src/model.rs",
+            "line": 72,
+            "description": "ServiceId::parse rejects values containing is_unsafe characters (control, invisible or bidi) — the validity rule exists but is never applied to blocked[].service."
+          },
+          {
+            "file": "src/snapshot.rs",
+            "line": 167,
+            "description": "is_clean's field list (name, exe, bundle, bundle_name, bundle_id, launchd_label, unit, fingerprint, sandbox_app, models, model_files, service_hint, hostnames, warnings) omits blocked; sanitize (:186) omits it too."
+          },
+          {
+            "file": "src/engine/grouping.rs",
+            "line": 21,
+            "description": "group() applies clean_name to display_name only; ServiceId values pass through uncleaned."
+          },
+          {
+            "file": "src/enforce/linux.rs",
+            "line": 533,
+            "description": "read_proc takes /proc/<pid>/exe and stat comm verbatim (root reads any process); comm set via prctl may contain ESC, and exe paths may contain any byte except NUL and '/'."
+          }
+        ],
+        "blockers": [
+          "Source-first run: no fixture replay, harness, or daemon execution was permitted, so the decisive observation — raw control bytes printed by `farfield list`/`status` (or rendered by the TUI) for a blocked attempt — was not made.",
+          "Whether ratatui 0.29/crossterm 0.28 pass control characters through on the TUI path is library/runtime behavior not settled from source; the `farfield list`/`status` println! paths do not depend on it."
+        ],
+        "validation_plan": {
+          "local": "Owner-local, no target execution beyond the CLI itself: (1) unit assertion that Snapshot::is_clean returns false for a snapshot whose only unsafe field is blocked[0].service and that sanitize() leaves it untouched (currently true — the gap); (2) replay a --fixture JSONL frame whose blocked[0].service is the JSON string \"path:/tmp/\\u001b[31mx\" (escaped form in the file) through `farfield list --fixture` and the TUI, and observe whether raw ESC bytes appear in stdout/terminal; (3) producer side on a Linux host with cgroup v2: farfieldd --ebpf with one block destination, run a binary whose path contains ESC bytes from a session scope, connect to the blocked CIDR, and observe the snapshot line and CLI rendering.",
+          "deployment": "None required for the CLI-side gap; the eBPF producer runs only on Linux >=5.7 with CAP_BPF — observe via the daemon's socket reply if the fixture check is insufficient."
+        }
+      }
+    },
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "collector-macos-signing-ident-unsanitized",
+        "title": "macOS code-signing identifiers bypass the snapshot cleaning backstop and reach the TUI detail view",
+        "description": "On macOS, the running code's signing identifier (csops CS_OPS_IDENTITY, libproc.rs:336-350) and the file's static signing identifier (codesign.rs:61-100, Security.framework kSecCodeInfoIdentifier) enter CodeIdentity with only trim() and a <=255-byte length cap — no charset filter, unlike the sibling cs_team identifier, which is filtered to ASCII alphanumeric (libproc.rs:359), and bundle identifiers, which pass through clean_name (codesign.rs:167). For team-signed code outside a bundle, signed_id uses bundle_id.unwrap_or(ident) (grouping.rs:116-122), so the raw identifier becomes the service id 'mac:<ident>'; CodeIdentity::describe() (model.rs:132-148) embeds the identifier verbatim for every identity variant, including ad-hoc. Snapshot::is_clean/sanitize (snapshot.rs:167-221) do not check ProcessRecord.identity, so control/bidi bytes survive to the engine, and the TUI detail view renders s.id.as_str() (view.rs:736) and identity.describe() (view.rs:739) raw. An attacker who controls a signing identifier (ad-hoc `codesign -s - --identifier <ESC...>` or Developer ID with control bytes) can inject terminal escape sequences into a user's farfield session. status.json/history are JSON-escaped (safe in-file), but the tainted id persists in state and in any replay.",
+        "claimed_root_cause": "Signing identifiers are the only process-identity string that no producer-side cleaning touches (cs_blob/static_identity) and that the designated client backstop (Snapshot::is_clean/sanitize) does not cover; sibling fields (team, bundle ids, names, fingerprints) are cleaned or filtered, so the ident flows uncleaned into ServiceId ('mac:<ident>') and CodeIdentity::describe() and is rendered raw in the TUI detail view.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/collector/macos/libproc.rs",
+            "line": 338,
+            "scope": "cs_blob (CS_OPS_IDENTITY / CS_OPS_TEAMID)",
+            "description": "cs_blob returns the signing-identity blob with only trim() and a <=255 length cap; no character filter (cs_team adds an alphanumeric filter at :359, ident does not)."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/collector/macos/mod.rs",
+            "line": 158,
+            "scope": "MacCollector::identity",
+            "description": "identity() puts cs_identity into CodeIdentity::Signed{ident}/AdHoc{ident} (and falls back to the file's static identity via codesign.rs:61 when the kernel has nothing to say, e.g. other users' processes or signature-less code)."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/engine/grouping.rs",
+            "line": 116,
+            "scope": "signed_id",
+            "description": "signed_id uses bundle_id.unwrap_or(ident): for team-signed code outside a bundle, the raw ident becomes ServiceId 'mac:<ident>'."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/snapshot.rs",
+            "line": 167,
+            "scope": "Snapshot::is_clean / sanitize (client backstop)",
+            "description": "is_clean/sanitize cover name, exe, bundle fields, fingerprint, models and service_hint — but not identity; the raw ident survives to the engine."
+          },
+          {
+            "kind": "sink",
+            "file": "src/tui/view.rs",
+            "line": 736,
+            "scope": "TUI detail view",
+            "description": "The detail view renders s.id.as_str() in the 'identity' row, and at :739 renders identity.describe(), which embeds the ident verbatim (model.rs:138-141)."
+          },
+          {
+            "kind": "sink",
+            "file": "src/model.rs",
+            "line": 138,
+            "scope": "CodeIdentity::describe",
+            "description": "describe() embeds the ident in 'signed ... {ident}' and 'ad-hoc signed ... {ident}' strings that the TUI renders."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/collector/macos/libproc.rs",
+            "line": 359,
+            "description": "cs_team filters to ASCII alphanumeric — the sibling control the ident lacks."
+          },
+          {
+            "file": "src/collector/macos/codesign.rs",
+            "line": 167,
+            "description": "Bundle identifiers are clean_name'd in validated_bundle — the sibling control the ident lacks."
+          },
+          {
+            "file": "src/model.rs",
+            "line": 138,
+            "description": "describe() embeds ident in the rendered identity strings for every variant."
+          },
+          {
+            "file": "src/snapshot.rs",
+            "line": 174,
+            "description": "is_clean's optional-field list includes fingerprint but not identity."
+          }
+        ],
+        "blockers": [
+          "Source-first run: no signing experiment or TUI observation was permitted.",
+          "Platform fact not settled from source: whether codesign and the kernel preserve control characters in the signing identifier (codesign --identifier acceptance, csops CS_OPS_IDENTITY output) — decisive for whether an attacker-chosen ident can actually carry ESC bytes.",
+          "Whether ratatui 0.29/crossterm 0.28 pass control characters through on the TUI path is library/runtime behavior not settled from source."
+        ],
+        "validation_plan": {
+          "local": "Owner-local on macOS: (1) ad-hoc sign a small test binary with a control-byte identifier (codesign -s - --identifier with an ESC byte) and check what libproc::cs_identity returns (the existing libproc.rs test harness covers cs_identity); (2) run farfield at Full depth and open the service detail view for that process — observe whether the 'identity' row / fingerprint-describe line shows raw escapes; (3) unit assertion: a Snapshot whose only unsafe field is processes[0].identity should make is_clean() false (currently true — the gap).",
+          "deployment": "None beyond a normal macOS host with the unprivileged CLI; no Shield/approval facts required for the local-collector path."
+        }
+      }
+    }
+  ],
+  "hardening": [
+    "src/enforce/linux.rs:510-514 (write_map): stale keys are dropped from `have` even when map.remove fails; a failed removal would leave a released owner entry enforced indefinitely (fail-closed direction). Keep the key on failure so the next sync retries. Practically unreachable: removal on a self-owned root map by root does not fail except ENOENT.",
+    "src/collector/macos/libproc.rs:197-207 (kinfo_layout_ok): the self-check validates pid/p_starttime/p_ruid/p_ppid offsets but not p_comm(243) or tvusec(8); a layout drift on a future macOS would misreport names from the sysctl fallback (display only). Include the name in the comparison.",
+    "src/tui/view.rs:739: `&f[..16]` slices the fingerprint at byte 16; a fingerprint whose byte 16 is not a UTF-8 char boundary panics. Current fingerprint sources are ASCII-only (alphanumeric team ids, hex cdhash), but snapshots deserialize from wire/fixture without that guarantee; use chars().take(16).",
+    "src/collector/macos/libproc.rs:232-245 (timebase_to_ns): the u128->u64 truncation could wrap for absurd CPU times; unreachable in practice, saturating cast if hardened."
+  ],
+  "uncovered": []
+}

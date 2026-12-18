@@ -1,0 +1,1 @@
+## Application-state and device-lifecycle attack classes (subagent_type: `general`)

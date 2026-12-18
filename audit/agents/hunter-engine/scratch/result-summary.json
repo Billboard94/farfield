@@ -1,0 +1,400 @@
+{
+  "agent_id": "hunter-engine",
+  "candidates": [
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "engine/rules.rs/in_temp_location/apptranslocation-substring-bypass",
+        "title": "AppTranslocation substring exemption lets crafted temp/download paths evade D1",
+        "description": "in_temp_location (src/engine/rules.rs:14-21) returns false for any executable path containing the substring '/AppTranslocation/' before it checks the TEMP prefixes (/tmp/, /private/tmp/, /var/tmp/, /private/var/tmp/, /dev/shm/, /run/shm/) and ~/Downloads (lines 19-20). The exclusion is meant for genuine Gatekeeper AppTranslocation paths (SPEC.md:316), which live under /private/var/folders/.../AppTranslocation/<uuid>/d/... and never match a TEMP prefix; as written it instead exempts any attacker-crafted path containing that substring: a directory component named exactly 'AppTranslocation' created inside /tmp or ~/Downloads (both writable by any process running as the user; /tmp, /dev/shm, /var/tmp are world-writable). A binary staged at /tmp/AppTranslocation/evil or ~/Downloads/AppTranslocation/evil and executed from there reaches the far field without the D1 DANGER reason ('{n} runs from {dir} and reached the far field'), and for a trusted service (N1 suppressed, rules.rs:83) without any reason at all; the level and exit_code seen by TUI, CLI JSON and script consumers (src/cli.rs:297-334, src/model.rs:176-182) are downgraded. in_temp_location is the sole location control (facts.temp_exe, src/engine/mod.rs:518; D1, src/engine/rules.rs:51-54). The existing test (src/engine/rules.rs:107-121) covers a genuine translocation path and near misses (/tmpfoo, Downloadsx) but no crafted paths.",
+        "claimed_root_cause": "The AppTranslocation exclusion is an unanchored substring check (src/engine/rules.rs:16) evaluated before the temp/download location checks, so any path containing '/AppTranslocation/' — not only genuine translocation paths under /private/var/folders — is exempt from D1.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/engine/mod.rs",
+            "line": 518,
+            "scope": "evaluate — facts.temp_exe",
+            "description": "Every service member's executable path (ProcessRecord.exe, src/snapshot.rs:74 — the attacker chooses where to place and run the binary) is tested by rules::in_temp_location."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/engine/rules.rs",
+            "line": 16,
+            "scope": "in_temp_location",
+            "description": "Any path containing the substring '/AppTranslocation/' returns false before the TEMP prefix check (line 19) and the ~/Downloads check (line 20), so a component named exactly 'AppTranslocation' inside /tmp, /private/tmp, /var/tmp, /dev/shm, /run/shm or ~/Downloads exempts the executable."
+          },
+          {
+            "kind": "sink",
+            "file": "src/engine/rules.rs",
+            "line": 51,
+            "scope": "evaluate_service — D1",
+            "description": "svc.facts.temp_exe stays None, so D1 is never pushed even when the service reaches the far field; the service loses its DANGER-level location reason, downgrading the reported level and exit_code for TUI, CLI JSON and script consumers (src/cli.rs:297-334, src/model.rs:176-182)."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/engine/rules.rs",
+            "line": 16,
+            "description": "Early return: `if s.contains(\"/AppTranslocation/\") { return false; }` precedes the TEMP prefix and Downloads checks (lines 19-20)."
+          },
+          {
+            "file": "src/engine/rules.rs",
+            "line": 19,
+            "description": "TEMP prefixes /tmp/, /private/tmp/, /var/tmp/, /private/var/tmp/, /dev/shm/, /run/shm/ — world-writable or user-writable staging locations."
+          },
+          {
+            "file": "src/engine/mod.rs",
+            "line": 518,
+            "description": "in_temp_location is the sole gate for facts.temp_exe; members include helper pids."
+          },
+          {
+            "file": "src/engine/rules.rs",
+            "line": 51,
+            "description": "D1 ('{n} runs from {dir} and reached the far field') is pushed only when facts.temp_exe is set and reaches_far."
+          },
+          {
+            "file": "SPEC.md",
+            "line": 316,
+            "description": "D1 definition: world-writable/temporary locations with the AppTranslocation exclusion intended for Gatekeeper-translocated apps; genuine translocation paths live under /private/var/folders and never match a TEMP prefix."
+          },
+          {
+            "file": "src/engine/rules.rs",
+            "line": 116,
+            "description": "temp_locations test pins a genuine translocation path and near misses (/tmpfoo/x, /Users/u/Downloadsx/y) but no crafted /tmp/AppTranslocation/x or ~/Downloads/AppTranslocation/x cases."
+          },
+          {
+            "file": "src/cli.rs",
+            "line": 334,
+            "description": "Status output ends with st.level.exit_code() (0/1/2) — scripted consumers gate on level/reasons."
+          }
+        ],
+        "blockers": [
+          "Source-only run: no target execution is permitted (promotion allowlist empty), so the D1 suppression was not observed; the exemption logic itself is fully source-determined (pure string checks, no platform dependency)."
+        ],
+        "validation_plan": {
+          "local": "Deterministic unit test (pure function, no platform dependency): call in_temp_location with '/tmp/AppTranslocation/x', '/private/var/tmp/AppTranslocation/x', '/dev/shm/AppTranslocation/x', '/run/shm/AppTranslocation/x' and '/Users/u/Downloads/AppTranslocation/x' and record the return value — expected false today (the defect), true after restricting the exemption to genuine translocation paths (e.g. only when the path is under /private/var/folders). Extend src/engine/rules.rs::temp_locations accordingly."
+        }
+      }
+    },
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "engine/mod.rs/worst_identity/unsigned-member-not-downgraded",
+        "title": "worst_identity downgrades only Invalid: unsigned/ad-hoc members hide behind signed ones (D3/N3 suppressed)",
+        "description": "The service identity is meant to be the least trustworthy identity among a service's non-helper member processes, so that 'one invalid or unsigned helper inside a signed bundle must not hide behind it' (src/engine/mod.rs:640-641). worst_identity (mod.rs:642-644) implements only the Invalid half: it returns Some(Invalid) when any member is Invalid and otherwise None, falling back to best = the first non-Unknown member in pid order (mod.rs:511-512; own is ordered by pid via the BTreeSet svc.pids). An Unsigned member (D3, src/engine/rules.rs:58-60) or an AdHoc member (N3, rules.rs:96-98) therefore never lowers svc.identity when a signed member precedes it in pid order — the normal case, since the main executable starts before its bundled helpers. For a trusted mixed-identity service (N1 suppressed, rules.rs:83; no D1/D2 location facts) the unsigned member's far-field traffic produces no reason at all. Linux is unaffected: identity is always Unknown there ('Linux has no code signatures; D3 is macOS-only', src/collector/linux.rs:635-636), so the gap is macOS-specific. works_for OS helpers are excluded from identity by design (mod.rs:359-361,510), so the affected members are non-works_for bundle/unit companions (e.g. embedded tools, XPC services without attribution).",
+        "claimed_root_cause": "worst_identity checks only CodeIdentity::Invalid (src/engine/mod.rs:643) and never downgrades Unsigned or AdHoc members, half-implementing the documented least-trustworthy-identity invariant; the fallback 'best' selects by pid order, not by trust order.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/engine/mod.rs",
+            "line": 508,
+            "scope": "evaluate — service members",
+            "description": "A service's member processes (companions sharing a bundle, launchd label, unit or exe path; src/engine/grouping.rs:28-92) each carry their own codesign-derived CodeIdentity (src/collector/macos/codesign.rs:62-99); own (mod.rs:510) excludes only works_for OS helpers."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/engine/mod.rs",
+            "line": 642,
+            "scope": "worst_identity",
+            "description": "worst_identity returns Some(Invalid) only when a member is Invalid and never returns Unsigned or AdHoc, contradicting its documented intent (mod.rs:640-641); otherwise identity falls back to best = the first non-Unknown member in pid order (mod.rs:511-512)."
+          },
+          {
+            "kind": "sink",
+            "file": "src/engine/rules.rs",
+            "line": 58,
+            "scope": "evaluate_service — D3/N3",
+            "description": "svc.identity stays the signed member's, so D3 ('{n} is an unsigned binary and reached the far field') is suppressed for the unsigned member and N3 for an ad-hoc member; for a trusted mixed service the unsigned member's far traffic yields no reason at all."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/engine/mod.rs",
+            "line": 643,
+            "description": "`members.iter().find(|p| p.identity == CodeIdentity::Invalid).map(|_| CodeIdentity::Invalid)` — only Invalid is ever returned."
+          },
+          {
+            "file": "src/engine/mod.rs",
+            "line": 640,
+            "description": "Doc comment: 'The least trustworthy identity among a service's processes: one invalid or unsigned helper inside a signed bundle must not hide behind it.'"
+          },
+          {
+            "file": "src/engine/mod.rs",
+            "line": 511,
+            "description": "best = first non-Unknown member in pid order; identity = worst_identity(own).unwrap_or(best.identity)."
+          },
+          {
+            "file": "src/engine/rules.rs",
+            "line": 59,
+            "description": "D3 fires only when svc.identity is Unsigned or Invalid."
+          },
+          {
+            "file": "src/engine/rules.rs",
+            "line": 96,
+            "description": "N3 fires only when svc.identity is AdHoc."
+          },
+          {
+            "file": "src/model.rs",
+            "line": 116,
+            "description": "CodeIdentity variants: Signed, AdHoc, Unsigned, Invalid, Unknown — no ordering is defined anywhere in the engine."
+          },
+          {
+            "file": "src/collector/linux.rs",
+            "line": 635,
+            "description": "'Linux has no code signatures; D3 is macOS-only' — identity always Unknown on Linux, so the gap is macOS-only."
+          }
+        ],
+        "blockers": [
+          "Reachability of a mixed-identity service (a signed member plus an unsigned/ad-hoc non-works_for member, with the signed member first in pid order) is a deployment fact about real app bundles; the suppression logic itself is source-determined.",
+          "No local harness was run (source-only audit), so the absence of D3/N3 was not observed."
+        ],
+        "validation_plan": {
+          "local": "World-harness unit test in the src/engine/tests.rs style: two ProcessRecords sharing one bundle GroupHint — pid 20 Signed {team, ident, platform:false} and pid 30 Unsigned — tick with a far socket on pid 30; assert svc.identity == Signed and rules lack D3 today (the defect). After the fix (worst_identity also downgrades Unsigned, and optionally AdHoc), expect D3.",
+          "deployment": "On a macOS host, locate a real app bundle containing a signed main executable plus an unsigned or ad-hoc bundled helper that runs as a separate process without works_for attribution, have the helper reach the far field, and observe farfield's displayed identity and D3 behaviour."
+        }
+      }
+    },
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "engine/ai.rs/by_service-slot/hashmap-order-nondeterminism",
+        "title": "AI catalogue slot resolution depends on HashMap iteration order",
+        "description": "The engine is documented as pure and table-testable (src/engine/mod.rs:1-5), and every other resolution in it is deterministic (BTreeMap/BTreeSet in pid order — mod.rs:488-491,508). The per-service catalogue slot in AiState::step, however, is filled by iterating inp.procs — a HashMap<Pid, &ProcessRecord> built at mod.rs:338 — and the first classified process of a service wins its slot (ai.rs:227-236; a None/generic slot is later overwritten by a catalogue match, but a Some(slot) is never replaced). When a service's processes match different catalogue entries (possible via bundle/unit composition or user catalogue extensions; shipped matches are exact exe/bundle/unit names), which entry is chosen depends on hash-seed order (varies across runs) and rehash order (varies within a run as the process set changes). The winning entry drives runtime grouping by entry name (ai.rs:240-254), rt.name/shared/hybrid/expect_remote/airlock (ai.rs:293-299) and the verdict path: a shared entry yields Verdict::Shared unconditionally (ai.rs:620-622), for which session_reason returns None (ai.rs:638) — D8/N4 suppressed; a mid-run entry flip re-keys runtimes (ai.rs:250-257) and can split a session's accounting below the per-session sending_bytes threshold, downgrading the verdict.",
+        "claimed_root_cause": "The by_service slot fill (src/engine/ai.rs:227-236) relies on HashMap iteration order over procs (src/engine/mod.rs:338) with no pid-order normalisation, so multi-entry services resolve their catalogue entry non-deterministically across runs and process-set churn.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/engine/mod.rs",
+            "line": 338,
+            "scope": "evaluate — procs map",
+            "description": "snap.processes is collected into HashMap<Pid, &ProcessRecord>; iteration order depends on the per-process hash seed and on rehashes as the process set changes, not on pid."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/engine/ai.rs",
+            "line": 227,
+            "scope": "AiState::step — by_service slot fill",
+            "description": "The first classified process of a service wins its catalogue slot (ai.rs:230-233); when two processes of one service match different catalogue entries, the chosen entry depends on that iteration order, unlike every sibling resolution in the engine (BTreeMap/BTreeSet pid order, mod.rs:488-491,508)."
+          },
+          {
+            "kind": "sink",
+            "file": "src/engine/ai.rs",
+            "line": 293,
+            "scope": "runtime properties / verdict",
+            "description": "The chosen entry sets rt.name/shared/hybrid/expect_remote/airlock and groups runtimes by entry name (ai.rs:240-254); a shared entry yields Verdict::Shared unconditionally (ai.rs:620-622), for which session_reason returns None (ai.rs:638) — D8/N4 suppressed; mid-run entry flips re-key runtimes and can split session accounting below the per-session sending_bytes threshold."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/engine/mod.rs",
+            "line": 338,
+            "description": "`let procs: HashMap<Pid, &ProcessRecord> = snap.processes.iter().map(|p| (p.pid, p)).collect();` — HashMap, order not stable across runs/rehashes."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 230,
+            "description": "Slot fill: `let slot = by_service.entry(svc.clone()).or_insert(None); if slot.is_none() { *slot = entry; }` — first classified process wins; catalogue matches overwrite a generic None slot but never another entry."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 243,
+            "description": "Runtime grouping keyed by (true, entry.name) for catalogue matches; services matching different entries form different runtimes."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 295,
+            "description": "rt.shared/hybrid/hybrid_label taken from the winning entry."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 620,
+            "description": "`if shared { return Verdict::Shared; }` — a shared entry suppresses all sending/chatter verdicts."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 638,
+            "description": "session_reason returns None for Silent and Shared verdicts — no D8/N4."
+          },
+          {
+            "file": "src/engine/mod.rs",
+            "line": 508,
+            "description": "Sibling control: member identity uses BTreeSet pid order — deterministic; the engine's determinism discipline is not applied to the AI slot."
+          }
+        ],
+        "blockers": [
+          "Whether any real service can host two processes matching different catalogue entries (bundle/unit composition or user catalogue extensions) is deployment/runtime behaviour.",
+          "The HashMap-order dependence is a language fact, but the security-relevant transitions (entry flip, session split, Shared suppression) were not observed; no local harness was run (source-only audit)."
+        ],
+        "validation_plan": {
+          "local": "World-harness test with a custom Catalogue where two entries match different exe names within one bundle/unit service: tick, record which entry wins the slot; repeat across several fresh process launches (new HashMap seeds) and across process-set churn to observe order dependence. After the fix (iterate procs in pid order, matching the mod.rs:508 convention), assert the outcome is stable."
+        }
+      }
+    },
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "engine/ai.rs/spawned-pids/pid-reuse-without-start-binding",
+        "title": "Spawned-pid accounting has no start-time binding: PID reuse misattributes far-field traffic to inference sessions",
+        "description": "Inference-session accounting attributes far-field traffic to processes spawned by the runtime or a caller. spawned_pids is a HashSet<Pid> with no start-time binding (src/engine/ai.rs:84), even though ProcessRecord.start exists precisely 'to tell PID reuse apart' (src/snapshot.rs:76-78) and the sibling usage map in the same file guards PID reuse by comparing start times (ai.rs:342, `u.start == p.start`). A process counts as spawned when its bare pid is already in spawned_pids (ai.rs:501) — true for any process reusing a recorded pid, regardless of start — and accounting then looks up pid_far by bare pid (ai.rs:507-513). After the original spawned child exits and its pid is reused (macOS wraps its pid space near 99999; Linux wraps pid_max under churn), the new holder's far bytes are added to the stale Spawned entry and to s.far_up/far_down/far_conns, and the displayed exe stays stale; if the reused pid is also in runtime scope, the same bytes are counted twice (ring-tick accounting ai.rs:391-401,483-491 plus the spawned loop). Inflated far_up crosses cfg.sending_bytes (default 65_536, src/config.rs:59) → Verdict::Sending → D8 DANGER against the runtime (ai.rs:639), or N4; the user may silence or airlock a wrongly accused runtime. Set growth is bounded: spawned_pids/s.spawned grow only with distinct pids churned during a session and sessions are capped at MAX_SESSIONS=1000 (ai.rs:16,436-438,578-580) — no resource finding.",
+        "claimed_root_cause": "PID-keyed spawned state (spawned_pids membership at src/engine/ai.rs:501 and pid_far lookups at ai.rs:507-513) is not bound to ProcessRecord.start, while the sibling usage accounting in the same file is (ai.rs:342); PID reuse during an active session therefore misattributes traffic and can double-count it.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/engine/ai.rs",
+            "line": 501,
+            "scope": "spawned membership check",
+            "description": "A process counts as spawned when its bare pid is already in s.spawned_pids (ai.rs:84, HashSet<Pid> with no start binding) or descends from spawn roots; the start guard on line 498 only excludes processes started before the session, so a reused pid with a new start passes and matches via spawned_pids.contains."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/engine/ai.rs",
+            "line": 507,
+            "scope": "spawned traffic accounting",
+            "description": "Session accounting looks up inp.pid_far by bare pid: after the original spawned process exits and its pid is reused, the new holder's far bytes are added to the stale Spawned entry and to s.far_up/far_down/far_conns; if the reused pid is also in runtime scope, the same bytes are counted twice (ring-tick accounting ai.rs:391-401,483-491 plus the spawned loop)."
+          },
+          {
+            "kind": "sink",
+            "file": "src/engine/ai.rs",
+            "line": 619,
+            "scope": "verdict / session_reason",
+            "description": "Inflated s.far_up crosses cfg.sending_bytes (default 65_536, src/config.rs:59) → Verdict::Sending → D8 DANGER '{n} sent {x} to the far field while inferring' (ai.rs:639) against the runtime, or N4; the user may silence or airlock a wrongly accused runtime."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/engine/ai.rs",
+            "line": 84,
+            "description": "`spawned_pids: HashSet<Pid>` — no start-time binding on the session's spawned set."
+          },
+          {
+            "file": "src/snapshot.rs",
+            "line": 76,
+            "description": "ProcessRecord.start: 'Process start time, used to tell PID reuse apart and to find processes spawned during an inference session.'"
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 501,
+            "description": "`let spawned = s.spawned_pids.contains(&p.pid) || (p.ppid != 0 && descends_from(...))` — bare-pid match fires for a reused pid regardless of start."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 508,
+            "description": "`if let Some(t) = inp.pid_far.get(&sp.pid)` — accounting by bare pid attributes the current holder's far bytes to the stale entry."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 342,
+            "description": "Sibling control: `self.usage.get(pid).filter(|u| u.start == p.start)` — the same file's CPU/GPU deltas do guard PID reuse via start time."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 391,
+            "description": "Ring-tick accounting over scope pids (ai.rs:483-491 adds ticks to s.far_up): a reused pid both in scope and in a spawned entry is counted twice."
+          },
+          {
+            "file": "src/config.rs",
+            "line": 59,
+            "description": "sending_bytes default 65_536 — the D8 Sending threshold inflated totals can cross."
+          }
+        ],
+        "blockers": [
+          "Whether a PID is actually reused during an active inference session is a runtime/platform fact (pid allocator wrap plus process churn; macOS wraps near 99999, Linux pid_max varies); the missing start binding is source-determined but the misattribution was not observed.",
+          "The engine-side effect is deterministically testable with the existing World harness, but no harness was run in this source-only audit."
+        ],
+        "validation_plan": {
+          "local": "World-harness test with a deterministic schedule (no pid-allocator dependency — the harness supplies the records): start an Ollama runtime session; add a spawned child pid P (ppid=50, start=t0); next sample P is gone and reappears with the same pid P, a new start time and a far socket (>64 KiB up); assert s.spawned[0] keeps the stale exe, s.far_up includes the reused pid's bytes and the verdict escalates. Also test the in-scope-reuse variant for double counting.",
+          "deployment": "Owner observation on a busy macOS/Linux host with an active AI runtime session and high process churn: compare farfield's AI session far-field byte counts against the runtime's actual traffic over time; pid reuse within a session is expected to occur naturally on busy machines."
+        }
+      }
+    },
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "engine/ai.rs/classify/comm-fallback-forged-exe-name",
+        "title": "classify falls back to prctl-forgeable comm when exe is unreadable (Linux)",
+        "description": "classify derives the catalogue-match name from the executable's file name, falling back to p.name when exe is absent (src/engine/ai.rs:201). On Linux, p.name is the task comm from /proc/pid/stat (src/collector/linux.rs:629, src/collector/linux_parse.rs:91-101), which the process itself can set via prctl(PR_SET_NAME) (≤15 bytes), and exe is None whenever readlink('/proc/<pid>/exe') fails (linux.rs:329-336) — which an unprivileged farfield hits for processes that set PR_SET_DUMPABLE=0 or run under a different uid — and for exited-owner stub records (linux.rs:656-665: exe None, name = flow comm, start = flow open time). An unprivileged attacker can therefore name its process 'ollama' and be classified into the shipped Ollama entry (data/ai_runtimes.toml:22-28 — exe-name-only match, no require_model), joining that runtime's grouping (ai.rs:240-247); the process's far-field bytes then enter the runtime's tick and active-session accounting (ai.rs:389-401,483-491,507-513), inflating far_up/far_down and producing false D8/N4 against the runtime (or a fake runtime row where none runs), misleading the user toward silencing or airlocking the wrongly accused runtime. Unprivileged farfield is a deployment mode (architecture §3; farfieldd installed-but-not-enabled). The vector is Linux-specific: prctl(PR_SET_NAME) is the Linux comm mechanism; macOS names come from nettop/libproc and are not prctl-forgeable, and own-process exes are readable there. The decisive facts (kernel behaviour for dumpable=0 exe reads by an unprivileged same-uid reader; comm as reported by /proc and eBPF flow records) are platform facts needing Linux observation.",
+        "claimed_root_cause": "classify's exe_name fallback to p.name (src/engine/ai.rs:201) treats an attacker-settable Linux comm as classification identity whenever ProcessRecord.exe is None (unreadable /proc/<pid>/exe or exited-owner stubs), with no validation of the name field.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/collector/linux.rs",
+            "line": 329,
+            "scope": "LinuxCollector::known — exe readlink",
+            "description": "readlink('/proc/<pid>/exe') failure yields exe None (linux.rs:329-336): an unprivileged farfield cannot read the exe of a process that set PR_SET_DUMPABLE=0 or runs under a different uid, and exited-owner stub records carry exe None with name = flow comm (linux.rs:656-665); comm is settable by the process itself via prctl(PR_SET_NAME), ≤15 bytes (src/collector/linux_parse.rs:91-101)."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/engine/ai.rs",
+            "line": 201,
+            "scope": "classify — exe_name fallback",
+            "description": "classify falls back to p.name when exe is absent; an unprivileged process naming itself 'ollama' matches the shipped Ollama entry (data/ai_runtimes.toml:22-28, exe-name-only match, no require_model) and joins that runtime's grouping (ai.rs:240-247)."
+          },
+          {
+            "kind": "sink",
+            "file": "src/engine/ai.rs",
+            "line": 393,
+            "scope": "runtime tick / session accounting",
+            "description": "The attacker process's pid_far bytes enter the runtime's tick (ai.rs:389-401) and active-session accounting (ai.rs:483-491,507-513), inflating far_up/far_down → Verdict::Sending/Chatter → false D8/N4 against the runtime, or a fake runtime row where none runs."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/collector/linux.rs",
+            "line": 334,
+            "description": "`Err(_) => (None, false)` — readlink failure on /proc/<pid>/exe leaves exe None."
+          },
+          {
+            "file": "src/collector/linux.rs",
+            "line": 629,
+            "description": "ProcessRecord.name = st.comm (task comm from /proc/pid/stat)."
+          },
+          {
+            "file": "src/collector/linux_parse.rs",
+            "line": 93,
+            "description": "parse_stat extracts comm from /proc/pid/stat — the value prctl(PR_SET_NAME) sets (≤15 bytes)."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 201,
+            "description": "classify: `p.exe.as_deref().and_then(|e| e.file_name())...unwrap_or(&p.name)` — name fallback when exe is None."
+          },
+          {
+            "file": "data/ai_runtimes.toml",
+            "line": 24,
+            "description": "Ollama entry matches exe names exactly ('ollama', 'ollama-runner', 'Ollama') with no require_model — name-only classification."
+          },
+          {
+            "file": "src/collector/linux.rs",
+            "line": 659,
+            "description": "ShortOwner stub records: name = flow comm, exe None, start = flow open time — exited-owner processes keep attacker-settable names."
+          },
+          {
+            "file": "src/engine/ai.rs",
+            "line": 393,
+            "description": "pid_far bytes of scope pids (including the stub/attacker service) enter the runtime tick and session accounting."
+          }
+        ],
+        "blockers": [
+          "Two platform facts are not settleable from source: (1) readlink('/proc/<pid>/exe') fails for an unprivileged same-uid farfield when the target process has set PR_SET_DUMPABLE=0 (or runs under a different uid); (2) prctl(PR_SET_NAME) comm is what /proc/pid/stat and the eBPF flow records report. Both need Linux owner observation or a bounded Linux harness.",
+          "The engine-side attribution (fixture process with exe=None, name='ollama' plus a far socket during an active session) is testable without Linux, but no harness was run in this source-only audit."
+        ],
+        "validation_plan": {
+          "local": "Engine-side deterministic check (no Linux needed): unit test or --fixture snapshot with a process record {name:'ollama', exe:None, identity:Unknown, group with no bundle/unit} plus a far socket for that pid during an active Ollama session; assert the bytes are attributed to the runtime's session accounting (verdict inflation) — confirms today that the engine trusts the name field.",
+          "deployment": "Linux owner observation or bounded VM harness: run an unprivileged farfield; spawn a test process that calls prctl(PR_SET_DUMPABLE,0) and prctl(PR_SET_NAME,'ollama') and opens a far connection; observe whether /proc/<pid>/exe reads fail for farfield, whether the AI row shows 'Ollama', and whether the traffic lands in that runtime's session accounting."
+        }
+      }
+    }
+  ],
+  "hardening": [
+    "Caller-scope expansion (src/engine/ai.rs:361-372,496,507-513): any local process can become a 'caller' by connecting to a runtime's loopback API port, and callers' descendants' far traffic is added to session verdict accounting — documented intent ('started during the session by the runtime or a caller'), but it lets any local process inflate a runtime's session bytes (false D8/N4 → the user may silence/airlock the wrongly accused runtime). Consider excluding caller-descendant bytes from the verdict or capping them.",
+    "Catalogue name trust (src/engine/ai.rs:200-213, data/ai_runtimes.toml): matching is exact and case-sensitive against attacker-chosen binary names; a process naming its binary 'Safari'/'chrome' and mapping a model file gets a shared verdict ('can't tell') that suppresses D8/N4 for its own traffic (N1 still fires). Inherent to name-based detection; consider requiring signature/team agreement for shared entries.",
+    "Doc inconsistency (src/engine/mod.rs:359-361 vs 640-641): §6.5 excludes works_for helpers from service identity ('the service's identity stays the app's own'), while worst_identity's doc says an invalid/unsigned helper must not hide — the two comments describe opposite policies for helpers; D2 covers replaced helpers. Clarify one.",
+    "svc.fingerprint is taken from the first member with a fingerprint in pid order, independent of worst_identity's identity choice (src/engine/mod.rs:515); trust binding can compare against a fingerprint from a different member than the displayed identity. Minor and fail-closed in direction (mismatch → Suspended/D4).",
+    "spawned_pids/s.spawned growth is bounded by distinct pids churned during a session and MAX_SESSIONS=1000 (src/engine/ai.rs:16,436-438,578-580) — no resource-exhaustion finding in this unit."
+  ],
+  "uncovered": []
+}

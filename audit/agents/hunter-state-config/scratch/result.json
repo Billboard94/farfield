@@ -1,0 +1,179 @@
+{
+ "units": [
+  {
+   "coverage_id": "src%2Fstatefile.rs%23status.json%20read%2Fremove::src%2Fstatefile.rs%23symlink%20check%20then%20read%20and%20remove::src%2Fstatefile::ATTACK-CLASSES.md%23Resource%20and%20file%20handling",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/statefile.rs",
+    "src/paths.rs",
+    "src/cli.rs",
+    "src/tui/mod.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-state-config",
+     "reviewed_paths": [
+      "src/statefile.rs",
+      "src/paths.rs",
+      "src/tui/mod.rs",
+      "src/cli.rs"
+     ],
+     "invariant": "status.json read/remove must not follow or destroy files the running user does not own; symlink check before read; remove only when the file belongs to this instance",
+     "method": "source",
+     "result": "read() (src/statefile.rs:118-132) rejects symlinks via symlink_metadata (is_file), caps size at 32 MiB, requires uid==getuid; a check-then-use window remains between symlink_metadata and the link-following std::fs::read (:127). remove() (:108-116) deletes status.json even when read() returns None (garbage, version mismatch, foreign uid, symlink, oversized): the pid 'only if ours' guard runs only on the success path. Under default paths the runtime dir is user-private (XDG_RUNTIME_DIR 0700, macOS TMPDIR 0700, or freshly created state_dir/run via ensure_private_dir 0700 \u2014 src/paths.rs:88-99,102-108), so the only principal able to plant such a file is the same user \u2014 self-harm, not a boundary crossing; no cross-principal sink exists. Only the TUI writes/removes (src/tui/mod.rs:952-957,998-1000); CLI reads via read_fresh (src/cli.rs:228,257).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-state-config",
+     "reviewed_paths": [
+      "src/statefile.rs"
+     ],
+     "invariant": "read_fresh must not treat a stale file or reused PID as a live instance with security-relevant effect",
+     "method": "source",
+     "result": "read_fresh (src/statefile.rs:136-143) bounds freshness by (interval_ms*3).max(5_000) and liveness via kill(pid,0) counting EPERM as alive (:145-149); a PID reused by a foreign-user process keeps a recently written file 'fresh' for at most max_age \u2014 display-only staleness inside the user's own status file. Status.pid has no consumer beyond remove()'s own-pid comparison and this freshness check (grep: no st.pid use elsewhere); nothing kills, signals, or authorizes from status contents.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fconfig.rs%23config.toml%20validation::src%2Fconfig.rs%23validate%28%29%20numeric%20range%20checks::src%2Fconfig::ATTACK-CLASSES.md%23Business%20logic::config",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/config.rs",
+    "src/cli.rs",
+    "src/engine/mod.rs",
+    "src/engine/rules.rs",
+    "src/app.rs",
+    "src/net.rs",
+    "src/helper.rs",
+    "src/tui/mod.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-state-config",
+     "reviewed_paths": [
+      "src/config.rs",
+      "src/app.rs",
+      "src/bin/farfieldd.rs",
+      "src/helper.rs",
+      "src/daemon.rs"
+     ],
+     "invariant": "validate() bounds every numeric config field that reaches a sink, and no unvalidated field crosses a trust boundary",
+     "method": "source",
+     "result": "validate() (src/config.rs:131-152) bounds interval_ms 500..=10000, window_s 5..=3600, exfil_ratio/ai.cpu_cores/ai.download_ratio finite>0, ai.grace_s 1..=600, ai.merge_gap_s<=3600, ai.preroll_s<=60. Unbounded: linger_s, noise_floor_b, exfil_bytes, ai.sending_bytes, ai.download_bytes; no lower bounds on merge_gap_s/preroll_s; no cardinality caps on near_networks/expect_remote/ai.airlock. linger_s*1000 (src/cli.rs:233,272; src/tui/mod.rs:276,953) wraps u64 in release (no overflow-checks, Cargo.toml:54-58). Every unvalidated field is consumed only inside the user's own process: D5/N1 thresholds (src/engine/rules.rs:66-93), linger visibility (src/engine/mod.rs:267-274), O(n) expect_remote/airlock_for lookups, ZoneMap linear scan (src/net.rs:180-192). Config is loaded only from the user's config.toml (src/app.rs:168); farfieldd reads only /etc/farfield (src/bin/farfieldd.rs:30-37); the sole config crossing a boundary is the Zones op, capped at MAX_NEAR_NETWORKS=256 with prefix-0 refusal (src/helper.rs:73,109-115, enforced at src/daemon.rs:211). No cross-principal impact; gaps are hardening.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fpolicy.rs%23D6%20blocklist%20evaluation::src%2Fpolicy.rs%23blocklist%20lookup%20complexity::src%2Fpolicy::RESOURCE-EXHAUSTION-AND-AVAILABILITY.md%23Superlinear%20parsing%2C%20matching%2C%20or%20evaluation",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/policy.rs",
+    "src/engine/rules.rs",
+    "src/engine/mod.rs",
+    "src/app.rs",
+    "src/net.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-state-config",
+     "reviewed_paths": [
+      "src/policy.rs",
+      "src/engine/mod.rs",
+      "src/app.rs",
+      "src/net.rs",
+      "src/bin/farfieldd.rs"
+     ],
+     "invariant": "blocklist parsing/matching/evaluation must not be superlinear or unbounded in a way that reaches a shared service; work must be bounded and self-limiting",
+     "method": "source",
+     "result": "D6 blocklist is display-only: on_blocklist is a linear Vec<Cidr> scan per remote address per sample (src/policy.rs:113-115, src/engine/mod.rs:427-429); Cidr parse and contains are linear/O(1) with no regex or backtracking (src/net.rs:63-67,78-110); parse_blocklist is one pass per line (src/policy.rs:187-201). load_blocklists has no file-count/size/line caps and follows symlinks (src/policy.rs:145-166); Store::policy re-reads trust.toml, rules.toml and all blocklists every POLICY_RELOAD=2s with no mtime cache (src/app.rs:21,236-250). No enforcement component consumes the blocklist: farfieldd loads only the /etc/farfield catalogue (src/bin/farfieldd.rs:30-37); only blocked_dests from rules.toml cross to helpers via individually validated BlockDest ops (src/helper.rs:105-108). Cost is proportional to the user's own blocklist files inside the user's own process \u2014 self-limiting, no shared amplification, no superlinear primitive.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-state-config",
+     "reviewed_paths": [
+      "src/policy.rs"
+     ],
+     "invariant": "nested rule structs should reject unknown fields as strictly as their containers",
+     "method": "source",
+     "result": "TrustFile/RulesFile carry deny_unknown_fields (src/policy.rs:28,56) but TrustEntry (:15-27), SilenceRule (:34-47) and DestRule (:48-54) do not: a mistyped `until` key silently defaults to None (never-expiring silence) instead of erroring at load. Same-user footgun inside the user's own files; no cross-principal path (files are user-owned 0600 in 0700 config dir).",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Flabels%2Fasn.rs%23ASN%20table%20discovery::src%2Flabels%2Fasn.rs%23discover%20first-candidate%20fallback::src%2Flabels::ATTACK-CLASSES.md%23Business%20logic",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/labels/asn.rs",
+    "src/labels/mod.rs",
+    "xtask/src/main.rs",
+    "src/app.rs",
+    "src/engine/mod.rs",
+    "src/doctor.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-state-config",
+     "reviewed_paths": [
+      "src/labels/asn.rs",
+      "src/labels/mod.rs",
+      "src/engine/mod.rs",
+      "xtask/src/main.rs"
+     ],
+     "invariant": "discover's first-candidate fallback must not let a lower-trust principal substitute a corrupt or malicious ASN table with security-relevant effect",
+     "method": "source",
+     "result": "discover() takes the first is_file() candidate and, on load failure, returns an empty table plus an 'ASN table unusable' note without trying later candidates (src/labels/asn.rs:151-161) \u2014 a safe degradation because labels are display-only: the engine comment states 'no rule, block or zone ever depends on it' (src/engine/mod.rs:422-426) and org() feeds display grouping only (:421); doctor surfaces the note (src/doctor.rs:100). Candidates are FARFIELD_ASN (same-process principal), exe-relative and system prefixes (root-owned: deb/rpm install asn.bin 644 root-owned, Cargo.toml:75,92), and the user's own ~/.local/share (src/labels/asn.rs:133-149). from_bytes bounds allocations against file size and validates sortedness, org indices, and trailing bytes (src/labels/asn.rs:63-104) with a proptest (:393-397). Residual: load() has no size cap (:124-131) and Vec::with_capacity(n_org<=len/2) can preallocate ~12x the file size before parsing fails \u2014 same-user supply only. xtask is release-time and operator-controlled (xtask/src/main.rs:26-63); lookup is O(log n) partition_point (:163-176).",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fpaths.rs%23user%20config%2Ftrust%2Frules%20writes::src%2Fpaths.rs%23atomic%200600%20write%20and%200700%20dirs::src%2Fpaths::ATTACK-CLASSES.md%23Resource%20and%20file%20handling",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/paths.rs",
+    "src/statefile.rs",
+    "src/config.rs",
+    "src/policy.rs",
+    "src/app.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-state-config",
+     "reviewed_paths": [
+      "src/paths.rs",
+      "src/config.rs",
+      "src/policy.rs",
+      "src/statefile.rs"
+     ],
+     "invariant": "config/trust/rules/status writes must land atomically at 0600 in 0700 dirs without following attacker-planted intermediates",
+     "method": "source",
+     "result": "write_atomic (src/paths.rs:111-125) creates .{name}.{pid}.tmp with create+truncate+mode(0o600), writes, syncs, renames; rename replaces any existing symlink at the destination rather than following it, and the installed inode is the fresh 0600 tmp, so the final file is 0600 under default conditions. Gaps: no create_new/O_NOFOLLOW on the tmp (a same-user-planted tmp symlink inside the dir would be written through), predictable pid-based tmp name, no directory fsync after rename (crash durability), ensure_private_dir returns Ok for pre-existing dirs without verifying or repairing 0700 (src/paths.rs:102-108), mode applied only at creation. All write_atomic call sites target user-owned paths (src/config.rs:166, src/policy.rs:213, src/statefile.rs:104); under default permissions only the same user can plant intermediates \u2014 self-harm, no cross-principal sink. Cross-reference note for the peer paths-env-override unit: from_env filters XDG_* overrides to absolute paths but not FARFIELD_CONFIG_DIR/FARFIELD_STATE_DIR/FARFIELD_RUNTIME_DIR (src/paths.rs:27-30), so relative overrides resolve against CWD.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  }
+ ],
+ "candidates": [],
+ "hardening": [
+  "src/statefile.rs:108-116 remove() deletes <runtime_dir>/status.json even when read() returns None (unparseable, version mismatch, foreign uid, symlink, >32 MiB): the 'only if ours' pid guard applies only on the success path, and read() (:118-127) keeps a check-then-use window between symlink_metadata and the link-following fs::read. Both are exploitable only by a principal with write access to the runtime dir, which is user-private (0700) by default, i.e. same-user self-harm. Fix direction: unlink only when read() succeeded and pid matches, or lstat and verify uid==getuid before remove_file.",
+  "src/config.rs:131-152 validate() leaves linger_s, noise_floor_b, exfil_bytes, ai.sending_bytes, ai.download_bytes unbounded and merge_gap_s/preroll_s without lower bounds; linger_s*1000 at src/cli.rs:233,272 and src/tui/mod.rs:276,953 wraps in release (no overflow-checks). All are consumed only within the user's own process for display/thresholds, and the only boundary-crossing config (Zones) is capped at MAX_NEAR_NETWORKS=256 with prefix-0 refusal (src/helper.rs:73,109-115). Add range checks and cardinality caps for defense in depth.",
+  "src/policy.rs:145-166 load_blocklists() has no file-count/size/line caps and follows symlinks, and Store::policy re-reads trust+rules+all blocklists every POLICY_RELOAD=2s (src/app.rs:21,246) with no mtime cache; on_blocklist is a linear per-socket scan (src/engine/mod.rs:427). D6 is display-only and never reaches farfieldd or Shield, so the work is self-limiting. Cap total blocklist bytes/file count and cache reloads by mtime/size.",
+  "src/policy.rs:15-27,34-47,48-54 TrustEntry/SilenceRule/DestRule lack deny_unknown_fields while their containers have it (src/policy.rs:28,56): a mistyped `until` key silently becomes None (never-expiring silence). Add deny_unknown_fields to the nested structs.",
+  "src/labels/asn.rs:124-131 load() has no size cap and from_bytes' Vec::with_capacity(n_org<=len/2) (src/labels/asn.rs:73) can preallocate ~12x the file size before parsing fails; supply is same-user (FARFIELD_ASN, ~/.local/share) or root-owned system paths. Cap asn.bin size near the 8 MB target xtask already warns about (xtask/src/main.rs:60-62). discover()'s no-fallthrough on a corrupt first candidate degrades safely to no labels (display-only).",
+  "src/paths.rs:111-125 write_atomic() should use create_new(true) plus O_NOFOLLOW for the tmp file, fsync the directory after rename, and ensure_private_dir (:102-108) should verify or repair 0700 on pre-existing dirs rather than returning Ok for any existing directory. Also note the from_env asymmetry (XDG_* filtered to absolute, FARFIELD_* not, src/paths.rs:27-30) \u2014 flagged for the peer paths-env-override unit, not duplicated here."
+ ],
+ "uncovered": []
+}

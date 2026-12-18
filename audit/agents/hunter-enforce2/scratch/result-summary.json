@@ -1,0 +1,26 @@
+{
+  "agent_id": "hunter-enforce2",
+  "candidates": [],
+  "hardening": [
+    "src/enforce/linux.rs:252-255 — Inner::sync clears `lost` and stamps `last_rescan` even when guard-map writes failed, so a rescan triggered by lost proc-connector/inotify events can be deferred until the next 10s RESCAN instead of the next sync; the gap is bounded but the flag could be reset only when the writes succeeded.",
+    "src/enforce/linux.rs:510-514 and 399-407 — stale-key removal and the set_tgid zero path update `have`/`written` unconditionally while GuardMap::remove (src/collector/ebpf.rs:849-852,888-890) discards the kernel delete result. Currently unreachable (deleting an existing key from these map types cannot fail, and `Written` is a subset of the kernel map), but propagating the remove result would keep the documented invariant 'have is kept equal to what the map holds' robust if map types or kernels change.",
+    "src/enforce/linux.rs:244-247 — `written.any_blocked` is updated even when guard.config.set fails, unlike write_map which withholds `have` on set failure; unreachable today because config is a 1-entry ARRAY map whose update cannot fail, but aligning the accounting with write_map would remove the latent inconsistency.",
+    "src/collector/ebpf.rs:69,925-927 — owner maps are fixed at MAX_OWNERS=65,536 with no per-owner quota; on E2BIG, write_map/set_tgid fail, change rolls back and tick only logs, so new processes/sockets of a rule service go untagged (unblocked) until capacity frees. Holding >65k live processes or sockets of a rule service is high-cost and same-principal (the rule's own owner), and state self-heals on restart, so this is hardening rather than a candidate; a per-service tag budget or eviction would bound the degradation.",
+    "src/enforce/plan.rs:257-279 — Slots never prune: a farfield-group member churning rules grows the root daemon's memory by one bounded ServiceId per distinct rule service per lifetime (no MemoryMax in contrib/systemd/farfieldd.service; restart resets). Slot stability across the lifetime is intentional (attempt records name rules), so pruning would need a generation scheme; the growth is admin-driven and bounded, hence hardening."
+  ],
+  "uncovered": [
+    {
+      "surface": "contrib/systemd/farfieldd-ebpf.conf (opt-in eBPF drop-in)",
+      "boundary": "farfieldd's effective CapabilityBoundingSet and SystemCallFilter when eBPF mode is enabled",
+      "subsystem": "deployment/systemd",
+      "attack_class": "ATTACK-CLASSES.md#Business logic (default and fallback behavior)",
+      "starting_paths": [
+        "contrib/systemd/farfieldd-ebpf.conf",
+        "contrib/systemd/farfieldd.service",
+        "src/bin/farfieldd.rs",
+        "docs/farfieldd.md"
+      ],
+      "reason": "Found while reviewing daemon startup; routed here instead of duplicating the peer-owned supply-systemd-hardening unit. The drop-in sets bare `CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN` and `SystemCallFilter=bpf`, which under systemd list-drop-in semantics replace (not add to) the base unit's `CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH` and `SystemCallFilter=@system-service ...`. If replacement holds: (a) eBPF mode loses CAP_SYS_PTRACE/CAP_DAC_READ_SEARCH, so reading other users' /proc/<pid>/fd, fdinfo and /exe fails — those processes are neither attributed nor tagged, and silencing silently fails open for every user except root while the base unit's own comment states those caps are what reading other users' /proc needs; (b) a SystemCallFilter of only `bpf` would EPERM every other syscall, making the daemon fail to start at all. docs/farfieldd.md:91 says the drop-in grants CAP_BPF/CAP_NET_ADMIN but does not mention what it removes. This is platform semantics that cannot be settled from source (no execution permitted, systemd not present on this host); owner-observed check on a Linux host with the drop-in installed: `systemd-analyze cat-config systemd/system/farfieldd.service` to see the effective merged settings and `grep CapBnd /proc/$(pidof farfieldd)/status` to see the daemon's effective capabilities."
+    }
+  ]
+}
