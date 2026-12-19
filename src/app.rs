@@ -43,6 +43,9 @@ pub struct App {
     /// Why the helper refused us, when one listens but would not connect
     /// (the Shield's bridge with its filter off, a protocol mismatch).
     pub helper_problem: Option<String>,
+    /// Never connect to a helper (M13): `--demo` must not reach a real
+    /// farfieldd or Shield, not at load and not through a later reconnect.
+    offline: bool,
     pub self_pid: Pid,
     policy_loaded: Option<Instant>,
     airlock: AirlockDriver,
@@ -86,7 +89,7 @@ pub fn sync_rules(h: &mut helper::Client, file: &crate::policy::RulesFile, now: 
     let held = h.rules()?;
     let mut n = 0;
     for r in file.active_silence(now) {
-        let same = held.silenced.iter().any(|s| s.id == r.id && s.until == r.until && s.lan == r.lan);
+        let same = held.silenced.iter().any(|s| s.id == r.id && s.until == r.until && s.lan.is_none_or(|l| l == r.lan));
         if !same {
             h.silence(&r.id, r.until, r.lan, false)?;
             n += 1;
@@ -227,6 +230,7 @@ impl App {
             capture,
             helper,
             helper_problem,
+            offline: !connect_helper,
             self_pid: std::process::id(),
             policy_loaded: None,
             airlock: AirlockDriver::default(),
@@ -375,7 +379,7 @@ impl App {
         if self.helper.as_ref().is_some_and(|h| !h.usable()) {
             self.helper = None;
         }
-        if self.helper.is_none() {
+        if self.helper.is_none() && !self.offline {
             match helper::try_connect(&self.paths) {
                 Ok(h) => {
                     self.helper = Some(h);
@@ -543,7 +547,10 @@ impl App {
         // NEW-3: helper_for is the sole reconnect path. Using self.helper here
         // would wedge airlock driving after a helper restart: the broken client
         // is never reconnected, so every later op fails immediately.
+        // Runs every sample: back off after a failed reconnect instead of
+        // dialing (and handshaking with) the helper socket once a second.
         if self.helper_for(Cap::Airlock).is_err() {
+            self.airlock.retry_at = Some(Instant::now() + Duration::from_secs(5));
             return;
         }
         let Some(h) = self.helper.as_mut().filter(|h| h.can(&Cap::Airlock)) else { return };
@@ -660,6 +667,19 @@ mod tests {
         assert!(guard(&svc("mDNSResponder")).is_some());
         assert!(guard(&svc("Spotify")).is_none());
         assert!(guard(&svc("tailscaled")).unwrap().consequence.contains("VPN"));
+    }
+
+    #[test]
+    fn offline_app_never_reaches_a_helper() {
+        // M13: a demo loaded offline must not reconnect later either, through
+        // drive_airlock (every sample) or an action's helper_for.
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::load_offline(Paths::for_root(dir.path())).unwrap();
+        assert!(app.offline);
+        app.drive_airlock();
+        assert!(app.airlock.retry_at.is_some(), "a failed reconnect backs off");
+        assert!(app.helper_for(Cap::Silence).is_err());
+        assert!(app.helper.is_none());
     }
 
     #[test]
@@ -839,7 +859,7 @@ mod tests {
                     // The helper already holds one of the two silences.
                     Op::Rules => serde_json::to_string(&RulesReply {
                         v: 1,
-                        silenced: vec![crate::helper::SilencedRule { id: ServiceId::new("mac", "held"), until: None, lan: false }],
+                        silenced: vec![crate::helper::SilencedRule { id: ServiceId::new("mac", "held"), until: None, lan: Some(false) }],
                         blocked_dests: vec![],
                         airlocked: vec![],
                     })

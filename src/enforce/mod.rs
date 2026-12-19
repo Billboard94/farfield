@@ -188,7 +188,7 @@ impl RuleSet {
     pub fn reply(&self) -> RulesReply {
         RulesReply {
             v: PROTOCOL_VERSION,
-            silenced: self.silences.iter().map(|(id, s)| SilencedRule { id: id.clone(), until: s.until, lan: s.lan }).collect(),
+            silenced: self.silences.iter().map(|(id, s)| SilencedRule { id: id.clone(), until: s.until, lan: Some(s.lan) }).collect(),
             blocked_dests: self.blocked.iter().copied().collect(),
             airlocked: self.airlocked.iter().cloned().collect(),
         }
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(r.apply(&Op::UnblockDest { cidr: "198.51.100.0/24".parse().unwrap() }), Err("not blocked".into()));
         assert!(r.apply(&Op::Rules).is_err());
         let reply = r.reply();
-        assert_eq!(reply.silenced, vec![crate::helper::SilencedRule { id: a.clone(), until: Some(5000), lan: true }]);
+        assert_eq!(reply.silenced, vec![crate::helper::SilencedRule { id: a.clone(), until: Some(5000), lan: Some(true) }]);
         assert_eq!(reply.blocked_dests.len(), 1);
         assert_eq!(reply.airlocked, vec![id("path:/usr/bin/ollama")]);
 

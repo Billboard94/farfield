@@ -238,7 +238,15 @@ impl Inner {
         let cgroups: Vec<(u64, String)> = self.cgroups.iter().map(|(i, p)| (*i, p.clone())).collect();
         let (owners, _) = plan::plan_owners(rules, &mut self.slots, &procs, &cgroups, now);
         let table = plan::dest_table(rules.lan, &rules.near, &rules.blocked);
-        let (cookies, destroy) = if any { self.sockets(&owners.tgids, &table) } else { (BTreeMap::new(), Vec::new()) };
+        let (cookies, destroy) = if any {
+            self.sockets(&owners.tgids, &table)
+        } else {
+            // Nothing to enforce: forget the per-family fallback so a later
+            // dump failure cannot resurrect sockets from an older rule set.
+            self.last_family.clear();
+            self.diag_problem = None;
+            (BTreeMap::new(), Vec::new())
+        };
 
         // Destinations first, then owners: a new owner never meets an
         // empty trie.
@@ -370,8 +378,13 @@ impl Inner {
             }
         }
 
+        // A preserved entry only stands while its owner slot is still in use:
+        // a released rule's (or a reassigned slot's) old sockets must not be
+        // kept enforced from a stale map.
+        let live: std::collections::BTreeSet<u32> = tgids.values().copied().collect();
+        let keep = |(&c, &v): (&u64, &u32)| live.contains(&v).then_some((c, v));
         if self.diag.is_none() {
-            let preserved: BTreeMap<u64, u32> = self.last_family.values().flat_map(|m| m.iter().map(|(&c, &v)| (c, v))).collect();
+            let preserved: BTreeMap<u64, u32> = self.last_family.values().flat_map(|m| m.iter().filter_map(keep)).collect();
             self.diag_problem = Some("sock_diag is unavailable; existing connections may not be enforced".into());
             return (preserved, Vec::new());
         }
@@ -399,7 +412,7 @@ impl Inner {
                     log(&format!("sock_diag failed for family {family} protocol {protocol}: {e}; keeping its previous socket entries"));
                     problem = Some(format!("sock_diag failed for a socket family ({e}); existing connections may not be enforced"));
                     if let Some(prev) = self.last_family.get(&(family, protocol)) {
-                        cookies.extend(prev.iter().map(|(&c, &v)| (c, v)));
+                        cookies.extend(prev.iter().filter_map(keep));
                     }
                 }
             }

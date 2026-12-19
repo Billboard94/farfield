@@ -143,11 +143,39 @@ pub struct HelloReply {
 }
 
 /// A held silence, with its `lan` scope so clients can converge on it (NEW-6).
+/// Also reads the older `[id, until]` form: the protocol version did not
+/// change, so a running helper from before NEW-6 still answers that way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SilencedWire")]
 pub struct SilencedRule {
     pub id: ServiceId,
     pub until: Option<Millis>,
-    pub lan: bool,
+    /// `None` only from a pre-NEW-6 helper, which does not report the scope.
+    pub lan: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SilencedWire {
+    Rule {
+        id: ServiceId,
+        #[serde(default)]
+        until: Option<Millis>,
+        #[serde(default)]
+        lan: Option<bool>,
+    },
+    Legacy(ServiceId, Option<Millis>),
+}
+
+impl From<SilencedWire> for SilencedRule {
+    fn from(w: SilencedWire) -> Self {
+        match w {
+            SilencedWire::Rule { id, until, lan } => SilencedRule { id, until, lan },
+            // The old form has no scope: unknown, so clients don't keep
+            // re-sending (and re-approving) a silence the helper holds.
+            SilencedWire::Legacy(id, until) => SilencedRule { id, until, lan: None },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -518,6 +546,17 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     #[test]
+    fn rules_reply_reads_both_silence_forms() {
+        let new: RulesReply = serde_json::from_str(r#"{"v":1,"silenced":[{"id":"mac:a","until":5000,"lan":true}]}"#).unwrap();
+        assert_eq!(new.silenced, vec![SilencedRule { id: ServiceId::new("mac", "a"), until: Some(5000), lan: Some(true) }]);
+        let old: RulesReply = serde_json::from_str(r#"{"v":1,"silenced":[["mac:a",null],["mac:b",5000]]}"#).unwrap();
+        assert_eq!(old.silenced[0], SilencedRule { id: ServiceId::new("mac", "a"), until: None, lan: None });
+        assert_eq!(old.silenced[1].until, Some(5000));
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#"{"id":"mac:a","until":5000,"lan":true}"#), "{json}");
+    }
+
+    #[test]
     fn wire_format() {
         let r = Request::new(Op::Silence { id: ServiceId::new("mac", "com.spotify.client"), until: None, lan: false, until_restart: false });
         assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"v":1,"op":"silence","id":"mac:com.spotify.client","until":null,"lan":false}"#);
@@ -567,7 +606,7 @@ mod tests {
                     Op::Hello => serde_json::to_string(&HelloReply { v: 1, caps: vec![Cap::Silence], version: "test".into() }).unwrap(),
                     Op::Rules => serde_json::to_string(&RulesReply {
                         v: 1,
-                        silenced: vec![crate::helper::SilencedRule { id: ServiceId::new("unit", "a.service"), until: None, lan: false }],
+                        silenced: vec![crate::helper::SilencedRule { id: ServiceId::new("unit", "a.service"), until: None, lan: Some(false) }],
                         blocked_dests: vec![],
                         airlocked: vec![],
                     })

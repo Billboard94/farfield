@@ -487,7 +487,10 @@ pub fn bind(path: &Path, gid: Option<u32>) -> Result<UnixListener> {
     }
     // rename replaces a symlink itself rather than following it, and is
     // atomic: clients see either no socket or our fully configured one.
-    std::fs::rename(&tmp, path).with_context(|| format!("publishing {}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("publishing {}", path.display()));
+    }
     Ok(listener)
 }
 
@@ -646,7 +649,7 @@ mod tests {
         c.block_dest("203.0.113.0/24".parse().unwrap()).unwrap();
         c.airlock(&ServiceId::new("path", "/usr/bin/ollama"), true).unwrap();
         let held = c.rules().unwrap();
-        assert_eq!(held.silenced, vec![crate::helper::SilencedRule { id: a.clone(), until: None, lan: true }]);
+        assert_eq!(held.silenced, vec![crate::helper::SilencedRule { id: a.clone(), until: None, lan: Some(true) }]);
         assert_eq!(held.blocked_dests.len(), 1);
         assert_eq!(held.airlocked.len(), 1);
         // Enforced before the ack, and saved.

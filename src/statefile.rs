@@ -120,8 +120,10 @@ pub fn read(path: &Path) -> Option<Status> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt;
     // Open once with O_NOFOLLOW and fstat the descriptor: a symlink swapped in
-    // between the check and the read is never followed (L-P5).
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
+    // between the check and the read is never followed (L-P5). O_NONBLOCK so
+    // a FIFO planted in our place cannot hang the open waiting for a writer;
+    // it is then refused by the is_file check below.
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
     let md = file.metadata().ok()?;
     // Never read something huge planted in our place.
     if !md.is_file() || md.len() > 32 << 20 {
@@ -158,6 +160,17 @@ fn alive(pid: Pid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_planted_fifo_is_refused_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("status.json");
+        let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // Without O_NONBLOCK this open would wait forever for a writer.
+        assert!(read(&p).is_none());
+    }
 
     #[test]
     fn roundtrip_and_freshness() {

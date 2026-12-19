@@ -22,8 +22,10 @@ use crate::paths::Paths;
 use crate::snapshot::{AiProbe, Capabilities, GroupHint, ProcessRecord, Snapshot, SockState, SocketRecord};
 
 /// Upper bound on entries from one sock_diag dump (M8). The recv-iteration
-/// cap below bounds the netlink bytes; this bounds retained memory.
-const MAX_DIAG_ENTRIES: usize = 65_536;
+/// cap below bounds the netlink bytes; this bounds retained memory. Set well
+/// above what busy servers hold (a proxy can keep >100k sockets per family):
+/// hitting it fails the whole family, which costs enforcement.
+const MAX_DIAG_ENTRIES: usize = 1 << 20;
 
 /// Every fd table is re-read this often, to find new GPU/NPU clients.
 const FD_RESCAN: Duration = Duration::from_secs(10);
