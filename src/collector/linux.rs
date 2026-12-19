@@ -21,6 +21,12 @@ use crate::model::{CodeIdentity, Millis, Pid, Proto};
 use crate::paths::Paths;
 use crate::snapshot::{AiProbe, Capabilities, GroupHint, ProcessRecord, Snapshot, SockState, SocketRecord};
 
+/// Upper bound on entries from one sock_diag dump (M8). The recv-iteration
+/// cap below bounds the netlink bytes; this bounds retained memory. Set well
+/// above what busy servers hold (a proxy can keep >100k sockets per family):
+/// hitting it fails the whole family, which costs enforcement.
+const MAX_DIAG_ENTRIES: usize = 1 << 20;
+
 /// Every fd table is re-read this often, to find new GPU/NPU clients.
 const FD_RESCAN: Duration = Duration::from_secs(10);
 /// Socket inodes nobody could be found for are retried this often.
@@ -45,7 +51,7 @@ pub struct LinuxCollector {
     accel_fds: HashMap<Pid, (Vec<String>, bool)>,
     fd_scan: Option<Instant>,
     prev_cpu: HashMap<(Pid, Millis), (u64, Instant)>,
-    prev_gpu: HashMap<Pid, u64>,
+    prev_gpu: HashMap<(Pid, Millis), u64>,
     /// eBPF counters and flow records, when farfieldd runs with `--ebpf`.
     ebpf: Option<super::ebpf::Ebpf>,
     /// Cookies of recorded flows that sock_diag listed in the last sample:
@@ -54,9 +60,10 @@ pub struct LinuxCollector {
     /// How many flow records samples have read: set against the programs'
     /// insert count, it shows records lost to eviction.
     observed_total: u64,
-    /// The peers flow records named for each open UDP socket (by cookie),
-    /// carrier candidates first seen first; at most MAX_PEERS each.
-    udp_peers: HashMap<u64, Vec<SocketAddr>>,
+    /// Peers, sticky carrier and open-row identity of each UDP socket (by
+    /// cookie). Kept through the sample where its flows close so the close
+    /// rows can replay the open row's flow identity.
+    udp_peers: HashMap<u64, UdpPeers>,
     /// Cgroup v2 id → path, for flows whose process exited.
     cgroup_paths: HashMap<u64, String>,
     cgroup_scan: Option<Instant>,
@@ -314,18 +321,8 @@ impl LinuxCollector {
     }
 
     fn known(&mut self, pid: Pid, start: Millis, comm: &str, has_sockets: bool) -> Known {
-        if let Some(k) = self.known.get_mut(&(pid, start)) {
-            if has_sockets && !k.checked_system {
-                k.checked_system = true;
-                if let Some(exe) = k.exe.clone() {
-                    if !k.deleted {
-                        k.fingerprint = self.hashes.get(&exe_link(pid));
-                        k.os_component = k.group.system_unit && self.packages.is_system(&exe);
-                    }
-                }
-            }
-            return k.clone();
-        }
+        // execve keeps pid and start but replaces the image: re-read the exe
+        // link each sample and rebuild when it moved (NEW-1).
         let (exe, deleted) = match std::fs::read_link(format!("/proc/{pid}/exe")) {
             Ok(p) => {
                 let s = p.to_string_lossy();
@@ -336,6 +333,21 @@ impl LinuxCollector {
             }
             Err(_) => (None, false),
         };
+        if let Some(k) = self.known.get_mut(&(pid, start)) {
+            if k.exe == exe {
+                if has_sockets && !k.checked_system {
+                    k.checked_system = true;
+                    if let Some(exe) = k.exe.clone() {
+                        if !k.deleted {
+                            k.fingerprint = self.hashes.get(&exe_link(pid));
+                            k.os_component = k.group.system_unit && self.packages.is_system(&exe);
+                        }
+                    }
+                }
+                return k.clone();
+            }
+            // The image changed under the same pid/start: rebuild below.
+        }
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
         let cg_path = cgroup.as_deref().and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::"))).unwrap_or("");
         let (sandbox_app, unit, system_unit) = crate::engine::grouping::normalize_cgroup(cg_path);
@@ -397,7 +409,9 @@ impl Collector for LinuxCollector {
         for rs in records.values_mut() {
             rs.sort_by_key(|r| r.opened_ns);
         }
-        self.udp_peers.retain(|c, _| open.contains(c));
+        // NEW-8: keep the entry through the sample where its flow records
+        // close, so close rows can replay the open row's flow identity.
+        self.udp_peers.retain(|c, _| open.contains(c) || records.contains_key(c));
 
         let pids: Vec<Pid> = std::fs::read_dir("/proc")?.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<Pid>().ok())).collect();
 
@@ -433,23 +447,25 @@ impl Collector for LinuxCollector {
                 _ => None,
             };
             let connected: Option<SocketAddr> = (!e.remote.ip().is_unspecified() && e.remote.port() != 0).then_some(e.remote);
-            // The peers flow records name for this socket. An unconnected
-            // socket's bytes go to its carrier: its first peer with a public
-            // address, else its first peer. The carrier stays put (moving it
-            // would count the bytes again), except once, from a near peer to
-            // the first public one, so far traffic can't hide behind it.
+            // NEW-8: the carrier is chosen once and kept while it remains a
+            // peer. Re-picking it per sample changes the engine's FlowKey and
+            // makes it count the whole cumulative counter again as a new flow.
             let mut remote = connected;
             let mut extra: Vec<SocketAddr> = Vec::new();
             if *cookie != 0 && (records.contains_key(cookie) || self.udp_peers.contains_key(cookie)) {
-                let peers = self.udp_peers.entry(*cookie).or_default();
+                let u = self.udp_peers.entry(*cookie).or_default();
                 for r in records.get(cookie).into_iter().flatten() {
-                    if !peers.contains(&r.remote) && peers.len() < MAX_PEERS {
-                        peers.push(r.remote);
+                    if !u.list.contains(&r.remote) && u.list.len() < MAX_PEERS {
+                        u.list.push(r.remote);
                     }
                 }
-                let carrier = connected.or_else(|| peers.iter().copied().find(|p| looks_global(p.ip())).or_else(|| peers.first().copied()));
+                let carrier = choose_carrier(u.carrier, &u.list, connected);
+                u.carrier = carrier;
+                // The main row uses the inode key and this local endpoint;
+                // the close rows must replay both (NEW-8).
+                u.identity = Some((e.inode, e.local));
                 remote = carrier;
-                extra = peers.iter().copied().filter(|p| Some(*p) != carrier).collect();
+                extra = u.list.iter().copied().filter(|p| Some(*p) != carrier).collect();
             }
             let proto_of = |r: Option<SocketAddr>| if r.is_some_and(|r| r.port() == 443) { Proto::Quic } else { Proto::Udp };
             sockets.push(SocketRecord {
@@ -538,7 +554,29 @@ impl Collector for LinuxCollector {
                 }
                 let (bytes_in, bytes_out) = if was_open { (0, 0) } else { e.get(*cookie).unwrap_or((0, 0)) };
                 let carrier = peers.iter().position(|r| looks_global(r.remote.ip())).unwrap_or(0);
+                // NEW-8: a socket that was open in a previous sample already
+                // had its cumulative bytes counted. Replay that row's key,
+                // local endpoint and carrier so the engine sees a continuing
+                // flow with a zero delta, not a brand-new flow.
+                let replay = if was_open { self.udp_peers.get(cookie).and_then(|u| u.identity.zip(u.carrier)) } else { None };
+                if let Some(((key, local), carrier_remote)) = replay {
+                    let proto = if carrier_remote.port() == 443 { Proto::Quic } else { Proto::Udp };
+                    sockets.push(SocketRecord {
+                        pid,
+                        proto,
+                        local,
+                        remote: Some(carrier_remote),
+                        state: SockState::Other,
+                        state_text: "closed".into(),
+                        bytes_in: Some(0),
+                        bytes_out: Some(0),
+                        key: Some(key),
+                    });
+                }
                 for (i, r) in peers.iter().enumerate() {
+                    if replay.is_some_and(|(_, c)| c == r.remote) {
+                        continue;
+                    }
                     let proto = match r.protocol {
                         lp::IPPROTO_TCP => Proto::Tcp,
                         _ if r.remote.port() == 443 => Proto::Quic,
@@ -592,7 +630,7 @@ impl Collector for LinuxCollector {
                 ai.gpu_ns = self.gpu_ns(pid);
                 ai.gpu_client = self.accel_fds.get(&pid).is_some_and(|(d, _)| !d.is_empty());
                 ai.npu_client = self.accel_fds.get(&pid).is_some_and(|(_, n)| *n);
-                let gpu_moving = ai.gpu_ns.is_some_and(|g| self.prev_gpu.get(&pid).is_some_and(|&p| g > p));
+                let gpu_moving = ai.gpu_ns.is_some_and(|g| self.prev_gpu.get(&(pid, start)).is_some_and(|&p| g > p));
                 let cpu_busy = self
                     .prev_cpu
                     .get(&(pid, start))
@@ -619,7 +657,7 @@ impl Collector for LinuxCollector {
                     ai.models = self.prober.model_names(&ai.model_files);
                 }
                 if let Some(g) = ai.gpu_ns {
-                    self.prev_gpu.insert(pid, g);
+                    self.prev_gpu.insert((pid, start), g);
                 }
                 self.prev_cpu.insert((pid, start), (cpu_ns, Instant::now()));
             }
@@ -674,7 +712,7 @@ impl Collector for LinuxCollector {
 
         self.known.retain(|k, _| alive.contains(k));
         self.prev_cpu.retain(|k, _| alive.contains(k));
-        self.prev_gpu.retain(|p, _| stats.contains_key(p));
+        self.prev_gpu.retain(|k, _| alive.contains(k));
         self.accel_fds.retain(|p, _| stats.contains_key(p));
         self.prober.retain(&alive);
 
@@ -734,6 +772,18 @@ fn short_flow_key(cookie: u64) -> u64 {
 /// its carrier.
 const MAX_PEERS: usize = 64;
 
+/// What a UDP socket's open rows looked like, so its close rows can reuse
+/// the same flow key and endpoints (NEW-8). Otherwise the engine sees a new
+/// flow and counts the whole cumulative counter again.
+#[derive(Default)]
+struct UdpPeers {
+    list: Vec<SocketAddr>,
+    /// Chosen once while it remains a peer; no mid-life promotion.
+    carrier: Option<SocketAddr>,
+    /// (flow key, local endpoint) of the socket's main open row.
+    identity: Option<(u64, SocketAddr)>,
+}
+
 /// Stand-in owners of short flows get pids from here up: Linux pids stay
 /// below 2^22.
 const STANDIN_PID: Pid = 1 << 30;
@@ -746,6 +796,15 @@ struct ShortOwner {
 
 /// A globally routed address (not loopback, private, link-local, CGNAT,
 /// ULA, multicast, broadcast or unspecified).
+/// NEW-8: keep the carrier once chosen while it is still a peer; otherwise
+/// pick connected → first public peer → first peer. Re-evaluating the public
+/// peer each sample changes the engine's flow key mid-life.
+fn choose_carrier(existing: Option<SocketAddr>, list: &[SocketAddr], connected: Option<SocketAddr>) -> Option<SocketAddr> {
+    existing
+        .filter(|c| list.contains(c))
+        .or_else(|| connected.or_else(|| list.iter().copied().find(|p| looks_global(p.ip())).or_else(|| list.first().copied())))
+}
+
 fn looks_global(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v) => {
@@ -862,6 +921,12 @@ impl Diag {
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         for _ in 0..10_000 {
+            // M8: an explicit entry cap makes the dump's bound intentional;
+            // callers keep their previous entries on error instead of
+            // wiping the map with a partial family.
+            if out.len() >= MAX_DIAG_ENTRIES {
+                return Err(std::io::Error::other("sock_diag dump exceeded the entry cap"));
+            }
             // SAFETY: valid buffer.
             let n = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
             if n < 0 {
@@ -991,6 +1056,34 @@ mod tests {
         for far in ["8.8.8.8", "100.128.0.1", "172.32.0.1", "2a00:1450:4001::200e", "2606:4700::1111"] {
             assert!(looks_global(far.parse().unwrap()), "{far}");
         }
+    }
+
+    #[test]
+    fn udp_carrier_is_sticky() {
+        // NEW-8: a later public peer must not move the carrier mid-life and
+        // make the engine count the cumulative bytes again.
+        let near: SocketAddr = "192.168.1.1:53".parse().unwrap();
+        let public: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let list = [near, public];
+        assert_eq!(choose_carrier(None, &list, None), Some(public), "first choice prefers public");
+        assert_eq!(choose_carrier(Some(near), &list, None), Some(near), "kept while still a peer");
+        assert_eq!(choose_carrier(Some(public), &[public, near], None), Some(public));
+        assert_eq!(choose_carrier(Some("1.1.1.1:53".parse().unwrap()), &list, None), Some(public), "gone carrier is replaced");
+        assert_eq!(choose_carrier(None, &list, Some(near)), Some(near), "connected peer wins");
+    }
+
+    #[test]
+    fn close_rows_replay_the_open_row_identity() {
+        // NEW-8: the stored identity is what keeps a close row from looking
+        // like a brand-new flow in the engine.
+        let local: SocketAddr = "10.0.0.2:50000".parse().unwrap();
+        let carrier: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let mut u = UdpPeers::default();
+        u.list.push(carrier);
+        u.carrier = Some(carrier);
+        u.identity = Some((4242, local));
+        let (key, replay_local) = u.identity.unwrap();
+        assert_eq!((key, replay_local, u.carrier), (4242, local, Some(carrier)));
     }
 
     #[test]

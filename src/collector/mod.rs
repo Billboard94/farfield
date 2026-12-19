@@ -117,7 +117,7 @@ impl Collector for FixtureCollector {
         if self.next >= self.frames.len() {
             anyhow::ensure!(self.looped, "fixture exhausted");
             // Loop: keep time moving forward past the last frame.
-            let span = self.frames.last().map(|f| f.at).unwrap_or(0) - self.frames[0].at + 1000;
+            let span = self.frames.last().map(|f| f.at).unwrap_or(0).saturating_sub(self.frames[0].at) + 1000;
             if let Some((_, now)) = self.rebase.as_mut() {
                 *now += span;
             }
@@ -126,7 +126,7 @@ impl Collector for FixtureCollector {
         let mut s = self.frames[self.next].clone();
         self.next += 1;
         if let Some((base, now)) = self.rebase {
-            s.at = s.at - base + now;
+            s.at = s.at.saturating_sub(base) + now;
         }
         Ok(s)
     }

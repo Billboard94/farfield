@@ -176,7 +176,7 @@ pub struct Tui {
     pub selected: Option<Row>,
     pub svc_offset: usize,
     pub system_open: bool,
-    pub ai_sel: usize,
+    pub ai_sel: Option<ServiceId>,
     pub rule_sel: usize,
     pub rule_offset: usize,
     pub ctx_sel: usize,
@@ -227,7 +227,7 @@ impl Tui {
             selected: None,
             svc_offset: 0,
             system_open: false,
-            ai_sel: 0,
+            ai_sel: None,
             rule_sel: 0,
             rule_offset: 0,
             ctx_sel: 0,
@@ -345,7 +345,12 @@ impl Tui {
 
     pub fn selected_runtime(&self) -> Option<&Runtime> {
         let v = self.runtimes();
-        v.get(self.ai_sel.min(v.len().saturating_sub(1))).copied()
+        if let Some(id) = &self.ai_sel {
+            if let Some(rt) = v.iter().find(|rt| &rt.service == id) {
+                return Some(rt);
+            }
+        }
+        v.first().copied()
     }
 
     /// Sessions of the selected runtime, newest first.
@@ -359,7 +364,8 @@ impl Tui {
     pub fn rule_items(&self) -> Vec<RuleItem> {
         let p = &self.app.policy;
         let name_of = |id: &ServiceId| self.app.state.services.get(id).map(|s| s.display_name.clone());
-        let rules = self.app.store.load_rules().unwrap_or_default();
+        // L-T1: the cached rules from the last policy reload, not a per-frame re-read.
+        let rules = &self.app.rules;
         let mut v: Vec<RuleItem> = p
             .silenced
             .iter()
@@ -395,8 +401,11 @@ impl Tui {
     }
 
     fn clamp(&mut self) {
-        let n = self.runtimes().len();
-        self.ai_sel = self.ai_sel.min(n.saturating_sub(1));
+        if let Some(id) = &self.ai_sel {
+            if !self.runtimes().iter().any(|rt| &rt.service == id) {
+                self.ai_sel = None;
+            }
+        }
         let r = self.rule_items().len();
         self.rule_sel = self.rule_sel.min(r.saturating_sub(1));
         let c = self.ctx_len();
@@ -545,7 +554,10 @@ impl Tui {
                 self.ctx_offset = 0;
             }
             Focus::Ai => {
-                self.ai_sel = step(self.ai_sel, self.runtimes().len());
+                let v = self.runtimes();
+                let cur = self.ai_sel.as_ref().and_then(|id| v.iter().position(|rt| &rt.service == id));
+                let i = step(cur.unwrap_or(0), v.len());
+                self.ai_sel = v.get(i).map(|rt| rt.service.clone());
                 self.ctx_sel = 0;
             }
             Focus::Rules => self.rule_sel = step(self.rule_sel, self.rule_items().len()),
@@ -744,7 +756,9 @@ impl Tui {
                     KeyCode::PageUp => -10,
                     _ => 10,
                 };
-                let s = (scroll as i32 + d).max(0) as u16;
+                // L-T4: clamp instead of truncating, so scrolling past the
+                // bottom sticks at the end instead of wrapping to a small value.
+                let s = (scroll as i32 + d).clamp(0, u16::MAX as i32) as u16;
                 match ov {
                     Overlay::Help { .. } => Overlay::Help { scroll: s },
                     Overlay::Reasons { .. } => Overlay::Reasons { scroll: s },
@@ -905,7 +919,9 @@ pub fn run(cli: &Cli, demo: bool) -> Result<i32> {
         Some(d) => crate::paths::Paths::for_root(d.path()),
         None => crate::paths::Paths::from_env(),
     };
-    let mut app = App::load(paths)?;
+    // M13: a demo must never reach a real helper (the farfieldd socket path is
+    // fixed and ignores the demo's private root), so load it fully offline.
+    let mut app = if demo { App::load_offline(paths)? } else { App::load(paths)? };
     if !demo && cli.fixture.is_none() {
         app.enable_history();
     }
@@ -925,7 +941,12 @@ pub fn run(cli: &Cli, demo: bool) -> Result<i32> {
     let animate = app.cfg.animate && !cli.still;
     let mut tui = Tui::new(app, runner.describe.clone(), animate, demo);
     let mut record = match &cli.record {
-        Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p)?)),
+        // NEW-21: owner-only, like every other file farfield writes.
+        Some(p) => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(p)?;
+            Some(std::io::BufWriter::new(f))
+        }
         None => None,
     };
 

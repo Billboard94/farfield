@@ -4,7 +4,7 @@
 **Status:** Draft v0.2, implementation baseline. Decisions recorded 2026-12-13 (§19).
 **Brand:** Nearfield (`../brand-nearfield`)
 **Form:** Terminal UI (TUI) plus a scriptable CLI, in one binary
-**Platforms:** macOS 14+ (primary: watch, inference watch, silence, airlock). Linux with systemd and cgroup v2 (secondary: watch and inference watch; silence and airlock through farfieldd's eBPF mode, §10.3). Windows is out of scope.
+**Platforms:** macOS 13+ (primary: watch, inference watch, silence, airlock; 13/14 use the legacy NetworkExtension endpoints). Linux with systemd and cgroup v2 (secondary: watch and inference watch; silence and airlock through farfieldd's eBPF mode, §10.3). Windows is out of scope.
 **Drafted:** 2026-12-13
 
 ---
@@ -159,7 +159,7 @@ Each service has a **stable identity** that persists across restarts and PID cha
 
 | Platform | Identity, in order of preference |
 |---|---|
-| macOS | Code-signing identifier + Team ID (e.g. `com.spotify.client` / `2FNC3A47ZF`). Apple platform binaries get a `platform:` prefix. Unsigned binaries fall back to path + cdhash. |
+| macOS | Code-signing identifier + Team ID (e.g. `com.spotify.client` / `2FNC3A47ZF`). Apple platform binaries get a `platform:` prefix. Unsigned, ad-hoc and invalid code falls back to the canonical executable path (`path:`); the cdhash is only a drift fingerprint (D2/D4), not part of the identity. |
 | Linux | systemd unit name, or Flatpak/Snap ID, or canonical executable path + SHA-256 of the executable. |
 
 ```text

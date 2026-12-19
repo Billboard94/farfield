@@ -1,0 +1,265 @@
+{
+ "missing_units": [
+  {
+   "surface": "src/collector/macos#libproc/codesign/IORegistry process-identity collection",
+   "boundary": "src/collector/macos/libproc.rs#csops, proc_pidinfo and sysctl kinfo FFI; codesign.rs#CF signing identity; iokit.rs#IORegistry object ownership",
+   "subsystem": "src/collector",
+   "attack_class": "ATTACK-CLASSES.md#Injection",
+   "starting_paths": [
+    "src/collector/macos/libproc.rs",
+    "src/collector/macos/codesign.rs",
+    "src/collector/macos/iokit.rs",
+    "src/collector/macos/bundles.rs",
+    "src/engine/grouping.rs",
+    "src/tui/view.rs"
+   ],
+   "ordinary_attack_class_block": "ATTACK-CLASSES.md#Injection",
+   "selected_companion_blocks": [
+    "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+    "MEMORY-SAFETY-AND-BINARY.md#Integer overflow, underflow, truncation, and signedness",
+    "MEMORY-SAFETY-AND-BINARY.md#Out-of-bounds read or write",
+    "MEMORY-SAFETY-AND-BINARY.md#Universal moves",
+    "MEMORY-SAFETY-AND-BINARY.md#Validation rules"
+   ],
+   "excluded_blocks": [
+    {
+     "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+     "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+    },
+    {
+     "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+     "reason": "FFI loops are hard-capped (open_file_paths take(4096), mapped_paths 20_000 regions, pids via proc_listallpids); no shared amplification path in this unit."
+    },
+    {
+     "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+     "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+    },
+    {
+     "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+     "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+    }
+   ],
+   "reason": "Architecture \u00a74 lists macOS libproc/codesign/IORegistry FFI as untrusted parsed bytes and \u00a78 selects MEMORY-SAFETY-AND-BINARY for it, yet no ledger unit starts in src/collector/macos/* (only macos/mod.rs, for nettop staleness). Source confirms the hunter-reported gap: cs_identity is passed unfiltered (libproc.rs csops CS_OPS_IDENTITY) while cs_team is filtered (libproc.rs:358), and signed_id (engine/grouping.rs:116) places it into the ServiceId value rendered raw at tui/view.rs:736 \u2014 the is_clean/sanitize omission (fingerprint src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity) is reachable from the real collector, not just fixtures. The FFI itself needs a unit: MaybeUninit::assume_init, Vec::set_len on the fd list, hardcoded kinfo offsets (KINFO_SIZE 648; p_pid 40, p_comm 243, ruid 392, ppid 560) guarded only by a self-check, and CoreFoundation create/get-rule wrapping in codesign.rs/iokit.rs."
+  },
+  {
+   "surface": "src/collector/resolved.rs#systemd-resolved varlink monitor",
+   "boundary": "src/collector/resolved.rs#NUL-delimited varlink framing, reconnect loop and hostname sanitization",
+   "subsystem": "src/collector",
+   "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Message boundary and canonicalization disagreement",
+   "starting_paths": [
+    "src/collector/resolved.rs",
+    "src/labels/dns.rs",
+    "src/bin/farfieldd.rs"
+   ],
+   "ordinary_attack_class_block": null,
+   "selected_companion_blocks": [
+    "PROTOCOLS-RPC-AND-MESSAGING.md#Core discipline",
+    "PROTOCOLS-RPC-AND-MESSAGING.md#Message boundary and canonicalization disagreement",
+    "PROTOCOLS-RPC-AND-MESSAGING.md#Universal moves",
+    "PROTOCOLS-RPC-AND-MESSAGING.md#Validation rules",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#IPC lifecycle and correlation confusion"
+   ],
+   "excluded_blocks": [
+    {
+     "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+     "reason": "Safe serde_json/BufRead parsing, no unsafe FFI or kernel interface in this unit."
+    },
+    {
+     "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+     "reason": "Per-message buffer capped at MAX_MESSAGE 1 MiB and DnsCache is capped at 8192 with eviction (src/labels/dns.rs); bounded accumulation."
+    },
+    {
+     "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+     "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+    }
+   ],
+   "reason": "Architecture \u00a74 lists the systemd-resolved varlink socket as an untrusted parsed-byte entry surface and the monitor is wired live in farfieldd (src/bin/farfieldd.rs:50-51), but no ledger unit covers src/collector/resolved.rs. The unit must settle: NUL framing with take(MAX_MESSAGE) and the over-length bail, the fixed 60 s reconnect loop and error-string handling (subscribe() bails on resolver refusal and logs once per change), parse_monitor's question/answer extraction, and the control that keeps resolver-supplied names out of the terminal (sanitize_name in src/labels/dns.rs, applied to question and record names before Snapshot.hostnames reaches the TUI)."
+  },
+  {
+   "surface": "src/collector/remote.rs#farfieldd snapshot sampling and helper-gone fallback",
+   "boundary": "src/collector/remote.rs#fallback to the local collector, 10 s retry and warning surfacing",
+   "subsystem": "src/collector",
+   "attack_class": "ATTACK-CLASSES.md#Business logic",
+   "starting_paths": [
+    "src/collector/remote.rs",
+    "src/helper.rs",
+    "src/app.rs"
+   ],
+   "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+   "selected_companion_blocks": [
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#IPC lifecycle and correlation confusion",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+   ],
+   "excluded_blocks": [
+    {
+     "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+     "reason": "No unsafe FFI; the wire-read bounds live in the helper-protocol-bounds unit."
+    },
+    {
+     "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+     "reason": "Fixed 10 s retry cadence and no accumulation path; snapshot line caps are owned by helper-protocol-bounds."
+    },
+    {
+     "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+     "reason": "Wire framing, version and reply caps are owned by the helper-protocol-bounds unit; this unit is lifecycle only."
+    },
+    {
+     "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+     "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+    }
+   ],
+   "reason": "The reconnect/fallback lifecycle mode has no unit. RemoteCollector (wired at src/app.rs:231 when the helper has Attribution) silently downgrades to the local collector when farfieldd stops answering \u2014 sample() pushes 'farfieldd is not answering: showing your own processes only, and nothing is silenced, until it is back.' (remote.rs:66-72), drops client/remote state and retries every 10 s (:13, :50-54), and hands out a primed startup sample (:30-36, :60-62). The shield-app-liveness unit checked the macOS helper_problem analogue, but this Linux-side parallel path \u2014 including capabilities()/describe() fallback and whether the warning always surfaces \u2014 is unowned."
+  },
+  {
+   "surface": "src/history.rs#history JSONL state files",
+   "boundary": "src/history.rs#day-file prune, 0700/0600 append and MAX_LINE-bounded load",
+   "subsystem": "src/history",
+   "attack_class": "ATTACK-CLASSES.md#Resource and file handling",
+   "starting_paths": [
+    "src/history.rs",
+    "src/cli.rs",
+    "src/paths.rs"
+   ],
+   "ordinary_attack_class_block": "ATTACK-CLASSES.md#Resource and file handling",
+   "selected_companion_blocks": [
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Local file ownership and TOCTOU",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+   ],
+   "excluded_blocks": [
+    {
+     "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+     "reason": "Safe serde_json and BufRead with a 1 MiB line cap (MAX_LINE); no unsafe code or FFI."
+    },
+    {
+     "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+     "reason": "Retention prune bounds the day-file count (30 days) and there is a single reader/writer; no amplification path."
+    },
+    {
+     "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+     "reason": "No wire protocol; files only."
+    },
+    {
+     "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+     "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+    }
+   ],
+   "reason": "Architecture \u00a74 lists the history JSONL among the state files, but no ledger unit covers src/history.rs \u2014 statefile-toctou owns only status.json read/remove. The history path has its own file-handling surface to settle: prune() deleting dir entries matched by file_day() (history.rs prune), Recorder::open forcing 0700 and re-reading prior sessions, append() creating 0600 day files, and load()'s MAX_LINE-bounded line reads where damaged lines must not hide the rest, plus the checkpoint re-write semantics that the reader's last-record-per-(hour, service) rule depends on."
+  },
+  {
+   "surface": "src/collector/ebpf.rs#hand-assembled eBPF programs and kernel record parsing",
+   "boundary": "src/collector/ebpf.rs#bpf(2) program load, map sync and AttemptRecord/FlowRecord parse",
+   "subsystem": "src/collector",
+   "attack_class": "ATTACK-CLASSES.md#Business logic",
+   "starting_paths": [
+    "src/collector/ebpf.rs",
+    "src/bin/farfieldd.rs",
+    "src/enforce/linux.rs"
+   ],
+   "ordinary_attack_class_block": "ATTACK-CLASSES.md#Business logic",
+   "selected_companion_blocks": [
+    "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+    "MEMORY-SAFETY-AND-BINARY.md#Integer overflow, underflow, truncation, and signedness",
+    "MEMORY-SAFETY-AND-BINARY.md#Out-of-bounds read or write",
+    "MEMORY-SAFETY-AND-BINARY.md#Universal moves",
+    "MEMORY-SAFETY-AND-BINARY.md#Validation rules"
+   ],
+   "excluded_blocks": [
+    {
+     "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+     "reason": "No IPC socket or helper boundary; this is the kernel interface side."
+    },
+    {
+     "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+     "reason": "No wire protocol; kernel map/ring interfaces only."
+    },
+    {
+     "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+     "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+    }
+   ],
+   "reason": "Architecture \u00a74 lists eBPF flow records as untrusted parsed bytes and \u00a78 selects MEMORY-SAFETY-AND-BINARY partly for eBPF bytecode, yet no ledger unit starts in src/collector/ebpf.rs (it appears only in reviewed_paths of daemon/enforce units). Source confirms a distinct surface: the module hand-builds bpf_insn programs (Insn/opcodes, ebpf.rs:141-168), loads them via raw bpf(2) syscalls with manually offset union bpf_attr (:799-820, BPF_PROG_LOAD at :1151-1172), parses AttemptRecord/FlowRecord back out of kernel maps (AttemptRecord::parse :91-104, take_attempts :950-953, flows() :1069), and carries fallback/degraded states (flows_problem, flows_degraded, create_problem :919-979) that decide whether anything can be silenced. Map cardinality caps are owned by the enforce units; program-load correctness, degraded-mode honesty, and record-parse bounds are unowned."
+  },
+  {
+   "surface": "src/paths.rs#CLI helper-socket and state-dir environment overrides",
+   "boundary": "src/paths.rs#FARFIELDD_SOCKET/FARFIELD_SHIELD_SOCKET/FARFIELD_*_DIR redirect the trusted helper and all user state before any request",
+   "subsystem": "src/paths",
+   "attack_class": "ATTACK-CLASSES.md#Access control",
+   "starting_paths": [
+    "src/paths.rs",
+    "src/helper.rs",
+    "src/app.rs",
+    "shield/Sources/farfield-shield-bridge/main.swift"
+   ],
+   "ordinary_attack_class_block": "ATTACK-CLASSES.md#Access control",
+   "selected_companion_blocks": [
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Claimed principal versus channel identity",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Universal moves",
+    "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Validation rules"
+   ],
+   "excluded_blocks": [
+    {
+     "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+     "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+    },
+    {
+     "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#all sections",
+     "reason": "Path resolution only; no buffering or amplification path."
+    },
+    {
+     "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+     "reason": "No message protocol; socket selection precedes the protocol."
+    },
+    {
+     "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+     "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+    }
+   ],
+   "reason": "Hunter-reported for routing and source-backed: paths.rs honors FARFIELD_SHIELD_SOCKET and FARFIELDD_SOCKET unconditionally (:63-72; the client-side shield path has no leading-'/' check \u2014 only the bridge enforces it, main.swift:154), and from_env() also lets FARFIELD_CONFIG_DIR/FARFIELD_STATE_DIR/FARFIELD_RUNTIME_DIR redirect every config/trust/rules/state file (:24-33). A process that controls the caller's environment can redirect rule-change requests and state reads to a rogue socket or directory, breaking the 'enforcement actually happened' invariant. The cli-demo and shield-bridge-auth units both examined the overrides from their own boundaries and recorded them as same-user hardening; no unit owns the client-side channel-identity boundary (DESKTOP#Claimed principal versus channel identity is selected only in shield-xpc-forwarding, which is the extension side)."
+  },
+  {
+   "surface": "src/enforce/plan.rs#Slots owner bookkeeping in rule-to-eBPF-map sync",
+   "boundary": "src/enforce/plan.rs#Slots never pruned (cumulative growth across the daemon's lifetime)",
+   "subsystem": "src/enforce",
+   "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+   "starting_paths": [
+    "src/enforce/plan.rs",
+    "src/enforce/mod.rs",
+    "src/daemon.rs"
+   ],
+   "ordinary_attack_class_block": null,
+   "selected_companion_blocks": [
+    "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+    "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+    "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+    "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+   ],
+   "excluded_blocks": [
+    {
+     "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#all sections",
+     "reason": "No local IPC socket, privileged helper, exported component, or desktop device-lifecycle boundary in this unit."
+    },
+    {
+     "block": "MEMORY-SAFETY-AND-BINARY.md#all sections",
+     "reason": "No unsafe FFI, native parsing, kernel interface, or memory-lifetime boundary in this unit."
+    },
+    {
+     "block": "PROTOCOLS-RPC-AND-MESSAGING.md#all sections",
+     "reason": "No custom message protocol, broker, or delivery-semantics boundary in this unit."
+    },
+    {
+     "block": "SUPPLY-CHAIN-AND-RELEASE.md#all sections",
+     "reason": "No dependency resolution, CI, release, signing, or update boundary in this unit."
+    }
+   ],
+   "reason": "Hunter-reported and source-confirmed: Slots::slot() (plan.rs:263-278) appends one permanent entry per distinct ServiceId that ever carries a rule and is matched via own/held/lineage/ancestors (owner_value :284-298), with only a SLOT_MASK ceiling (16 M distinct) and no pruning API; MAX_RULES caps the current rule set, not the cumulative count, so a farfield-group member churning silences across new ids grows farfieldd memory across its lifetime. This lies outside both wave-1 enforce unit boundaries (dest_table matching, sock_diag dump cap) and outside every wave-2 planned unit (enforce-write-map covers write_map key accounting in linux.rs, shield-rule-caps covers the Swift side); it needs its own deterministic unit to settle the growth and the observation precondition."
+  }
+ ],
+ "reassign_ids": [],
+ "resolved_prior_leads": [],
+ "stop": false
+}

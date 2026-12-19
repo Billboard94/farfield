@@ -374,7 +374,7 @@ fn draw_ai(buf: &mut Buffer, tui: &mut Tui, r: Rect) {
         return;
     }
     let now = tui.app.state.at;
-    let sel = tui.ai_sel.min(runtimes.len() - 1);
+    let sel = runtimes.iter().position(|rt| tui.ai_sel.as_ref() == Some(&rt.service)).unwrap_or(0);
     let rt = runtimes[sel];
     let mut y = r.y + 1;
     // Line 1: state and name, session clock.
@@ -942,7 +942,9 @@ fn ctx_rules(buf: &mut Buffer, tui: &mut Tui, r: Rect) {
     let (x, max) = (r.x + 2, r.right() - 2);
     let mut y = r.y + 1;
     let items = tui.rule_items();
-    let enforced = tui.app.helper.is_some();
+    // NEW-4: only a helper that can actually silence counts as enforcing; a
+    // watch-only helper answers rules but enforces nothing.
+    let enforced = tui.app.helper.as_ref().is_some_and(|h| h.can(&crate::helper::Cap::Silence));
     match items.get(tui.rule_sel) {
         None => {
             put(buf, x, y, max, "No rules.", t.fg(IVORY));

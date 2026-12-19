@@ -1,0 +1,157 @@
+{
+  "units": [
+    {
+      "coverage_id": "src%2Fdaemon.rs%23farfieldd%20unix-socket%20rule%20requests::src%2Fdaemon.rs%23Auth%3A%3Aallows%20peer-credential%20check::src%2Fdaemon::ATTACK-CLASSES.md%23Access%20control",
+      "disposition": "covered",
+      "reviewed_paths": ["src/daemon.rs", "src/helper.rs", "src/bin/farfieldd.rs", "src/enforce/mod.rs", "src/paths.rs", "contrib/systemd/farfieldd.service"],
+      "checks": [
+        {
+          "agent_id": "hunter-daemon",
+          "reviewed_paths": ["src/daemon.rs", "contrib/systemd/farfieldd.service"],
+          "invariant": "Only root or farfield-group members may connect and issue rule requests; peer credentials are kernel-derived and re-checked per connection.",
+          "method": "source",
+          "result": "Socket bound 0660 group farfield (daemon.rs:449) under UMask=0077 with root-owned 0755 RuntimeDirectory (farfieldd.service:26-29), so connect() requires group membership at the kernel fs layer. serve() re-checks every connection: peer_of() reads SO_PEERCRED (daemon.rs:83-106, fail-closed on error, drops connection daemon.rs:326-332); Auth::Group allows uid==0 || gid==g || supplementary_groups(pid) from /proc/<pid>/status (daemon.rs:64-69,75-80). Non-members get a refusal reply (daemon.rs:337-346). The /proc group re-check is kernel-derived and can only false-reject because connect() was already gated by socket permissions; no bypass found. Tests pin refusal of strangers (daemon.rs:693-697) and group logic (daemon.rs:731-740).",
+          "artifact": null
+        },
+        {
+          "agent_id": "hunter-daemon",
+          "reviewed_paths": ["src/daemon.rs"],
+          "invariant": "bind() never takes over a live socket or a non-socket path; only stale sockets are replaced.",
+          "method": "source",
+          "result": "bind() uses symlink_metadata + is_socket, bails on a live listener ('another farfieldd'), bails on non-socket paths, and replaces only stale sockets (daemon.rs:420-451); tests confirm (daemon.rs:716-729). Under systemd the runtime dir is root-owned 0755, so a lower-trust principal cannot unlink/replace; a symlink swap before bind fails closed (EEXIST).",
+          "artifact": null
+        },
+        {
+          "agent_id": "hunter-daemon",
+          "reviewed_paths": ["src/daemon.rs", "src/helper.rs"],
+          "invariant": "Authorization is bound to the connecting peer for the whole connection; peer credentials are immutable after connect.",
+          "method": "source",
+          "result": "serve() checks auth.allows once (daemon.rs:337) then loops reply() for the same peer (daemon.rs:351-364). SO_PEERCRED is fixed at connect, so per-op re-auth is unnecessary. fd handoff via fork/SCM_RIGHTS from an already-authorized process is inherent to Unix sockets and grants nothing new (the hander was already root/group). A pid reused before the /proc check can only cause a false refusal, never a false accept.",
+          "artifact": null
+        }
+      ],
+      "candidate_fingerprints": [],
+      "unresolved": []
+    },
+    {
+      "coverage_id": "src%2Fdaemon.rs%23rule-change%20requests%20from%20group%20members::src%2Fdaemon.rs%23requester%20restrict%2Floosen%20gate::src%2Fdaemon::ATTACK-CLASSES.md%23Access%20control",
+      "disposition": "candidate",
+      "reviewed_paths": ["src/daemon.rs", "src/enforce/mod.rs", "src/enforce/linux.rs", "src/enforce/plan.rs", "src/engine/grouping.rs", "src/collector/ebpf.rs", "src/helper.rs"],
+      "checks": [
+        {
+          "agent_id": "hunter-daemon",
+          "reviewed_paths": ["src/daemon.rs", "src/enforce/mod.rs"],
+          "invariant": "A silenced/airlocked service (or a process it started) cannot change rules; an unidentified process cannot loosen.",
+          "method": "source",
+          "result": "change() gates on enforcer.requester(peer.pid) (daemon.rs:250-254): Known/Unvouched whose ids satisfy r.set.restricts() are refused for EVERY op (RESTRICTED); Unknown/Unvouched with r.set.loosens(op) are refused ('could not identify'). restricts() (enforce/mod.rs:111-113) matches active silences/airlocks across the requester's own+ancestor+remembered ids; loosens() (enforce/mod.rs:116-126) flags Release/ReleaseAll/UnblockDest, Airlock{on:false}, Silence{already-silenced id}, and Zones Far->Near / added near networks. Match-arm guards verified case-by-case: every loosening direction is classified, tightening from Unknown is safe, Unvouched fails closed for both refusal and loosening. Watch-only mode refuses all rule ops with NO_GUARD except Zones acked-but-not-applied (daemon.rs:240-244). Enforce-before-ack with rollback on sync failure (daemon.rs:255-259). Tests pin the intended behavior (daemon.rs:641-660). No logic inversion or missing classification found.",
+          "artifact": null
+        },
+        {
+          "agent_id": "hunter-daemon",
+          "reviewed_paths": ["src/enforce/linux.rs", "src/enforce/plan.rs", "src/engine/grouping.rs"],
+          "invariant": "The requester identity is derived from kernel-controlled process facts, never from a caller-declared field; exec cannot drop a restriction when observed.",
+          "method": "source",
+          "result": "requester() (linux.rs:160-190) resolves peer.pid via read_proc (/proc/<pid> stat/cgroup/exe) plus remembered memory (known map or parent, linux.rs:288-300) and a live ppid ancestor walk capped at 64 (linux.rs:173-184). ServiceId comes from cgroup unit/app or exe path (grouping.rs:88-91,231-241); comm fallback only when exe is unreadable and is prefixed '/?/' to avoid collision (grouping.rs:124-132). carry()/forked() keep the old service in lineage across exec and fork (plan.rs:204-228), so an observed process cannot exec out of its silenced service. No request field selects the requester.",
+          "artifact": null
+        },
+        {
+          "agent_id": "hunter-daemon",
+          "reviewed_paths": ["src/collector/ebpf.rs", "src/daemon.rs"],
+          "invariant": "The gate is the only control for silenced peers, because the kernel guard does not filter their socket connects.",
+          "method": "source",
+          "result": "The eBPF guard attaches cgroup sock_addr hooks to connect for IPv4/IPv6 only and UDP sendmsg (collector/ebpf.rs:13,21-23); AF_UNIX connect is not hooked, so a silenced/airlocked process's connection to farfieldd's Unix socket is not refused by the kernel. The restrict/loosen gate is therefore load-bearing, confirming the threat model (RESTRICTED message, daemon.rs:41-43).",
+          "artifact": null
+        }
+      ],
+      "candidate_fingerprints": ["farfieldd-requester-pid-namespace-identity"],
+      "unresolved": []
+    }
+  ],
+  "candidates": [
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "farfieldd-requester-pid-namespace-identity",
+        "title": "Requester identity resolved from SO_PEERCRED pid via /proc without pid-namespace handling can evaluate the wrong process's rule chain",
+        "description": "The restrict/loosen gate calls enforcer.requester(peer.pid) (daemon.rs:250). LinuxEnforcer::requester resolves that pid by reading /proc/<pid> in farfieldd's own pid namespace (linux.rs:160-161 -> read_proc linux.rs:527-538). The code comments anticipate 'another pid namespace' (enforce/mod.rs:211) but only fail closed when the pid is ABSENT (Requester::Unknown). If a peer lives in a different pid namespace and the ucred.pid number collides with a live host process, read_proc succeeds for the WRONG process, so Requester::Known carries that process's service chain; restricts() then sees a non-silenced chain and the loosen gate passes for a peer whose true service is silenced or airlocked. Because the eBPF guard does not filter AF_UNIX connects (collector/ebpf.rs:13), such a peer can reach the socket at all. This is the only source-visible path where the gate can evaluate an identity other than the connecting process's; it is blocked on a kernel platform fact and a deployment fact, so it is returned as needs_validation rather than confirmed.",
+        "claimed_root_cause": "requester() treats the SO_PEERCRED pid as meaningful in farfieldd's namespace and reads /proc/<pid> directly, with no check that the pid belongs to the peer's namespace or that the resolved process is the connecting process. The 'another pid namespace' case is handled only when the pid is absent, not when the pid number collides with an unrelated live process.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/daemon.rs",
+            "line": 228,
+            "scope": "Daemon::reply",
+            "description": "Rule-change ops dispatch to Daemon::change with the authenticated peer; the gate is the sole authorization beyond group membership."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/enforce/linux.rs",
+            "line": 161,
+            "scope": "LinuxEnforcer::requester",
+            "description": "Resolves peer.pid via read_proc (/proc/<pid>) in farfieldd's namespace; returns Unknown only when the pid is absent, so a colliding pid yields Known with the wrong process's service chain."
+          },
+          {
+            "kind": "sink",
+            "file": "src/daemon.rs",
+            "line": 255,
+            "scope": "Daemon::change",
+            "description": "On gate pass, enforcer.sync applies the (possibly loosening) rule set to the kernel, so a mis-evaluated requester can release a silence it should be restricted from."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/daemon.rs",
+            "line": 250,
+            "description": "Gate: Known/Unvouched refused only when r.set.restricts(&ids, now); Unknown/Unvouched refused only when r.set.loosens(&op)."
+          },
+          {
+            "file": "src/enforce/linux.rs",
+            "line": 161,
+            "description": "read_proc(peer.pid) resolves the pid in farfieldd's namespace; Requester::Unknown is returned only when the pid is absent, not when it names a different process."
+          },
+          {
+            "file": "src/enforce/mod.rs",
+            "line": 211,
+            "description": "Comment 'it exited, or another pid namespace' shows intent to handle pid namespaces, but only the absent-pid case fails closed."
+          },
+          {
+            "file": "src/collector/ebpf.rs",
+            "line": 13,
+            "description": "Guard hooks connect for IPv4/IPv6 and UDP sendmsg only; AF_UNIX connects from silenced processes are not refused, so they can reach the socket."
+          },
+          {
+            "file": "src/engine/grouping.rs",
+            "line": 231,
+            "description": "service_of derives the chain from /proc cgroup/exe of the resolved pid; a wrong pid yields a wrong chain."
+          }
+        ],
+        "blockers": [
+          "SO_PEERCRED pid-namespace semantics (whether ucred.pid is the peer's own-namespace pid or translated into the reader's namespace) are a kernel/platform fact not settleable from source and not executable here; if the kernel translates to the reader's namespace, the collision case cannot arise and the concern is moot.",
+          "Deployment: the farfieldd socket must be reachable by a peer in a different pid namespace (e.g. bind-mounted into a container) with that peer in the farfield group, and farfieldd must run with --ebpf silencing active; none of these are source-visible."
+        ],
+        "validation_plan": {
+          "local": "On an isolated test Linux host (owner-observed, not run by this agent): run farfieldd --ebpf in the host pid namespace; from a process in a child pid namespace (unshare --pid --fork --mount-proc) sharing the socket, first probe SO_PEERCRED with getsockopt to record which namespace the returned pid belongs to; set a silence matching the peer's true service, then send a release op and observe whether the gate refuses (correct) or accepts (confused). Keep it to a single dummy service and a bounded request.",
+          "deployment": "Confirm whether any supported packaging shares /run/farfield into a pid namespace with farfield group membership; if no deployment does, downgrade to a non-issue."
+        }
+      }
+    }
+  ],
+  "hardening": [
+    "Best-effort requester tracking: a process of a silenced service that farfieldd never observes (started and reparented/execed within the ~1s scan window, RESCAN=10s at linux.rs:29, with proc-connector events unavailable) has empty held/lineage memory, and the live ppid ancestor walk misses a silenced ancestor once the parent exits or the process reparents to init (ppid=1, linux.rs:173-184); restricts() then sees no silenced id and the loosen gate passes. Exploitation needs farfield-group membership plus a <=1s race, and the design documents best-effort matching ('matched within a second', linux.rs:101). Consider refusing loosening when the requester's ancestry cannot be fully reconstructed, or seeding lineage from the rule set's service list.",
+    "The ancestor walk is capped at 64 hops (linux.rs:173); a silenced service deeper than 64 in the ppid chain with no remembered lineage is not matched by restricts(). Inherent best-effort; lineage memory covers observed ancestors.",
+    "Watch-only mode acks Op::Zones but neither applies nor persists it (daemon.rs:240-244) while refusing every other rule op with NO_GUARD; harmless (no enforcement without an enforcer) but the ack overstates. Consider refusing Zones too, or applying it to the persisted set.",
+    "farfieldd warns but continues when not root (src/bin/farfieldd.rs:26-28); non-root operation limits attribution to the caller's own processes and cannot bind the system socket, so it is self-harm within the caller's account, not a boundary violation. An explicit exit would be cleaner.",
+    "Auth::Group's /proc/<pid>/status supplementary-group re-check (daemon.rs:67,75-80) resolves the SO_PEERCRED pid after connect; pid reuse before the check can only cause a false refusal (fail-closed), never a false accept, because connect() was already gated by socket fs permissions. Inherent to Unix-socket peer auth."
+  ],
+  "uncovered": [
+    {
+      "surface": "farfield CLI helper-socket selection (FARFIELDD_SOCKET / FARFIELD_SHIELD_SOCKET environment overrides)",
+      "boundary": "the client chooses which unix socket it trusts as the privileged helper before sending rule-change requests",
+      "subsystem": "src/paths.rs, src/helper.rs, shield bridge",
+      "attack_class": "ATTACK-CLASSES.md#Access control (claimed principal versus channel identity)",
+      "starting_paths": ["src/paths.rs", "src/helper.rs", "shield/Sources/farfield-shield-bridge/main.swift"],
+      "reason": "The CLI resolves its helper socket from environment variables (paths.rs:64,71), so a process that controls the caller's environment can redirect rule-change requests to a rogue socket and have them silently dropped or answered with fabricated state, breaking the 'enforcement actually happened' invariant. This is a client-side channel-identity boundary adjacent to daemon-auth but owned by the client/helper units (cli-demo-isolation / helper-protocol-validation / shield-bridge-auth); the daemon itself binds a fixed root-owned path and is unaffected, so it is returned here for routing rather than hunted as a finding."
+    }
+  ]
+}

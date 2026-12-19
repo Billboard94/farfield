@@ -155,7 +155,7 @@ public enum Wire {
     public static func rules(_ r: RuleSet) -> Data {
         line([
             "v": protocolVersion,
-            "silenced": r.silences.values.sorted { $0.id < $1.id }.map { [$0.id.raw, $0.until.map { NSNumber(value: $0) } ?? NSNull()] as [Any] },
+            "silenced": r.silences.values.sorted { $0.id < $1.id }.map { ["id": $0.id.raw, "until": $0.until.map { NSNumber(value: $0) } ?? NSNull(), "lan": $0.lan] as [String: Any] },
             "blocked_dests": r.blocked.map(\.description).sorted(),
             "airlocked": r.airlocked.map(\.raw).sorted(),
         ])

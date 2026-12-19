@@ -51,18 +51,21 @@ struct Columns {
     state: Option<usize>,
     bytes_in: Option<usize>,
     bytes_out: Option<usize>,
+    /// Number of header fields, to detect extra commas inside a process name
+    /// (NEW-11). The named columns are anchored to the end of the row.
+    count: usize,
 }
 
 fn columns(header: &str) -> Columns {
     let cols: Vec<&str> = header.trim().split(',').collect();
     let find = |n: &str| cols.iter().position(|c| c.trim() == n);
-    Columns { id: find("").unwrap_or(0), state: find("state"), bytes_in: find("bytes_in"), bytes_out: find("bytes_out") }
+    Columns { id: find("").unwrap_or(0), state: find("state"), bytes_in: find("bytes_in"), bytes_out: find("bytes_out"), count: cols.len() }
 }
 
 /// Parses one complete sample: the header line followed by its rows.
 pub fn parse_sample(text: &str) -> NettopSample {
     let mut out = NettopSample::default();
-    let mut cols = Columns { id: 0, state: Some(1), bytes_in: Some(2), bytes_out: Some(3) };
+    let mut cols = Columns { id: 0, state: Some(1), bytes_in: Some(2), bytes_out: Some(3), count: 5 };
     let mut current: Option<Pid> = None;
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -74,11 +77,19 @@ pub fn parse_sample(text: &str) -> NettopSample {
             continue;
         }
         let fields: Vec<&str> = line.split(',').collect();
-        let Some(first) = fields.get(cols.id).map(|s| s.trim()) else {
+        // NEW-11: nettop prints the process name unquoted, so a comma in it
+        // inserts extra fields before the fixed tail columns. Those columns
+        // are anchored to the end of the row, so the shift is the field-count
+        // difference; the id field spans cols.id..=cols.id+shift.
+        let shift = fields.len() as isize - cols.count as isize;
+        if shift < 0 || cols.id + shift as usize >= fields.len() {
             out.skipped += 1;
             continue;
-        };
-        let get = |i: Option<usize>| i.and_then(|i| fields.get(i)).map(|s| s.trim()).unwrap_or("");
+        }
+        let shift = shift as usize;
+        let first = fields[cols.id..=cols.id + shift].join(",");
+        let first = first.trim();
+        let get = |i: Option<usize>| i.and_then(|i| fields.get(i + shift)).map(|s| s.trim()).unwrap_or("");
         let num = |i: Option<usize>| -> Option<u64> { get(i).parse().ok() };
 
         if let Some((proto, endpoints)) = flow_prefix(first) {
@@ -182,34 +193,6 @@ fn parse_endpoint(s: &str, v6: bool) -> Option<Option<SocketAddr>> {
     Some(Some(SocketAddr::new(ip, port)))
 }
 
-/// Splits a stream of nettop output into complete samples: feed lines, and
-/// a finished sample comes out each time the next header arrives.
-#[derive(Debug, Default)]
-pub struct SampleSplitter {
-    buf: String,
-    started: bool,
-}
-
-impl SampleSplitter {
-    pub fn push_line(&mut self, line: &str) -> Option<String> {
-        if is_header(line) {
-            let done = if self.started { Some(std::mem::take(&mut self.buf)) } else { None };
-            self.started = true;
-            self.buf.push_str(line);
-            self.buf.push('\n');
-            return done;
-        }
-        if self.started {
-            // Guard against an endless sample if the header never repeats.
-            if self.buf.len() < 16 << 20 {
-                self.buf.push_str(line);
-                self.buf.push('\n');
-            }
-        }
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +232,26 @@ mod tests {
     }
 
     #[test]
+    fn comma_in_process_name_is_parsed() {
+        // NEW-11: nettop prints the ≤16-char comm unquoted, so the row has
+        // one extra field and the flow rows must not be dropped with it.
+        let s = parse_sample(",state,bytes_in,bytes_out,\nweird,name with.86022,,0,0,\ntcp4 192.168.1.20:12345<->93.184.216.34:443,Established,10,20,\n");
+        assert_eq!(s.skipped, 0, "{s:?}");
+        assert!(s.processes.iter().any(|p| p.name == "weird,name with" && p.pid == 86022), "{:?}", s.processes);
+        let f = s.sockets.iter().find(|x| x.pid == 86022).unwrap();
+        assert_eq!(f.bytes_in, Some(10));
+        assert_eq!(f.bytes_out, Some(20));
+
+        // The terminal format's leading time column stays anchored too.
+        let s = parse_sample(
+            "time,,state,bytes_in,bytes_out,\n22:12:19.99,weird,name.86022,,1,2,\n22:12:19.98,tcp4 192.168.1.20:1<->93.184.216.34:443,Established,3,4,\n",
+        );
+        assert_eq!(s.skipped, 0, "{s:?}");
+        assert_eq!(s.sockets[0].bytes_in, Some(3));
+        assert_eq!(s.sockets[0].bytes_out, Some(4));
+    }
+
+    #[test]
     fn terminal_format_with_time_column() {
         let s = parse_sample("time,,state,bytes_in,bytes_out,\n22:12:19.990208,syslogd.363,,0,2869,\n22:12:19.98,tcp4 192.168.1.20:50795<->93.184.216.34:443,Established,35344,1200,\n");
         assert_eq!(s.skipped, 0);
@@ -264,20 +267,6 @@ mod tests {
         let f = &s.sockets[0];
         assert_eq!((f.bytes_out, f.bytes_in), (Some(7), Some(9)));
         assert_eq!(f.state, SockState::Established);
-    }
-
-    #[test]
-    fn splitter_emits_complete_samples() {
-        let mut sp = SampleSplitter::default();
-        let mut out = Vec::new();
-        for l in ["garbage", ",state,bytes_in,bytes_out,", "a.1,,1,1,", ",state,bytes_in,bytes_out,", "b.2,,1,1,", ",state,bytes_in,bytes_out,"] {
-            if let Some(s) = sp.push_line(l) {
-                out.push(s);
-            }
-        }
-        assert_eq!(out.len(), 2);
-        assert!(out[0].contains("a.1") && !out[0].contains("b.2"));
-        assert!(out[1].contains("b.2"));
     }
 
     #[test]

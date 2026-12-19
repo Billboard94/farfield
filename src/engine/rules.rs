@@ -13,7 +13,11 @@ use super::{Ctx, Service};
 /// are excluded: Gatekeeper puts quarantined apps there.
 pub fn in_temp_location(exe: &Path, downloads: &Path) -> bool {
     let s = exe.to_string_lossy();
-    if s.contains("/AppTranslocation/") {
+    // M2: only a genuine translocation path is exempt. A bare
+    // "/AppTranslocation/" component can be created by anyone under /tmp or
+    // Downloads, and must keep its D1 signal.
+    let translocated = (s.starts_with("/private/var/folders/") || s.starts_with("/var/folders/")) && s.contains("/AppTranslocation/");
+    if translocated {
         return false;
     }
     const TEMP: [&str; 6] = ["/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/dev/shm/", "/run/shm/"];
@@ -93,7 +97,11 @@ pub fn evaluate_service(svc: &Service, blocklisted: &[IpAddr], ctx: &Ctx<'_>) ->
             push(RuleId::N2, format!("{n} is listening on {addr}{more}, reachable from outside this machine"));
         }
     }
-    if !trusted && matches!(svc.identity, CodeIdentity::AdHoc { .. }) && (window_traffic > 0 || svc.stats.new_conns > 0 || svc.stats.attempts_blocked > 0) {
+    if !trusted
+        && !silenced
+        && matches!(svc.identity, CodeIdentity::AdHoc { .. })
+        && (window_traffic > 0 || svc.stats.new_conns > 0 || svc.stats.attempts_blocked > 0)
+    {
         push(RuleId::N3, format!("{n} is ad-hoc signed and reached the far field"));
     }
     out
@@ -107,7 +115,16 @@ mod tests {
     #[test]
     fn temp_locations() {
         let dl = PathBuf::from("/Users/u/Downloads");
-        for y in ["/tmp/x/node", "/private/tmp/a", "/var/tmp/b", "/dev/shm/c", "/Users/u/Downloads/tool"] {
+        for y in [
+            "/tmp/x/node",
+            "/private/tmp/a",
+            "/var/tmp/b",
+            "/dev/shm/c",
+            "/Users/u/Downloads/tool",
+            // M2: a crafted component named AppTranslocation is still temp.
+            "/tmp/AppTranslocation/evil",
+            "/Users/u/Downloads/AppTranslocation/evil",
+        ] {
             assert!(in_temp_location(Path::new(y), &dl), "{y}");
         }
         for n in [

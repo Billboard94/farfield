@@ -123,11 +123,14 @@ fn signed_id(identity: &CodeIdentity, bundle_id: Option<&str>) -> Option<Service
 
 fn exe_id(p: &ProcessRecord) -> ServiceId {
     match &p.exe {
-        Some(e) => ServiceId::new("path", &e.to_string_lossy()),
+        // The exe path comes from the process and may carry control or bidi
+        // characters; keep it printable so the id is safe to persist and show
+        // (L-E6), matching ServiceId::parse's SEC-3 check.
+        Some(e) => ServiceId::new("path", &crate::format::printable(&e.to_string_lossy())),
         // No readable executable (another user's process without the helper):
         // the process name is the best we have. Prefixed so it can never
         // collide with a real path.
-        None => ServiceId::new("path", &format!("/?/{}", p.name)),
+        None => ServiceId::new("path", &format!("/?/{}", crate::format::printable(&p.name))),
     }
 }
 

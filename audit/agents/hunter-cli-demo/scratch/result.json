@@ -1,0 +1,241 @@
+{
+ "units": [
+  {
+   "coverage_id": "src%2Fapp.rs%23demo%20mode%20state%20and%20helper%20connect::src%2Fpaths.rs%23for_root%20scoping%20of%20farfieldd%2Fshield%20sockets::src%2Fapp::ATTACK-CLASSES.md%23Business%20logic::demo",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "src/app.rs",
+    "src/paths.rs",
+    "src/tui/mod.rs",
+    "src/tui/view.rs",
+    "src/helper.rs",
+    "src/demo.rs",
+    "src/cli.rs",
+    "src/main.rs",
+    "src/config.rs",
+    "src/policy.rs",
+    "src/daemon.rs",
+    "src/enforce/mod.rs",
+    "src/engine/grouping.rs",
+    "src/doctor.rs",
+    "shield/Sources/farfield-shield-bridge/main.swift",
+    "contrib/systemd/farfieldd.service",
+    "contrib/systemd/farfieldd-ebpf.conf",
+    "tests/cli.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-cli-demo",
+     "reviewed_paths": [
+      "src/tui/mod.rs",
+      "src/app.rs",
+      "src/paths.rs",
+      "src/helper.rs",
+      "src/cli.rs"
+     ],
+     "invariant": "Demo/fixture synthetic sessions must not reach the real farfieldd/shield helper; for_root must scope every machine-shared endpoint",
+     "method": "source",
+     "result": "State isolation holds (demo config/state/runtime under an exclusive 0700 tempfile dir via Paths::for_root, src/tui/mod.rs:903-907; system_shield=false blocks clear_shield_rules_file, src/app.rs:69-77; status.json and history gated off, src/tui/mod.rs:909-911,923). But farfieldd_socket() ignores Paths entirely (env FARFIELDD_SOCKET or absolute /run/farfield/farfieldd.sock, src/paths.rs:70-72), App::load calls helper::try_connect unconditionally with no demo/fixture parameter (src/app.rs:162-175, src/tui/mod.rs:908), and TUI enforcement keys s/u/b/A (src/tui/mod.rs:497-502) plus helper_for reconnect (src/app.rs:345-362) have no demo gate. On Linux, `farfield --demo` therefore targets and connects to the real daemon's socket path.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-cli-demo",
+     "reviewed_paths": [
+      "src/paths.rs",
+      "shield/Sources/farfield-shield-bridge/main.swift",
+      "tests/cli.rs",
+      "contrib/systemd/farfieldd.service"
+     ],
+     "invariant": "Sibling equivalence: both helper sockets must be scoped under for_root",
+     "method": "source",
+     "result": "Asymmetric. shield_socket() default is home-relative (src/paths.rs:63-68), so under for_root it resolves inside the demo tempdir and the macOS bridge default (NSHomeDirectory()/Library/Application Support/farfield/shield.sock, main.swift:155) is unreachable from demo \u2014 macOS demo is isolated by default. farfieldd_socket() default is absolute and matches the systemd listener exactly (/run/farfield/farfieldd.sock, farfieldd.service:16, farfieldd-ebpf.conf:13) \u2014 Linux demo is not isolated. The repo's own integration tests neutralize both defaults with env vars (tests/cli.rs:33-34), confirming the defaults escape test roots.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-cli-demo",
+     "reviewed_paths": [
+      "src/daemon.rs",
+      "src/enforce/mod.rs"
+     ],
+     "invariant": "Daemon-side controls bound what a demo-originated connection can change (peer-owned boundary relied on by this unit)",
+     "method": "source",
+     "result": "farfieldd accepts the demo client like any authenticated peer (SO_PEERCRED + Auth::Group; daemon-auth is peer-owned): Hello returns [Attribution] watch-only or [+Silence,+BlockDest,+Airlock] with an enforcer (daemon.rs:214-220). Zones is acknowledged even without an enforcer (daemon.rs:240-243) and with one passes through the restricts/loosens gate and requester resolution (daemon.rs:250-254, enforce/mod.rs:111-126; Zones loosens only when it adds near field, enforce/mod.rs:123), then applies to the machine-wide RuleSet (enforce/mod.rs:88-91), syncs, persists and logs with the requesting uid (daemon.rs:255-264). No demo-specific handling exists anywhere on either side.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-cli-demo",
+     "reviewed_paths": [
+      "src/app.rs",
+      "src/tui/mod.rs",
+      "src/policy.rs",
+      "src/config.rs",
+      "src/demo.rs",
+      "src/engine/grouping.rs"
+     ],
+     "invariant": "Demo-mode writes and derived state stay inside the tempdir, and demo ops carry only demo-derived data",
+     "method": "source",
+     "result": "Trust/rules/config writes go to the demo dir (Store over for_root paths; load_rules missing-file -> default, policy.rs:206; tempdir removed on exit, tui/mod.rs:1001-1003). Demo config is defaults (config.rs:120 NotFound -> Config::default; lan=Near, near=[] at config.rs:99-100), which is what demo pushes as zones. Demo ops carry demo-derived targets: real public IPs in frames (demo.rs:90-125, e.g. 142.250.185.78) usable via 'b' -> block_dest (app.rs:431-439), and mac:-scheme ids from signed demo processes (engine/grouping.rs:116-119: mac:com.spotify.client, mac:ollama) usable via silence/airlock; drive_airlock reconciles against the real daemon's seals and can send airlock-off for demo-detected liftable runtimes (app.rs:476-520,543-551), and release_session_airlocks runs on exit (tui/mod.rs:996).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-cli-demo",
+     "reviewed_paths": [
+      "src/paths.rs",
+      "src/tui/mod.rs",
+      "contrib/systemd/farfieldd.service",
+      "shield/Sources/farfield-shield-bridge/main.swift"
+     ],
+     "invariant": "IPC lifecycle: no unprivileged attacker can impersonate the helper at a path demo resolves to",
+     "method": "source",
+     "result": "No cross-principal impersonation vector found. /run/farfield is root-owned 0755 via systemd RuntimeDirectory (farfieldd.service:28-29), so non-root cannot plant the default farfieldd socket; the demo shield socket path lives inside the exclusive 0700 tempfile dir; the bridge refuses to replace a foreign socket (main.swift:185-195). FARFIELDD_SOCKET/FARFIELD_SHIELD_SOCKET overrides are honored even under for_root (src/paths.rs:64,71) but are same-user environment substitution, which per core discipline is not a boundary violation \u2014 recorded as hardening, not a candidate.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "paths-farfieldd-socket-unscoped-demo-connect"
+   ],
+   "unresolved": []
+  }
+ ],
+ "candidates": [
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "paths-farfieldd-socket-unscoped-demo-connect",
+    "title": "Demo/fixture sessions connect to and operate the real farfieldd: for_root does not scope the farfieldd socket and no synthetic-mode gate exists on the helper connect",
+    "description": "`farfield --demo` is documented as a synthetic scenario 'instead of this machine' (src/cli.rs:31) and isolates its state in an exclusive tempfile dir via Paths::for_root (src/tui/mod.rs:903-907). That isolation covers config/state/runtime and the Shield socket (shield_socket() is home-relative, src/paths.rs:63-68, so macOS demo cannot reach the real bridge), but farfieldd_socket() ignores the root entirely: it returns $FARFIELDD_SOCKET or the absolute /run/farfield/farfieldd.sock (src/paths.rs:70-72), which is exactly where the systemd listener binds (contrib/systemd/farfieldd.service:16). App::load/load_opts calls helper::try_connect unconditionally with no demo or fixture parameter (src/app.rs:162-175; src/tui/mod.rs:908 runs it for both demo and --fixture), and on connect sends Op::Zones with the demo's default config (lan=Near, near=[], src/app.rs:179-180, src/config.rs:99-100,120) plus sync_rules of the demo rules.toml (src/app.rs:183-184, no-op on a fresh dir since missing rules default, src/policy.rs:206). Every TUI enforcement key (s/u/b/A, src/tui/mod.rs:497-502) then operates on that live connection with no demo check, sending machine-wide silence/block_dest/airlock ops for demo-derived targets \u2014 real public IPs from the demo frames (src/demo.rs:90-125) and mac:-scheme ids (src/engine/grouping.rs:116-119). drive_airlock reconciles against the real daemon's seal list on every ingest and can lift seals matching demo-detected runtimes (src/app.rs:476-520), and release_session_airlocks runs on exit (src/tui/mod.rs:996). The daemon treats the demo client as an ordinary authenticated peer: Zones is acknowledged even without an enforcer (src/daemon.rs:240-243), and with an enforcer ops apply to the machine-wide RuleSet, persist, and log (src/daemon.rs:250-264, src/enforce/mod.rs:88-91). Net effect: a session whose advertised contract excludes the machine reaches and mutates machine-wide enforcement state on Linux whenever farfieldd is running; the mode label also misreports WatchFarfieldd for synthetic frames (src/app.rs:188-192, src/tui/view.rs:348). The same root cause applies to `--fixture` ('for demos and bug reports', src/cli.rs:24-27), which shares tui::run's ungated App::load.",
+    "claimed_root_cause": "Paths::for_root scopes config/state/runtime and shield_socket's default (home-relative) but farfieldd_socket() resolves only $FARFIELDD_SOCKET or the absolute /run/farfield/farfieldd.sock, ignoring the root (src/paths.rs:70-72), and neither App::load nor any TUI enforcement action carries a demo/fixture gate, so synthetic sessions connect to and operate the real root daemon on Linux. The isolation control is applied to one helper sibling (Shield) and not the other (farfieldd), and to state files but not to the machine-shared endpoint.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "src/tui/mod.rs",
+      "line": 903,
+      "scope": "tui::run demo bootstrap",
+      "description": "--demo creates an exclusive 0700 tempfile dir and resolves Paths::for_root(d.path()) (lines 903-907), then calls App::load(paths) (line 908) with no demo awareness; --fixture (global, src/cli.rs:24-27) shares this path."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/app.rs",
+      "line": 172,
+      "scope": "App::load_opts helper connect",
+      "description": "helper::try_connect(&paths) runs unconditionally; on success with Cap::Silence it sends h.zones(cfg.lan, cfg.near_networks) (line 180) and sync_rules of the loaded rules.toml (lines 183-184); mode becomes WatchFarfieldd (lines 188-192)."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/paths.rs",
+      "line": 70,
+      "scope": "Paths socket resolution",
+      "description": "farfieldd_socket() never consults self (the for_root root): env FARFIELDD_SOCKET or absolute /run/farfield/farfieldd.sock \u2014 asymmetric with shield_socket() (lines 63-68, home-relative, isolated under for_root)."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/helper.rs",
+      "line": 480,
+      "scope": "helper client connect",
+      "description": "try_connect picks paths.farfieldd_socket() on Linux (Kind::for_platform, lines 303-309) and connects + hello (lines 344-366, 489-492); no caller passes any synthetic-session context."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/tui/mod.rs",
+      "line": 497,
+      "scope": "TUI enforcement actions",
+      "description": "Keys s/u/b/A (lines 497-502) call app.silence/release/block_dest/set_airlock with no demo check; helper_for (src/app.rs:345-362) reconnects via try_connect when needed; block_selected_flow (src/tui/mod.rs:692-700) blocks demo-frame destination IPs machine-wide."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/app.rs",
+      "line": 476,
+      "scope": "airlock driver",
+      "description": "drive_airlock reads the real daemon's rules() on first ingest and reconciles, sending airlock off for seals matching demo-detected liftable runtimes (mac:ollama from src/demo.rs:41-42 via src/engine/grouping.rs:116-119); release_session_airlocks runs on exit (src/app.rs:543-551, src/tui/mod.rs:996)."
+     },
+     {
+      "kind": "sink",
+      "file": "src/daemon.rs",
+      "line": 237,
+      "scope": "farfieldd rule sink",
+      "description": "change() applies ops to the machine-wide RuleSet (src/enforce/mod.rs:49-95; Zones at 88-91), syncs to the enforcer, persists via save(), and logs 'uid {}: <op>' (lines 255-264); Zones is acknowledged even without an enforcer (lines 240-243). Daemon acceptance depends on peer-owned gates (Auth::Group, restricts/loosens, requester resolution)."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "src/paths.rs",
+      "line": 70,
+      "description": "farfieldd_socket(): env::var_os(\"FARFIELDD_SOCKET\") or absolute /run/farfield/farfieldd.sock \u2014 ignores the Paths root that for_root sets."
+     },
+     {
+      "file": "src/paths.rs",
+      "line": 63,
+      "description": "shield_socket() default is self.home.join(\"Library/Application Support/farfield/shield.sock\") \u2014 home-scoped, isolated under for_root; the sibling asymmetry."
+     },
+     {
+      "file": "src/tui/mod.rs",
+      "line": 905,
+      "description": "demo resolves Paths::for_root(tempdir); line 908 calls App::load unconditionally for demo and --fixture alike."
+     },
+     {
+      "file": "src/app.rs",
+      "line": 172,
+      "description": "load_opts calls helper::try_connect(&paths) with no demo/fixture parameter anywhere in App."
+     },
+     {
+      "file": "src/app.rs",
+      "line": 180,
+      "description": "On connect with Cap::Silence, h.zones(cfg.lan, ...) is sent; demo cfg is defaults (src/config.rs:120 NotFound -> default; lan=Near, near=[] at lines 99-100), so the real daemon's zone definition is overwritten with demo defaults when it differs."
+     },
+     {
+      "file": "src/cli.rs",
+      "line": 31,
+      "description": "Demo is documented as 'a synthetic two-minute scenario instead of this machine'; --fixture (line 24) as 'for demos and bug reports' \u2014 the advertised isolation contract."
+     },
+     {
+      "file": "contrib/systemd/farfieldd.service",
+      "line": 16,
+      "description": "ExecStart binds exactly /run/farfield/farfieldd.sock, matching the unscoped client default; RuntimeDirectory=farfield 0755 root-owned (lines 28-29)."
+     },
+     {
+      "file": "src/demo.rs",
+      "line": 90,
+      "description": "Demo frames carry real public IPs (142.250.185.78, 104.16.12.4, 151.101.2.217, ...); 'b' in demo sends BlockDest for these to the real daemon (src/app.rs:431-439), blocking them machine-wide for every service."
+     },
+     {
+      "file": "src/engine/grouping.rs",
+      "line": 119,
+      "description": "Signed demo processes group to mac:-scheme ids (mac:com.spotify.client, mac:ollama), the ids demo silence/airlock ops would carry to the daemon."
+     },
+     {
+      "file": "src/daemon.rs",
+      "line": 264,
+      "description": "Every accepted rule change is logged with the requesting uid \u2014 the owner-observable effect of a demo-originated op."
+     },
+     {
+      "file": "tests/cli.rs",
+      "line": 33,
+      "description": "The project's own integration tests neutralize both socket defaults with FARFIELD_SHIELD_SOCKET/FARFIELDD_SOCKET env vars, evidence the defaults escape test roots."
+     },
+     {
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 155,
+      "description": "Bridge default socket is NSHomeDirectory()-scoped, so macOS demo's for_root home-relative lookup cannot reach the real bridge by default \u2014 the isolation that Linux lacks."
+     }
+    ],
+    "blockers": [
+     "Source-first policy: no target code may be executed in this run, and the promotion allowlist is EMPTY for this run, so no bounded local check can be run or predeclared for the decisive end-to-end effect.",
+     "The decisive mutation chain requires a Linux host running farfieldd with an enforcer (eBPF drop-in, contrib/systemd/farfieldd-ebpf.conf) so Hello advertises Silence/BlockDest/Airlock (src/daemon.rs:216-219); the audit host is macOS arm64 and src/bin/farfieldd.rs:66-68 bails on non-Linux. Watch-only farfieldd advertises Cap::Attribution only, in which case demo's reach is connect+hello with no rule ops (app.rs:179 gate; TUI shows 'Silence needs a helper', src/tui/mod.rs:601-603).",
+     "Whether the daemon accepts demo's specific ops depends on peer-owned gates (daemon-auth, daemon-rule-authority): farfield-group membership, restricts/loosens (src/enforce/mod.rs:111-126; Zones loosens only when adding near field, line 123), requester resolution (src/daemon.rs:250-254), and whether demo-derived mac:/platform: ids match any real Linux service identity. The full impact chain needs one owner-observed Linux run."
+    ],
+    "validation_plan": {
+     "local": "On a Linux host or VM with farfieldd running in eBPF mode, as a farfield-group user: snapshot `farfield rules --json` and the daemon journal; run `farfield --demo`, press s/b/A on demo rows; confirm the daemon logs the ops ('uid ...', src/daemon.rs:264) and the machine-wide rule set changes (zones reset to demo defaults lan=near/near=[], silences/blocks with demo-derived ids) while the demo tempdir's rules.toml is discarded on exit. Narrower check without the real daemon: create a dummy UnixStream listener in scratch, point FARFIELDD_SOCKET at it, run `farfield --demo`, and observe connect+hello+zones lines from the client \u2014 proving the synthetic session routes to a socket outside for_root with no gate (note this exercises the same-user env-var channel; the default-path fact itself is already source-settled at src/paths.rs:70-72 and needs no runtime check).",
+     "deployment": "Owner-observed check on a standard Linux .deb/.rpm host (farfieldd installed-but-not-enabled by default): enable the eBPF drop-in, have a farfield-group user run `farfield --demo`, and diff `farfield rules` before/after plus the daemon journal; also confirm the macOS case stays isolated (demo's shield_socket resolves inside the tempdir, main.swift:155) unless FARFIELD_SHIELD_SOCKET is set, and note that --fixture shares the same ungated App::load path."
+    }
+   }
+  }
+ ],
+ "hardening": [
+  "for_root/demo should ignore the FARFIELDD_SOCKET and FARFIELD_SHIELD_SOCKET overrides (src/paths.rs:64,71 check env before any scoping); today the env vars defeat for_root scoping for both sockets. Same-user environment substitution only, so not a boundary violation per core discipline, but the isolation control is incomplete.",
+  "Smallest fix for the candidate: skip the helper connect for synthetic sessions (give App::load an offline/no-helper flag used by demo and --fixture in src/tui/mod.rs:908 and the cli::run observe paths), or mirror shield_socket's home-scoping for farfieldd_socket under for_root so the unscoped absolute default cannot be the demo target.",
+  "Demo/fixture mode labels render the real helper's mode with a '\u00b7 demo' suffix (src/tui/view.rs:348); since the Linux connection is real, the label reinforces the false isolation contract \u2014 synthetic sessions should force the WatchOnly label.",
+  "src/paths.rs:125-145 tests cover only expand/atomic-write; add a unit test asserting Paths::for_root(d).farfieldd_socket() stays under d (or is unreachable), instead of the current workaround in tests/cli.rs:33-34 that neutralizes the defaults with env vars."
+ ],
+ "uncovered": []
+}

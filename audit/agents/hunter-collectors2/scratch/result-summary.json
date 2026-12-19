@@ -1,0 +1,96 @@
+{
+  "agent_id": "hunter-collectors2",
+  "candidates": [
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "collector-events-delegation-pid-recount",
+        "title": "Delegated-flow pid re-attribution re-counts cumulative bytes in the engine's per-socket deltas",
+        "description": "With a Shield that streams events, app.collector() wraps the macOS collector in EventMerger (src/app.rs:224-228). For a delegated flow (e.g. nsurlsessiond downloading for an app), when the Shield flow event reaches the merger at least one sample after the sampler first saw the socket, merge() rewrites the sampled socket's pid from the daemon to the Shield-claimed originating app (src/collector/events.rs:205-209, Tracked::owner at 64-67). The engine's per-socket delta accounting keys FlowKey on pid (src/engine/mod.rs:186-192,404) and carries counters across samples (src/engine/mod.rs:216,629): the changed pid is a key miss, so prev.counters.get returns None and the socket's full cumulative byte counter is counted as new traffic (src/engine/mod.rs:411) while is_new increments the new-connection count again (src/engine/mod.rs:406,433-434,440-441). The delta already counted under the old pid key remains in the totals, so the flow's bytes are over-counted by the cumulative value at first sampling and its connection is counted twice — violating the merger's own stated invariant that per-socket deltas stay correct and nothing is counted twice (src/collector/events.rs:12-15). If the daemon pid already maps to the app's service via works_for (src/engine/mod.rs:359-369; src/collector/macos/mod.rs:197-208), the double count lands inside a single service. Impact: overstated per-service far-field byte totals and new-connection counts for delegated flows in the TUI, reports, history, and status.json; enforcement is unaffected (Shield/farfieldd filter live flows independently). The timing window (event forwarded by the bridge within ~200ms polling, main.swift:288-307, plus up to 3s XPC timeouts, versus nettop's per-interval sampling) makes the sequence reachable for any delegated flow opening near the end of a sample interval, but the end-to-end observed result was not run because this is a source-first audit.",
+        "claimed_root_cause": "The merger's delegation pid rewrite has no accounting migration: nothing moves the socket's previously counted delta from the old pid key, and the engine treats any pid change as a brand-new flow (FlowKey includes pid; key miss counts the full cumulative counter). A delegation event that arrives after the socket was already sampled therefore causes the flow's cumulative bytes to be counted once under the old pid and again in full under the new pid.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/collector/events.rs",
+            "line": 131,
+            "scope": "EventMerger::apply",
+            "description": "A Shield flow event for a delegated flow (pid=daemon, app_pid=app) arrives from the helper subscription in a sample after the sampler already saw the socket."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/collector/events.rs",
+            "line": 208,
+            "scope": "EventMerger::merge",
+            "description": "The sampled socket matching the tracked flow (src/collector/events.rs:198-203) has its pid rewritten to t.owner() (the originating app), changing the socket's pid across samples."
+          },
+          {
+            "kind": "propagation",
+            "file": "src/engine/mod.rs",
+            "line": 404,
+            "scope": "engine::evaluate per-socket deltas",
+            "description": "FlowKey includes pid; the rewritten pid produces a key absent from the previous sample's counters map (src/engine/mod.rs:216,629)."
+          },
+          {
+            "kind": "sink",
+            "file": "src/engine/mod.rs",
+            "line": 411,
+            "scope": "engine::evaluate per-socket deltas",
+            "description": "Key miss counts the full cumulative counter as new delta (None => (cin, cout)) and is_new (line 406) re-increments new_conns (lines 433-434,440-441); the old pid's already-counted delta is retained, so the flow's bytes and connection are counted twice across services/state."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/collector/events.rs",
+            "line": 14,
+            "description": "Module-stated invariant: synthetic/sampled dedup exists 'so the engine's per-socket deltas stay correct ... nothing is counted twice' (lines 12-15)."
+          },
+          {
+            "file": "src/collector/events.rs",
+            "line": 208,
+            "description": "merge() rewrites a sampled socket's pid to t.owner() when a delegated flow event matches; the rewrite persists on every later sample while the flow is tracked."
+          },
+          {
+            "file": "src/collector/events.rs",
+            "line": 374,
+            "description": "Existing test delegated_flow_is_credited_to_the_app (lines 374-382) demonstrates the rewrite from a single sample; no test covers the event arriving one sample late."
+          },
+          {
+            "file": "src/engine/mod.rs",
+            "line": 186,
+            "description": "FlowKey { pid, proto, local, remote, key } — pid is part of the per-socket delta key (lines 186-192)."
+          },
+          {
+            "file": "src/engine/mod.rs",
+            "line": 406,
+            "description": "is_new is true for a key miss (line 406); delta on miss is the full cumulative counter (line 411); counters persist across samples via State.counters (lines 216, 629)."
+          },
+          {
+            "file": "src/app.rs",
+            "line": 225,
+            "description": "EventMerger wraps the platform collector whenever the Shield helper offers Cap::Events at Depth::Full (lines 224-228), so this is the default macOS capture path."
+          }
+        ],
+        "blockers": [
+          "Source-first audit policy forbids the hunter from running, building, or testing target code; the decisive observed result (engine per-service byte totals and new-connection counts after a two-sample delegation sequence) requires a bounded local producer/consumer harness that only the parent may run.",
+          "The promotion allowlist for this run is empty, so no local-check artifact can be produced or promoted even if a check were run."
+        ],
+        "validation_plan": {
+          "local": "Deterministic harness in the parent-approved sandbox, mirroring the existing EventMerger tests (src/collector/events.rs:351-354 uses Source::Channel with hand-fed events): build EventMerger over FixtureCollector frames and drive >=3 samples — sample 1 with no socket (establishes non-first baseline); sample 2 frame containing the nsurlsessiond socket (pid=daemon, bytes_out=B1) with no event sent, fed through engine::evaluate (or the engine delta block src/engine/mod.rs:395-462) so the daemon-side key records (B1,B1) and the service total gains B1; then send Event::Flow with pid=daemon, app_pid=APP, same remote/proto, closed=None, up/down=B2 via the channel and sample again: the merger rewrites the socket pid to APP (assert via src/collector/events.rs:208 path), the engine sees a new FlowKey and adds the full B2 as delta plus a second new_conns. Assert the flow's total counted bytes equal B2 (kernel cumulative), not B1+B2, and new_conns equals 1. A pure-logic alternative: assert directly that FlowKey{pid:APP,...} misses prev.counters containing FlowKey{pid:daemon,...} after the rewrite, which is the same root cause one step upstream.",
+          "deployment": "None required — the defect is entirely in-repo (Rust merger plus engine delta accounting); no deployment, platform, or topology fact is decisive."
+        }
+      }
+    }
+  ],
+  "hardening": [
+    "src/collector/events.rs:161-165 — Event::Attempt events are not checked for pid==0 while Event::Flow rejects pid==0 (src/collector/events.rs:135): inconsistent validation at the same SEC-3 boundary; a legitimate Shield producer emits audit-token pids (nonzero), so impact would be a pid-0 blocked-attempt row in display only.",
+    "src/collector/events.rs:40,174,227 — open flows the Shield never closed stay tracked up to STALE_MS=15min and keep emitting synthetic Established sockets; if the originating pid is reused by a new process connecting to the same remote/proto while the Shield's local endpoint is unknown (src/collector/events.rs:198-203,216-219), the stale flow can misattribute bytes and drop the new process's sampled socket. Bounded (15min/MAX_FLOWS), single-user display impact, and not attacker-reachable since the event producer is the root extension; consider closing stale flows earlier or re-validating pid liveness at merge.",
+    "src/app.rs:255-256 — CaptureMode stays EventBased whenever the helper statically offers Cap::Events, even while the merger's subscription is disconnected; only the merger's per-sample warning (src/collector/events.rs:276-278) reveals the gap. CaptureMode is descriptive (view/report/statefile/verdict_label), so no trust or enforcement effect.",
+    "src/collector/macos/mod.rs:408 — run_once caps nettop stdout at 16MB with no truncation warning; an over-cap sample is silently partially parsed (under-reporting of sockets). Requires an extreme socket count to reach.",
+    "src/collector/macos/mod.rs:104-118 — last_net reuse has no maximum age; a persistently failing nettop keeps reporting the last good sample indefinitely (warned per sample at line 113). Retry work is in-process and rate-bounded (period >=250ms at line 448, 3s deadline at lines 405-418) and enforcement is independent, so impact is display staleness on the user's own tool; consider escalating the warning or zeroing counters after a long outage.",
+    "src/collector/macos/mod.rs:113 — on the very first failed sample the warning says 'reusing the previous sample' while last_net is the empty default (line 79): misleading wording for an empty-data sample (still warned).",
+    "src/runner.rs:38-68 — collector-thread spawn failure is silently swallowed (.ok()): Runner proceeds with no thread, rx never receives, and the TUI shows no error. Environmental (thread exhaustion), self-contained to the user's process; surface the spawn failure as an Event::Error or startup error.",
+    "src/runner.rs:51-53 — collector exit on send failure is silent (no notice); in the TUI it is only reachable when the Runner is being dropped or via the fixture-exhausted fatal path, so practical impact is nil."
+  ],
+  "uncovered": []
+}

@@ -1,0 +1,180 @@
+{
+ "units": [
+  {
+   "coverage_id": "src%2Fenforce%2Flinux.rs%23eBPF%20map%20stale-key%20removal::src%2Fenforce%2Flinux.rs%23write_map%20remove%2Fset%20accounting::src%2Fenforce::ATTACK-CLASSES.md%23Business%20logic",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/enforce/linux.rs",
+    "src/enforce/plan.rs",
+    "src/enforce/mod.rs",
+    "src/collector/ebpf.rs",
+    "src/daemon.rs",
+    "src/bin/farfieldd.rs",
+    "src/helper.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-enforce2",
+     "reviewed_paths": [
+      "src/enforce/linux.rs",
+      "src/collector/ebpf.rs"
+     ],
+     "invariant": "write_map keeps `have` equal to what the kernel maps hold: sets recorded only on success, stale keys removed, and no path records a failed kernel write.",
+     "method": "source",
+     "result": "write_map (src/enforce/linux.rs:496-519) withholds `have` on set failure so the key is retried next sync; stale removal updates `have` unconditionally and discards the kernel delete result, but GuardMap::remove structurally drops errors (src/collector/ebpf.rs:849-852,888-890) and deleting an existing key from BPF_MAP_TYPE_HASH/LPM_TRIE cannot realistically fail, while `have` stays a subset of the kernel map because only farfieldd writes these maps (the BPF programs read them) and only successful sets are recorded \u2014 so no source-reachable stale-key drift. set_tgid's zero path (src/enforce/linux.rs:399-407) has the same shape. `written.any_blocked` is updated even when guard.config.set fails (src/enforce/linux.rs:244-247), unlike write_map, but config is a 1-entry ARRAY map (src/collector/ebpf.rs:929) whose update cannot fail \u2014 unreachable.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce2",
+     "reviewed_paths": [
+      "src/enforce/linux.rs"
+     ],
+     "invariant": "event-thread map writes (on_proc set_tgid, on_inotify cgroups) stay consistent with `Written` and serialize with daemon syncs under one lock.",
+     "method": "source",
+     "result": "All guard-map writes go through Inner's single mutex taken by daemon requests and the event thread (src/enforce/linux.rs:88-92,134-136,622). set_tgid inserts into `written` only after a successful kernel set (src/enforce/linux.rs:404-406); on_inotify inserts into `written.cgroups` only after a successful set (src/enforce/linux.rs:487-489); Fork inherits the parent's written value (src/enforce/linux.rs:440-442) and Exit removes the entry (src/enforce/linux.rs:452-455). No path records a failed kernel write in `Written`, and pid reuse is distinguished by start_ticks (src/enforce/linux.rs:288-300).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce2",
+     "reviewed_paths": [
+      "src/enforce/linux.rs",
+      "src/daemon.rs",
+      "src/enforce/mod.rs"
+     ],
+     "invariant": "Business logic: a partially failed sync cannot leave the kernel enforcing rules the daemon does not hold, and rule state converges.",
+     "method": "source",
+     "result": "Inner::sync attempts every map write and returns the first error (src/enforce/linux.rs:236-259); Daemon::change rolls back with a diff-based re-sync of the previously enforced set and answers Err (src/daemon.rs:255-259). Because write_map is diff-based (src/enforce/linux.rs:496-519), even a failed rollback re-converges on the next 1s tick (src/daemon.rs:287-294). Inner.rules is set to the sync argument before writes and ends at the old set after rollback, so the event thread tags new processes per the enforced rules. E2BIG when an owner map fills (MAX_OWNERS=65,536, src/collector/ebpf.rs:69,925-927) makes set fail: change rolls back, tick only logs, and new processes/sockets of a rule service go untagged until capacity frees \u2014 requires holding >65k live processes/sockets of a rule service (high cost, same principal, self-healing); recorded as hardening, not a candidate.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fdaemon.rs%23startup%20rule%20load%20and%201s%20tick%20sync::src%2Fdaemon.rs%23enforce-before-ack%20rollback%20and%20fail-closed::src%2Fdaemon::ATTACK-CLASSES.md%23Business%20logic::startup-and-tick",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/daemon.rs",
+    "src/bin/farfieldd.rs",
+    "src/enforce/mod.rs",
+    "src/enforce/linux.rs",
+    "src/helper.rs",
+    "src/model.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-enforce2",
+     "reviewed_paths": [
+      "src/daemon.rs",
+      "src/bin/farfieldd.rs",
+      "src/enforce/mod.rs"
+     ],
+     "invariant": "Startup loads saved rules and enforces them before the first client is served, fail-closed (F-ACT-8).",
+     "method": "source",
+     "result": "with_enforcer reads rules.json (NotFound -> empty default; other read errors -> hard failure), decodes skipping invalid entries (src/enforce/mod.rs:161-182), syncs the enforcer and propagates the error so the daemon exits instead of serving unenforced (src/daemon.rs:161-186; src/bin/farfieldd.rs:53-58 uses `?`), before bind/run. A save failure at startup is logged, not fatal (src/daemon.rs:179-183). boot id is /proc/sys/kernel/random/boot_id (src/bin/farfieldd.rs:55); until_restart silences from other boots and expired silences are dropped at decode (src/enforce/mod.rs:164,172).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce2",
+     "reviewed_paths": [
+      "src/daemon.rs",
+      "src/enforce/linux.rs"
+     ],
+     "invariant": "Enforce-before-ack: an ack is sent only after the kernel enforces the change, and a failed sync restores the previously enforced state.",
+     "method": "source",
+     "result": "change clones the set, applies the op, checks the requester against the currently enforced set, calls enforcer.sync(next), and only then commits r.set, saves and logs; on sync error it re-syncs the old set and returns Err (src/daemon.rs:237-266). Rules::save is atomic via tempfile+persist (src/daemon.rs:126-134), so the persisted file never diverges from an enforced-but-uncommitted state. The event thread's self.rules ends at the old set after rollback, so tagging follows the enforced rules (src/enforce/linux.rs:216-217).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce2",
+     "reviewed_paths": [
+      "src/daemon.rs",
+      "src/enforce/mod.rs",
+      "src/enforce/linux.rs",
+      "src/helper.rs"
+     ],
+     "invariant": "The 1s tick expires silences and re-syncs so no rule-emptying path leaves stale kernel tags; time boundaries are consistent.",
+     "method": "source",
+     "result": "expire drops silences with until <= now (src/enforce/mod.rs:98-102) and active_silence keeps until > now (src/enforce/mod.rs:104-106) \u2014 consistent boundary; tick syncs whenever expired or identity/blocked rules remain (src/daemon.rs:271-295), and every emptying op (Release, ReleaseAll, expiry) flows through a change or tick sync whose diff-based write_map clears stale kernel keys (src/enforce/linux.rs:496-519). Wire validation bounds inputs: protocol version, ServiceId scheme whitelist and length <= 1024 (src/model.rs:35-79), until in (now, MAX_TIMESTAMP], prefix-0 block/near refusal, <= 256 near networks (src/helper.rs:88-121); rule caps MAX_RULES=4096 / MAX_BLOCKED=4096 (src/enforce/mod.rs:22-24,49-95). now_ms is wall-clock SystemTime (src/collector/probe.rs:158-160), so an NTP step shifts expiry by the adjustment \u2014 admin-set `until` values only.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce2",
+     "reviewed_paths": [
+      "src/daemon.rs",
+      "src/enforce/linux.rs",
+      "src/enforce/mod.rs"
+     ],
+     "invariant": "Auth and requester gates cannot be bypassed by a lower-trust principal; lock ordering cannot deadlock.",
+     "method": "source",
+     "result": "SO_PEERCRED credentials per connection (src/daemon.rs:83-94); Auth::Group re-checks uid 0 / primary gid / supplementary groups read from /proc/<pid>/status at request time \u2014 supplementary groups can only shrink without CAP_SETGID, so the re-check cannot accept a peer that connect-time auth would refuse (src/daemon.rs:63-80). The restriction gate evaluates the enforced set; Unknown/Unvouched requesters are refused for loosening ops (src/daemon.rs:250-254); LinuxEnforcer::requester treats an unreadable pid as Unknown (fail-closed) and a saturated Memory matches every rule, so a process that passed through >272 services can only be refused (src/enforce/linux.rs:160-190; src/enforce/plan.rs:162-194). Pid reuse between connect and request could make the requester check evaluate a different process, but the actor already holds farfield-group machine-wide rule authority, so it is a same-principal action, not privilege gain. Lock order sampler->rules is consistent across snapshot/change/tick/describe (src/daemon.rs:299-322 vs 237-266, 190-196); no reverse order exists.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fenforce%2Fplan.rs%23Slots%20owner%20bookkeeping%20in%20rule-to-eBPF-map%20sync::src%2Fenforce%2Fplan.rs%23Slots%20never%20pruned%20%28cumulative%20growth%20across%20the%20daemon%27s%20lifetime%29::src%2Fenforce::RESOURCE-EXHAUSTION-AND-AVAILABILITY.md%23Unbounded%20buffering%20and%20cardinality",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/enforce/plan.rs",
+    "src/enforce/mod.rs",
+    "src/enforce/linux.rs",
+    "src/daemon.rs",
+    "src/model.rs",
+    "src/collector/ebpf.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-enforce2",
+     "reviewed_paths": [
+      "src/enforce/plan.rs",
+      "src/enforce/linux.rs",
+      "src/daemon.rs"
+     ],
+     "invariant": "Slot (cardinality) growth is bounded by rule authority: a slot is assigned only for a service that matches a rule, so no lower-trust principal can drive cumulative growth.",
+     "method": "source",
+     "result": "Every slots.slot() call site in owner_value is guarded by a rule match: an active silence on the own service, a held service with an active silence rule, or an airlock on own/held/lineage/ancestor service (src/enforce/plan.rs:284-298). The three callers \u2014 plan_owners (src/enforce/plan.rs:329-352), on_proc Exec (src/enforce/linux.rs:444-451) and on_inotify (src/enforce/linux.rs:485-490) \u2014 therefore only mint slots for services present in silences/airlocked. Creating rules requires the farfield group / root (src/daemon.rs:45-54,337-346,237-266), so growth is driven only by that admin principal churning rules over the daemon's lifetime: one ServiceId (<= 1024 bytes, src/model.rs:36,61-79) plus a HashMap entry per distinct rule service, reset on restart. No unauthenticated or lower-privileged input reaches slot(); the growth is admin-driven, bounded per entry, and self-limiting.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-enforce2",
+     "reviewed_paths": [
+      "src/enforce/plan.rs",
+      "src/collector/ebpf.rs"
+     ],
+     "invariant": "Never-pruned bookkeeping cannot corrupt slot attribution within reachable bounds.",
+     "method": "source",
+     "result": "Slot values start at 1 (slot 0 is BLOCK_SLOT) and clamp at SLOT_MASK=0x00ff_ffff; past the mask every new service maps to SLOT_MASK and id(SLOT_MASK) names a fixed older service, so attempts lose their name but never their refusal \u2014 documented in src/enforce/plan.rs:268-269 and unreachable in practice (it would require 16M distinct rule services, each a validated wire op against MAX_RULES=4096 concurrent rules). Attempt attribution prefers the process's own service and falls back to the slot name (src/enforce/plan.rs:398-407). There is no prune path, but each retained entry is bounded and churn is admin-only; the unit has no MemoryMax (contrib/systemd/farfieldd.service) but restart resets Slots. Recorded as hardening, not a candidate.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  }
+ ],
+ "candidates": [],
+ "hardening": [
+  "src/enforce/linux.rs:252-255 \u2014 Inner::sync clears `lost` and stamps `last_rescan` even when guard-map writes failed, so a rescan triggered by lost proc-connector/inotify events can be deferred until the next 10s RESCAN instead of the next sync; the gap is bounded but the flag could be reset only when the writes succeeded.",
+  "src/enforce/linux.rs:510-514 and 399-407 \u2014 stale-key removal and the set_tgid zero path update `have`/`written` unconditionally while GuardMap::remove (src/collector/ebpf.rs:849-852,888-890) discards the kernel delete result. Currently unreachable (deleting an existing key from these map types cannot fail, and `Written` is a subset of the kernel map), but propagating the remove result would keep the documented invariant 'have is kept equal to what the map holds' robust if map types or kernels change.",
+  "src/enforce/linux.rs:244-247 \u2014 `written.any_blocked` is updated even when guard.config.set fails, unlike write_map which withholds `have` on set failure; unreachable today because config is a 1-entry ARRAY map whose update cannot fail, but aligning the accounting with write_map would remove the latent inconsistency.",
+  "src/collector/ebpf.rs:69,925-927 \u2014 owner maps are fixed at MAX_OWNERS=65,536 with no per-owner quota; on E2BIG, write_map/set_tgid fail, change rolls back and tick only logs, so new processes/sockets of a rule service go untagged (unblocked) until capacity frees. Holding >65k live processes or sockets of a rule service is high-cost and same-principal (the rule's own owner), and state self-heals on restart, so this is hardening rather than a candidate; a per-service tag budget or eviction would bound the degradation.",
+  "src/enforce/plan.rs:257-279 \u2014 Slots never prune: a farfield-group member churning rules grows the root daemon's memory by one bounded ServiceId per distinct rule service per lifetime (no MemoryMax in contrib/systemd/farfieldd.service; restart resets). Slot stability across the lifetime is intentional (attempt records name rules), so pruning would need a generation scheme; the growth is admin-driven and bounded, hence hardening."
+ ],
+ "uncovered": [
+  {
+   "surface": "contrib/systemd/farfieldd-ebpf.conf (opt-in eBPF drop-in)",
+   "boundary": "farfieldd's effective CapabilityBoundingSet and SystemCallFilter when eBPF mode is enabled",
+   "subsystem": "deployment/systemd",
+   "attack_class": "ATTACK-CLASSES.md#Business logic (default and fallback behavior)",
+   "starting_paths": [
+    "contrib/systemd/farfieldd-ebpf.conf",
+    "contrib/systemd/farfieldd.service",
+    "src/bin/farfieldd.rs",
+    "docs/farfieldd.md"
+   ],
+   "reason": "Found while reviewing daemon startup; routed here instead of duplicating the peer-owned supply-systemd-hardening unit. The drop-in sets bare `CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN` and `SystemCallFilter=bpf`, which under systemd list-drop-in semantics replace (not add to) the base unit's `CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH` and `SystemCallFilter=@system-service ...`. If replacement holds: (a) eBPF mode loses CAP_SYS_PTRACE/CAP_DAC_READ_SEARCH, so reading other users' /proc/<pid>/fd, fdinfo and /exe fails \u2014 those processes are neither attributed nor tagged, and silencing silently fails open for every user except root while the base unit's own comment states those caps are what reading other users' /proc needs; (b) a SystemCallFilter of only `bpf` would EPERM every other syscall, making the daemon fail to start at all. docs/farfieldd.md:91 says the drop-in grants CAP_BPF/CAP_NET_ADMIN but does not mention what it removes. This is platform semantics that cannot be settled from source (no execution permitted, systemd not present on this host); owner-observed check on a Linux host with the drop-in installed: `systemd-analyze cat-config systemd/system/farfieldd.service` to see the effective merged settings and `grep CapBnd /proc/$(pidof farfieldd)/status` to see the daemon's effective capabilities."
+  }
+ ]
+}

@@ -15,6 +15,9 @@ use crate::snapshot::ProcessRecord;
 
 const MAX_SESSIONS: usize = 1000;
 const MAX_FLOW_SUMMARIES: usize = 64;
+/// Bound on spawned-process tracking per session (M4): pid reuse and long
+/// sessions must not grow these without limit.
+const MAX_SPAWNED: usize = 256;
 /// GPU busy: at least this share of the sample interval spent on the GPU.
 const GPU_BUSY_SHARE: f64 = 0.05;
 const DOWNLOAD_WINDOW_MS: u64 = 60_000;
@@ -81,7 +84,7 @@ pub struct InferenceSession {
     #[serde(skip)]
     accounted_until: Millis,
     #[serde(skip)]
-    spawned_pids: HashSet<Pid>,
+    spawned_pids: HashSet<(Pid, Millis)>,
 }
 
 impl Runtime {
@@ -222,17 +225,27 @@ impl AiState {
         let cfg = &inp.cfg.ai;
         let at = inp.at;
 
-        // 1. Which services are runtimes right now?
-        let mut by_service: BTreeMap<ServiceId, Option<&Entry>> = BTreeMap::new();
+        // 1. Which services are runtimes right now? A catalogue entry always
+        // wins over a generic signal, and among several catalogue entries the
+        // one that sorts first is chosen, so the runtime identity never depends
+        // on HashMap iteration order (M3).
+        let mut cat_hits: BTreeMap<ServiceId, Vec<&Entry>> = BTreeMap::new();
+        let mut generic_hit: HashSet<ServiceId> = HashSet::new();
         for p in inp.procs.values() {
+            let Some(svc) = inp.pid_service.get(&p.pid) else { continue };
             if let Some(entry) = classify(p, inp.catalogue) {
-                if let Some(svc) = inp.pid_service.get(&p.pid) {
-                    let slot = by_service.entry(svc.clone()).or_insert(None);
-                    if slot.is_none() {
-                        *slot = entry;
+                match entry {
+                    Some(e) => cat_hits.entry(svc.clone()).or_default().push(e),
+                    None => {
+                        generic_hit.insert(svc.clone());
                     }
                 }
             }
+        }
+        let mut by_service: BTreeMap<ServiceId, Option<&Entry>> = BTreeMap::new();
+        for svc in cat_hits.keys().chain(generic_hit.iter()).collect::<std::collections::BTreeSet<&ServiceId>>() {
+            let entry = cat_hits.get(svc).and_then(|es| es.iter().min_by_key(|e| e.name.as_str()).copied());
+            by_service.insert(svc.clone(), entry);
         }
         // Services matching the same catalogue entry are one runtime; one
         // found only by a generic signal is a runtime of its own.
@@ -498,19 +511,26 @@ impl AiState {
                     if scope.contains(&p.pid) || p.start + preroll_ms < s.started {
                         continue;
                     }
-                    let spawned = s.spawned_pids.contains(&p.pid) || (p.ppid != 0 && super::grouping::descends_from(inp.parent, p.ppid, &spawn_roots));
-                    if spawned && s.spawned_pids.insert(p.pid) {
+                    let spawned =
+                        s.spawned_pids.contains(&(p.pid, p.start)) || (p.ppid != 0 && super::grouping::descends_from(inp.parent, p.ppid, &spawn_roots));
+                    if spawned && s.spawned.len() < MAX_SPAWNED && s.spawned_pids.insert((p.pid, p.start)) {
                         let exe = p.exe.as_ref().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| p.name.clone());
                         s.spawned.push(Spawned { pid: p.pid, exe, far_up: 0, far_down: 0 });
                     }
                 }
                 for sp in s.spawned.iter_mut() {
+                    // Attribute only while the pid still belongs to the process
+                    // we spawned (same start); a reused pid is a new process (M4).
+                    let alive = inp.procs.get(&sp.pid).is_some_and(|p| s.spawned_pids.contains(&(sp.pid, p.start)));
+                    if !alive {
+                        continue;
+                    }
                     if let Some(t) = inp.pid_far.get(&sp.pid) {
-                        sp.far_up += t.up;
-                        sp.far_down += t.down;
-                        s.far_up += t.up;
-                        s.far_down += t.down;
-                        s.far_conns += t.new_conns;
+                        sp.far_up = sp.far_up.saturating_add(t.up);
+                        sp.far_down = sp.far_down.saturating_add(t.down);
+                        s.far_up = s.far_up.saturating_add(t.up);
+                        s.far_down = s.far_down.saturating_add(t.down);
+                        s.far_conns = s.far_conns.saturating_add(t.new_conns);
                         let pname = inp.procs.get(&sp.pid).map(|p| p.name.clone()).unwrap_or_default();
                         for (remote, org, up, down) in &t.flows {
                             add_flow(
@@ -559,7 +579,7 @@ impl AiState {
             let recent = rt
                 .session
                 .iter()
-                .chain(self.sessions.iter().rev().take_while(|s| s.ended.is_some_and(|e| e + window >= at)).filter(|s| s.runtime == id))
+                .chain(self.sessions.iter().rev().filter(|s| s.runtime == id && s.ended.is_some_and(|e| e + window >= at)))
                 .max_by_key(|s| verdict_rank(s.verdict));
             if let Some(s) = recent {
                 if let Some(r) = session_reason(s, &id) {

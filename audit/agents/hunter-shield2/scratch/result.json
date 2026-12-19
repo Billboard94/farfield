@@ -1,0 +1,424 @@
+{
+ "units": [
+  {
+   "coverage_id": "shield%2FSources%2FShieldCore%2FShieldService.swift%23rules.json%20persistence::shield%2FSources%2FShieldCore%2FShieldService.swift%23persist%20permissions%2C%20boot-id%2C%20atomic%20write::shield%2Fcore::ATTACK-CLASSES.md%23Resource%20and%20file%20handling",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "shield/Sources/ShieldCore/ShieldService.swift",
+    "shield/Sources/ShieldCore/Rules.swift",
+    "shield/Tests/ShieldCoreTests/ServiceTests.swift",
+    "docs/shield.md",
+    "src/app.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-shield2",
+     "reviewed_paths": [
+      "shield/Sources/ShieldCore/ShieldService.swift",
+      "docs/shield.md",
+      "shield/Tests/ShieldCoreTests/ServiceTests.swift"
+     ],
+     "invariant": "The rules store is root/0600 end-to-end: no path materializes rule contents at looser permissions, and no temp file outlives its write.",
+     "method": "source",
+     "result": "persist (ShieldService.swift:184-197) writes the full rule set to .rules.<pid>.tmp via .atomic write, then chmod 0600, then rename, in a directory it creates 0755 (world-traversable). The file exists at Foundation-default permissions between write and chmod, and nothing in the codebase ever unlinks stale .rules.*.tmp files if the extension dies in that window (forgetAll unlinks only the store, line 176; grep-verified no temp cleanup anywhere). The documented invariant is '(root, 0600)' (docs/shield.md:58); tests pin 0600 only for the final store file. Candidate shield/rules-persist-tmp-exposure raised; the decisive temp-file mode is a Foundation platform fact.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield2",
+     "reviewed_paths": [
+      "shield/Sources/ShieldCore/ShieldService.swift",
+      "shield/Sources/ShieldCore/Rules.swift",
+      "src/app.rs"
+     ],
+     "invariant": "boot-id handling drops until_restart silences across boot sessions, and the atomic write cannot corrupt or expose the store to non-root writers.",
+     "method": "source",
+     "result": "encoded/decode carry the boot id and decode drops until_restart silences on boot mismatch (Rules.swift:126-159); rename-based persist is atomic for readers; the store directory is root-owned so no unprivileged user can write or symlink-swap the file (TOCTOU bounded by directory ownership). decode ignores the `v` version field and currentBootID falls back to 'unknown' (hardening notes). No candidate from boot-id or atomicity itself.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "shield/rules-persist-tmp-exposure"
+   ],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "shield%2FSources%2FShieldCore%2FRules.swift%23rule%20application::shield%2FSources%2FShieldCore%2FRules.swift%23apply%20caps%20vs%20Rust%20MAX_RULES::shield%2Fcore::RESOURCE-EXHAUSTION-AND-AVAILABILITY.md%23Unbounded%20buffering%20and%20cardinality",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "shield/Sources/ShieldCore/Rules.swift",
+    "shield/Sources/ShieldCore/Protocol.swift",
+    "shield/Sources/farfield-shield-bridge/main.swift",
+    "shield/Filter/XPCServer.swift",
+    "shield/Filter/FilterDataProvider.swift",
+    "src/enforce/mod.rs",
+    "src/helper.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-shield2",
+     "reviewed_paths": [
+      "shield/Sources/ShieldCore/Rules.swift",
+      "shield/Sources/ShieldCore/Protocol.swift",
+      "src/enforce/mod.rs",
+      "src/helper.rs"
+     ],
+     "invariant": "Shield rule cardinality (silences, blocked, airlocked) is bounded in apply and decode the way the mirrored Rust helper bounds it with MAX_RULES/MAX_BLOCKED.",
+     "method": "source",
+     "result": "Swift RuleSet.apply inserts silences/blocked/airlocked with no cap (Rules.swift:40-62) and decode loads them with no cap (Rules.swift:143-159); expire prunes only timed silences (Rules.swift:64-66). The mirrored Rust path caps silences+airlocks at MAX_RULES=4096 and blocked at MAX_BLOCKED=4096 in apply and in decode (src/enforce/mod.rs:22-24,52-53,66-68,80-81,172,178). The only Shield-side cardinality bound is maxNearNetworks=256 on `zones` (Protocol.swift:19,107) plus per-line maxLine. Distinct ServiceIDs (path:/x1...) and /32 CIDRs are trivially enumerable. Candidate shield/rules-no-cardinality-cap raised.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield2",
+     "reviewed_paths": [
+      "shield/Sources/farfield-shield-bridge/main.swift",
+      "shield/Filter/XPCServer.swift",
+      "shield/Sources/ShieldCore/ShieldService.swift",
+      "shield/Filter/FilterDataProvider.swift"
+     ],
+     "invariant": "The input-to-cost path from an unprivileged console-user app to the root extension is bounded before rule state grows.",
+     "method": "source",
+     "result": "Any process running as the console user can connect to shield.sock (uid check passes) and the bridge serve loop forwards unbounded lines with no per-connection count or rate limit (main.swift:253-286; maxClients=16 caps concurrency only). Tightening ops (block_dest, new silence, airlock-on) never loosen, so no approval prompt is required (Rules.swift:104-116; ShieldService.swift:97-114). Each op is persisted as a full serialization under the lock that gates every flow verdict (ShieldService.swift:111-114,184-197) \u2014 O(N) per op, O(N^2) total for N ops \u2014 and every flow machine-wide then pays O(N) in isBlocked's linear scan per new flow and per data callback (Rules.swift:70-72; FilterDataProvider.swift:160,193-195). rules.json persists the set and decode reloads it uncapped across restarts and reboots. Impact not observed (source-only run).",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "shield/rules-no-cardinality-cap"
+   ],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "shield%2FFilter%2FFilterDataProvider.swift%23flow%20id%20lifecycle%20across%20restarts::shield%2FFilter%2FFilterDataProvider.swift%23FlowTable.next%20id%20generation::shield%2Ffilter::PROTOCOLS-RPC-AND-MESSAGING.md%23Out-of-order%20and%20stale%20message%20acceptance::restart",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "shield/Filter/FilterDataProvider.swift",
+    "shield/Sources/ShieldCore/Events.swift",
+    "shield/Sources/farfield-shield-bridge/main.swift",
+    "src/collector/events.rs",
+    "src/helper.rs",
+    "src/app.rs",
+    "src/cli.rs",
+    "src/tui/mod.rs",
+    "shield/Tests/ShieldCoreTests/ServiceTests.swift"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-shield2",
+     "reviewed_paths": [
+      "shield/Filter/FilterDataProvider.swift",
+      "shield/Sources/ShieldCore/Events.swift",
+      "shield/Tests/ShieldCoreTests/ServiceTests.swift"
+     ],
+     "invariant": "Flow ids are unique for the lifetime a consumer sees them, or every restart is flagged so consumers can discard stale ids.",
+     "method": "source",
+     "result": "FlowTable.next starts at 1 per FilterDataProvider instance (FilterDataProvider.swift:222,26) \u2014 restarting on every extension process relaunch \u2014 and flow events carry the bare id with no boot/epoch (Events.swift:16). EventLog.drain explicitly handles sequence restart ('the extension was relaunched', Events.swift:100-101; ServiceTests.swift:137) but nothing carries an epoch into flow ids. Candidate shield/flow-id-restart-collision raised; whether macOS relaunches the extension process is device-lifecycle behavior.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield2",
+     "reviewed_paths": [
+      "src/collector/events.rs",
+      "src/helper.rs",
+      "src/app.rs",
+      "src/cli.rs",
+      "src/tui/mod.rs",
+      "shield/Sources/farfield-shield-bridge/main.swift"
+     ],
+     "invariant": "The Rust consumer never merges post-restart events into pre-restart flow records.",
+     "method": "source",
+     "result": "The TUI/CLI holds one EventMerger for its whole life (tui/mod.rs:921, cli.rs:240) keyed by bare flow id (events.rs:116,138); Source::Live::drain only re-establishes the subscription on reconnect and never clears flows (events.rs:85-110); the bridge keeps serving across an extension restart with no restart signal to subscribers (bridge main.swift:288-307). Pre-restart open flows never receive close events because the new process's empty FlowTable drops their reports (FilterDataProvider.swift:206), so they linger; a post-restart flow reusing a lingering id is merged into the old record via or_insert_with (identity preserved, counters max-mixed, events.rs:138-159) and emitted as a synthetic socket under the old pid/service/remote with key SYNTH_KEY|id (events.rs:231). The STALE_MS comment admits restart leaves flows unclosed (events.rs:40) but colliding entries keep refreshing, so the 15-minute bound never applies. Impact not observed (source-only run).",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "shield/flow-id-restart-collision"
+   ],
+   "unresolved": []
+  }
+ ],
+ "candidates": [
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield/rules-persist-tmp-exposure",
+    "title": "Shield rules temp file is world-readable during persist and stale temp files are never cleaned",
+    "description": "ShieldService.persist materializes the full rule set into /Library/Application Support/Farfield Shield/.rules.<pid>.tmp before tightening permissions: it writes the file with Foundation's .atomic option, then chmod 0o600, then rename (ShieldService.swift:189-192), in a directory the extension creates world-traversable (0o755, line 188). Between the write and the chmod the file exists at whatever permissions Foundation's atomic write left it (platform default, normally 0644 under root's umask), so any local user can traverse the 0755 directory and potentially read the rule contents \u2014 which services the user has silenced or blocked \u2014 in violation of the documented invariant that rules.json is '(root, 0600)' (docs/shield.md:58). If the extension dies between the write and the rename (crash, kill, system eviction), the temp file is left behind at those permissions and nothing ever removes it: forgetAll unlinks only the store (line 176) and no code path cleans stale .rules.*.tmp files, so the leak persists until manual cleanup. The exposure is a local information-disclosure of the machine-wide enforcement state to unprivileged users; the file mode during the window and after a crash is the decisive fact and it is Foundation platform behavior, not source-visible.",
+    "claimed_root_cause": "persist orders the operations write(.atomic) \u2192 chmod 0600 \u2192 rename instead of creating the temp file privately (exclusive create at 0600) before contents exist, in a 0755 directory, and performs no cleanup of stale .rules.*.tmp temp files, so the rule contents are exposed at looser-than-0600 permissions during every persist window and permanently whenever an extension death lands in that window.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 114,
+      "scope": "ShieldService.handle",
+      "description": "Every accepted rule change over XPC calls persist(r) under the lock; persist is the only writer of the rules store."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 188,
+      "scope": "ShieldService.persist",
+      "description": "The rules directory is created with posixPermissions 0o755 \u2014 world-traversable; if an installer created it first, the effective mode is the installer's choice (packaging fact)."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 190,
+      "scope": "ShieldService.persist",
+      "description": "The full rule set is written atomically to .rules.<pid>.tmp at Foundation's default file permissions before any permission tightening."
+     },
+     {
+      "kind": "sink",
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 191,
+      "scope": "ShieldService.persist",
+      "description": "chmod 0o600 runs only after the contents exist; an extension death between the write and the rename (line 192) leaves the temp file behind, and no code path ever removes stale .rules.*.tmp files (forgetAll unlinks only the store, line 176)."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 188,
+      "description": "createDirectory(..., attributes: [.posixPermissions: 0o755]) \u2014 the rules directory is world-traversable."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 190,
+      "description": "try r.encoded(bootID:).write(to: tmp, options: .atomic) \u2014 full rule contents materialize before the chmod."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 191,
+      "description": "chmod(tmp.path, 0o600) \u2014 permission tightening happens after the contents exist, leaving a window at the atomic write's default mode."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 176,
+      "description": "forgetAll unlinks only store.path; grep over shield/ confirms no unlink/removeItem of .rules.*.tmp anywhere, so a crash-mid-persist temp file persists forever."
+     },
+     {
+      "file": "docs/shield.md",
+      "line": 58,
+      "description": "Documented invariant: '/Library/Application Support/Farfield Shield/rules.json (root, 0600)'."
+     },
+     {
+      "file": "shield/Tests/ShieldCoreTests/ServiceTests.swift",
+      "line": 38,
+      "description": "The test pins 0600 only for the final store file after persist; the temp file's permissions are never asserted."
+     }
+    ],
+    "blockers": [
+     "The temp file's permissions between the atomic write and the chmod are Foundation platform behavior not visible in source (atomic write typically leaves 0644 under root's umask 022); whether an unprivileged local user can actually read the rule contents during that window, or from a stale temp file left by an extension death mid-persist, depends on it.",
+     "The rules directory's effective permissions depend on which component created it first (the extension's createDirectory at 0755 versus the macOS installer/app); packaging behavior not visible in source.",
+     "This run is source-only with an empty promotion allowlist: the write-to-chmod window and the stale-temp leak were not observed locally."
+    ],
+    "validation_plan": {
+     "local": "Run a bounded Foundation harness mirroring ShieldService.persist (createDirectory 0755 -> Data.write(to: tmp, options: .atomic) -> chmod -> rename) in a temp directory and stat the temp file's mode between the write and the chmod; then repeat with the writer process killed between the write and the rename to observe a stale .rules.*.tmp left behind and never cleaned (ShieldService has no temp-file cleanup path). Read-only observation on the harness's own temp directory; no target services touched.",
+     "deployment": "On an owner-observed macOS machine with Farfield Shield enabled: as an unprivileged user, poll /Library/Application Support/Farfield Shield for .rules.*.tmp while a rule change is triggered (e.g. farfield block), and attempt to open any such file during the window; separately, kill -9 the filter extension mid-persist and check the leftover temp file's permissions and that it is never removed."
+    }
+   }
+  },
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield/rules-no-cardinality-cap",
+    "title": "Shield RuleSet enforces no rule-count cap, unlike farfieldd's MAX_RULES/MAX_BLOCKED",
+    "description": "The Swift RuleSet \u2014 the documented mirror of farfieldd's Linux rule set \u2014 enforces no cardinality bound on silences, blocked destinations, or airlocks anywhere: apply inserts without limit (Rules.swift:40-62), expire prunes only timed silences (Rules.swift:64-66), and decode loads file arrays uncapped (Rules.swift:143-159). The mirrored Rust helper bounds the same ops with MAX_RULES=4096 and MAX_BLOCKED=4096 in both apply and decode (src/enforce/mod.rs:22-24,52-53,66-68,80-81,172,178). The only Shield-side caps are per-line size (maxLine=4MiB) and the zones `near` list (maxNearNetworks=256). Any process running as the console user \u2014 the principal that legitimately talks to the bridge socket \u2014 can send unbounded distinct block_dest/silence/airlock lines without any approval prompt, because those ops never loosen (Rules.swift:104-116); distinct /32 CIDRs and path: service ids are trivially enumerable. Variants of the same root cause, each independently effective: (1) unbounded growth of the root filter extension's memory; (2) persist re-serializes the whole set under the lock that gates every flow verdict on every op (ShieldService.swift:111-114,184-197), so N ops cost O(N^2) work in a root process while the attacker floods; (3) every flow machine-wide then pays O(N) in isBlocked's linear scan per new flow and per data callback (Rules.swift:70-72; FilterDataProvider.swift:160,193-195), plus O(S) for the lan check \u2014 machine-wide connection slowdown from cheap attacker input; (4) rules.json persists the bloated set and decode reloads it uncapped across extension restarts and reboots, and farfield's rules.toml reconciliation never removes rules it doesn't know (src/app.rs:79-99), while cleanup (release_all) requires user approval \u2014 the state is sticky. The exhaustion impact is arithmetic, not observed: this run is source-only with an empty promotion allowlist.",
+    "claimed_root_cause": "The Shield side of the mirrored helper protocol omits the cardinality caps its Rust twin enforces (MAX_RULES/MAX_BLOCKED in apply and decode): RuleSet.apply, RuleSet.decode, and the per-op full persist impose no bound on silences/blocked/airlocked, while the wire layer caps only line length and the zones near list, and the bridge imposes no request rate limit.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 267,
+      "scope": "serve",
+      "description": "Any process running as the console user connects to shield.sock (uid check passes) and the serve loop forwards unbounded lines: no per-connection request count or rate limit; maxClients=16 caps concurrency only."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Sources/ShieldCore/Protocol.swift",
+      "line": 49,
+      "scope": "Request.parse",
+      "description": "Request.parse validates shape only \u2014 line length (maxLine=4MiB) and near-list length (256); no cardinality bound on silences/blocked/airlocked ops."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 111,
+      "scope": "ShieldService.handle",
+      "description": "The op is applied under the lock (console user => mayChange true; block_dest/silence/airlock-on never loosen => no approval) and the whole set is persisted per op (line 114 -> persist: O(N) serialization and write under the same lock that gates every flow verdict)."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Sources/ShieldCore/Rules.swift",
+      "line": 51,
+      "scope": "RuleSet.apply",
+      "description": "blocked.insert(c) with no cap; silences (line 43) and airlocked (line 55) likewise; expire (line 64) prunes only timed silences."
+     },
+     {
+      "kind": "sink",
+      "file": "shield/Sources/ShieldCore/Rules.swift",
+      "line": 71,
+      "scope": "RuleSet.isBlocked",
+      "description": "isBlocked linear-scans every blocked CIDR; FilterDataProvider calls it for every flow on the machine (FilterDataProvider.swift:160) and decide() runs it again on every data callback (line 195), so verdict cost grows O(N) permanently; rules.json persists the set and decode reloads it uncapped across restarts and reboots (Rules.swift:155)."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/Sources/ShieldCore/Rules.swift",
+      "line": 40,
+      "description": "apply: silences/blocked/airlocked inserted with no cardinality cap (lines 43, 51, 55)."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/Rules.swift",
+      "line": 71,
+      "description": "isBlocked: blocked.contains(where:) linear scan per query; called per flow and per data callback."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/Rules.swift",
+      "line": 143,
+      "description": "decode: reads blocked/silences/airlocked arrays with no cap \u2014 a bloated rules.json loads in full at every extension start and survives reboot."
+     },
+     {
+      "file": "src/enforce/mod.rs",
+      "line": 22,
+      "description": "MAX_RULES=4096 / MAX_BLOCKED=4096 (line 24) enforced in farfieldd's apply (lines 52-53, 66-68, 80-81) and decode (lines 172, 178) \u2014 the mirrored Rust helper bounds what Shield does not; existing test `limits` pins the refusal."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/Protocol.swift",
+      "line": 19,
+      "description": "maxNearNetworks=256 (enforced at line 107) is the only cardinality cap on the Shield wire path; maxLine caps per-line size only."
+     },
+     {
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 267,
+      "description": "serve loop forwards unbounded lines per connection; no rate limit anywhere in the bridge or XPCServer.request."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 114,
+      "description": "persist(r) per op under the verdict lock: O(N) serialization+write per op, O(N^2) total for N ops, blocking every flow decision meanwhile."
+     },
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 160,
+      "description": "isBlocked called for every new flow machine-wide; decide() re-runs it per data callback (line 195); the lan fast-path check is O(silences) per near-field flow (line 161)."
+     }
+    ],
+    "blockers": [
+     "Source-only run with an empty promotion allowlist: the missing caps and the Rust asymmetry are source-visible, but the exhaustion effect \u2014 unbounded memory in the root extension, O(N^2) persist work under the verdict lock, machine-wide per-flow scan cost, and rules.json growth across reboots \u2014 has not been observed in a bounded local check."
+    ],
+    "validation_plan": {
+     "local": "Bounded ShieldCore Swift test in the ServiceTests.call pattern: feed N distinct block_dest/silence/airlock lines (N <= 10k) through ShieldService.handle with a temp store; assert no error is returned past Rust's 4096 cap, RuleSet size grows unbounded, rules.json grows, and isBlocked/decide cost grows linearly with N; compare against farfieldd's existing `limits` test (src/enforce/mod.rs tests) which refuses past MAX_RULES. Temp directory only; no services touched.",
+     "deployment": "On an owner-observed macOS machine with Shield enabled, as the console user, connect to ~/Library/Application Support/farfield/shield.sock (hello first) and send a few thousand distinct block_dest lines; observe extension process memory, /Library/Application Support/Farfield Shield/rules.json size, and new-connection latency machine-wide; confirm the rules survive an extension restart and a reboot."
+    }
+   }
+  },
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield/flow-id-restart-collision",
+    "title": "Flow ids restart at 1 on extension restart and collide with lingering flows in the Rust event merger",
+    "description": "FlowTable assigns flow record ids from `next`, which starts at 1 per FilterDataProvider instance (FilterDataProvider.swift:222) \u2014 resetting on every extension process relaunch \u2014 and flow events carry the bare id with no boot/epoch field (Events.swift:16; Rust Event::Flow, src/helper.rs:194-215). The Rust EventMerger, which the TUI/CLI holds for its whole lifetime (src/tui/mod.rs:921, src/cli.rs:240), keys tracked flows by bare id (src/collector/events.rs:116,138) and never clears them on subscription reconnect or extension restart (Source::Live::drain only re-establishes the subscription, events.rs:85-110). After an extension restart, pre-restart open flows linger because the new process's empty FlowTable silently drops their NEFilterReports (no close event is ever emitted, FilterDataProvider.swift:206); a post-restart flow whose id matches a lingering pre-restart id is merged into the old record via or_insert_with \u2014 the old pid/service/remote/opened are kept, counters are max-mixed across two unrelated flows (events.rs:155-159), and merge emits a synthetic socket under the old identity with key SYNTH_KEY|id (events.rs:231) while the new flow's own sampled socket also remains: traffic is attributed to the wrong process/service with the wrong remote and counted twice in the user's monitoring view. The source anticipates restart for event sequences (EventLog.drain resets on sequence restart, Events.swift:100-101; ServiceTests.swift:137) and for lingering open flows (STALE_MS comment, events.rs:40), but the 15-minute staleness bound never helps here because colliding entries keep refreshing their `updated` timestamp. Whether macOS relaunches the extension process (resetting FlowTable) while a farfield client keeps running is device-lifecycle behavior not settleable from source, and this run executed nothing.",
+    "claimed_root_cause": "Flow ids are per-process counters with no epoch carried on the wire, while the Rust consumer's flow map is lifetime-of-process and keyed by bare id: stale pre-restart flow records are accepted as current and absorb post-restart events that reuse their ids.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 185,
+      "scope": "FilterDataProvider.evaluate",
+      "description": "flows.open assigns the flow record id from FlowTable.next (per instance, starts at 1 \u2014 line 222) and logs it as a flow event (line 187)."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Sources/ShieldCore/Events.swift",
+      "line": 16,
+      "scope": "ShieldEvent.json",
+      "description": "The flow event carries the bare id with no boot/epoch field; the Rust Event::Flow likewise has only `flow: u64` (src/helper.rs:196)."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 293,
+      "scope": "stream",
+      "description": "The bridge keeps serving across an extension restart: drain resets `since` when the sequence restarts (Events.swift:100-101) and resumes delivering new events on the same connection; no restart signal reaches the Rust subscriber."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/collector/events.rs",
+      "line": 138,
+      "scope": "EventMerger.apply",
+      "description": "Tracked flows are keyed by the bare id; or_insert_with keeps a lingering pre-restart record's pid/service/remote/opened when a post-restart flow reuses its id. The merger lives as long as the TUI/CLI (src/tui/mod.rs:921, src/cli.rs:240) and reconnect never clears it (events.rs:85-110)."
+     },
+     {
+      "kind": "sink",
+      "file": "src/collector/events.rs",
+      "line": 155,
+      "scope": "EventMerger.apply/merge",
+      "description": "Counters max-mix into the stale record (lines 155-159); merge emits a synthetic socket under the old pid/service/remote with key SYNTH_KEY|id (line 231) while the new flow's own sampled socket also remains \u2014 misattribution plus double counting in the user's view."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 222,
+      "description": "FlowTable `next: UInt64 = 1` per instance: flow ids restart at 1 on every extension process relaunch."
+     },
+     {
+      "file": "shield/Filter/FilterDataProvider.swift",
+      "line": 206,
+      "description": "NEFilterReports for uuids the new process's table does not know return nil: pre-restart flows never emit close events, so they linger in the Rust merger."
+     },
+     {
+      "file": "src/collector/events.rs",
+      "line": 40,
+      "description": "STALE_MS comment: 'Open flows the Shield never closed (it restarted, say) are forgotten after this long without an update' \u2014 the source anticipates restart but only bounds memory, not id reuse; colliding entries keep refreshing and never go stale."
+     },
+     {
+      "file": "src/collector/events.rs",
+      "line": 138,
+      "description": "entry(flow).or_insert_with: the pre-restart record's identity wins over the post-restart event's identity."
+     },
+     {
+      "file": "src/collector/events.rs",
+      "line": 231,
+      "description": "Synthetic socket key SYNTH_KEY|id persists across the collision, so the misattributed record is emitted every sample."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/Events.swift",
+      "line": 100,
+      "description": "EventLog.drain handles sequence restart ('the extension was relaunched') \u2014 an epoch exists for sequences but is not carried into flow ids."
+     },
+     {
+      "file": "shield/Tests/ShieldCoreTests/ServiceTests.swift",
+      "line": 137,
+      "description": "Test acknowledges the restart scenario: 'A subscriber from before an extension restart starts over.'"
+     },
+     {
+      "file": "src/helper.rs",
+      "line": 196,
+      "description": "Event::Flow { flow: u64 } \u2014 bare id, no epoch field on the Rust side either."
+     }
+    ],
+    "blockers": [
+     "Whether macOS relaunches the filter extension process (resetting FlowTable.next) on crash or off/on toggle while a farfield TUI/CLI keeps its subscription and flows map is device-lifecycle behavior not visible in source; the source's own comments anticipate relaunch (Events.swift:100, XPCServer.swift:5-12) but no runtime observation was made in this run.",
+     "Source-only run with an empty promotion allowlist: the deterministic merger collision was not executed."
+    ],
+    "validation_plan": {
+     "local": "Deterministic harness using the existing EventMerger test pattern (Source::Channel, src/collector/events.rs:351): send Event::Flow{flow:1, pid:A, remote:X, closed:None}, then Event::Flow{flow:1, pid:B, remote:Y, up:U}, then sample against a fixture snapshot that sees neither socket; observe the merged synthetic record keeps pid A / remote X with max-mixed counters while B's own flow is unattributed \u2014 the collision reproduced with no target services. Optionally owner-observed: keep farfield running, restart the extension (kill or toggle Shield), open a new long-lived tracked flow, and watch it attributed to the pre-restart process/service.",
+     "deployment": "On an owner-observed macOS machine with Shield enabled and farfield running: open a long-lived connection from a tracked process, restart the filter extension (System Settings toggle or process kill), open a new connection from a different process, and check whether farfield attributes the new flow's bytes to the old process/service with the old remote endpoint."
+    }
+   }
+  }
+ ],
+ "hardening": [
+  "ShieldService.reloadIfChanged (shield/Sources/ShieldCore/ShieldService.swift:155-169) treats a rules file that exists but cannot be read the same as a missing file \u2014 all in-memory rules are wiped and enforcement lifts. Not attacker-controllable (root-owned file), but it conflates 'unreadable' with 'absent' and inverts the stated fail-safe direction for a transient I/O error; distinguish the two cases.",
+  "RuleSet.decode ignores the `v` version field that encoded writes (shield/Sources/ShieldCore/Rules.swift:128,143; Rust decode likewise, src/enforce/mod.rs:148+) \u2014 a future v2 rules file would be silently parsed as v1.",
+  "currentBootID() falls back to 'unknown' when sysctl fails (shield/Sources/ShieldCore/Rules.swift:163-169); then sameBoot comparisons hold across reboots and until_restart silences persist past the boot session they were made in. Not attacker-controllable on real macOS; fail closed or treat unknown-boot rules as not-until-restart.",
+  "Wire.rules (shield/Sources/ShieldCore/Protocol.swift:150-157) has no response-size cap while the Rust client reads with MAX_LINE=4 MiB (src/helper.rs:23,257) \u2014 a large rule set (consequence of shield/rules-no-cardinality-cap) breaks the client's rules read; cap or paginate.",
+  "ShieldService.handle returns an ok ack even when persist fails (shield/Sources/ShieldCore/ShieldService.swift:114-116; persist only logs, lines 194-196): a tightening rule applied in memory may silently fail to persist and be lost on extension restart. Not attacker-controllable; surface persistence failure in the ack or log alert.",
+  "The bridge serve loop (shield/Sources/farfield-shield-bridge/main.swift:267) has no per-connection request rate or count limit (maxClients=16 caps concurrency only) \u2014 feeds shield/rules-no-cardinality-cap; a per-connection rate limit would blunt the flood independently.",
+  "FlowTable.update (shield/Filter/FilterDataProvider.swift:204-210) silently drops NEFilterReports for uuids not in the table (evicted at limit=100_000, line 223, or opened before a restart), so byte counts and closes for those flows never reach the event stream; bounded-memory design accepts this, but the Rust side's stale-flow handling depends on it \u2014 consider emitting an explicit close/evicted marker."
+ ],
+ "uncovered": []
+}

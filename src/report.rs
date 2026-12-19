@@ -117,11 +117,11 @@ pub fn build(sessions: &[InferenceSession], from: Millis, to: Millis, capture: &
             spawned: Vec::new(),
         });
         g.sessions += 1;
-        g.inferring_ms += s.duration_ms(to);
-        g.far_up += s.far_up;
-        g.far_down += s.far_down;
-        g.attempts_blocked += u64::from(s.attempts_blocked);
-        g.far_flows += u64::from(s.far_conns);
+        g.inferring_ms = g.inferring_ms.saturating_add(s.duration_ms(to));
+        g.far_up = g.far_up.saturating_add(s.far_up);
+        g.far_down = g.far_down.saturating_add(s.far_down);
+        g.attempts_blocked = g.attempts_blocked.saturating_add(u64::from(s.attempts_blocked));
+        g.far_flows = g.far_flows.saturating_add(u64::from(s.far_conns));
         if rank(s.verdict) > rank(g.verdict) {
             g.verdict = s.verdict;
         }
@@ -133,9 +133,9 @@ pub fn build(sessions: &[InferenceSession], from: Millis, to: Millis, capture: &
             let process = if f.process == s.runtime_name { format!("{} (main process)", f.process) } else { f.process.clone() };
             match g.destinations.iter_mut().find(|d| d.remote == remote && d.process == process) {
                 Some(d) => {
-                    d.flows += u64::from(f.flows);
-                    d.up += f.up;
-                    d.down += f.down;
+                    d.flows = d.flows.saturating_add(u64::from(f.flows));
+                    d.up = d.up.saturating_add(f.up);
+                    d.down = d.down.saturating_add(f.down);
                 }
                 None => g.destinations.push(Destination { org: f.org.clone(), remote, flows: u64::from(f.flows), up: f.up, down: f.down, process }),
             }
@@ -143,8 +143,8 @@ pub fn build(sessions: &[InferenceSession], from: Millis, to: Millis, capture: &
         for sp in s.spawned.iter().filter(|sp| sp.far_up + sp.far_down > 0) {
             match g.spawned.iter_mut().find(|x| x.exe == sp.exe) {
                 Some(x) => {
-                    x.far_up += sp.far_up;
-                    x.far_down += sp.far_down;
+                    x.far_up = x.far_up.saturating_add(sp.far_up);
+                    x.far_down = x.far_down.saturating_add(sp.far_down);
                 }
                 None => g.spawned.push(SpawnedOut { exe: sp.exe.clone(), far_up: sp.far_up, far_down: sp.far_down }),
             }

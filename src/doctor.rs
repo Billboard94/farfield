@@ -76,14 +76,29 @@ pub fn run(app: &mut App) -> Result<Report> {
                     let zones = app.cfg.zone_map();
                     let mine: Vec<_> = snap.sockets.iter().filter(|s| s.pid == app.self_pid).collect();
                     let far = mine.iter().filter(|s| s.remote.is_some_and(|r| zones.classify(r.ip()) == Zone::Far)).count();
+                    // M14: the invariant is zero network connections, not just
+                    // zero far-field ones; a LAN or listener socket must fail too.
+                    let connected = mine.iter().filter(|s| s.remote.is_some()).count();
+                    // deep#4: a sample whose socket listing is incomplete is
+                    // not an observation; fail closed instead of passing
+                    // vacuously on an empty or failed sample. Warnings that
+                    // only concern other processes don't count.
+                    let blinding: Vec<&String> = snap.warnings.iter().filter(|w| blinds_self_check(w)).collect();
+                    let observed = blinding.is_empty();
                     SelfCheck {
-                        ok: far == 0,
+                        ok: connected == 0 && observed,
                         sockets: mine.len(),
                         far,
-                        detail: if far == 0 {
-                            format!("farfield holds {} network socket{} and 0 far-field connections.", mine.len(), if mine.len() == 1 { "" } else { "s" })
+                        detail: if !observed {
+                            format!(
+                                "the sample carried {} collector warning(s), so zero connections is unproven: {}",
+                                blinding.len(),
+                                blinding.iter().map(|w| w.as_str()).collect::<Vec<_>>().join("; ")
+                            )
+                        } else if connected == 0 {
+                            format!("farfield holds {} network socket{} and no connections.", mine.len(), if mine.len() == 1 { "" } else { "s" })
                         } else {
-                            format!("farfield holds {far} far-field connection(s). It never should (P1): please report this as a bug.")
+                            format!("farfield holds {connected} connection(s), {far} far-field. It never should (P1): please report this as a bug.")
                         },
                     }
                 }
@@ -230,4 +245,37 @@ pub fn render(r: &Report) -> String {
         let _ = writeln!(o, "  · {l}");
     }
     o
+}
+
+/// Whether a collector warning means farfield's own sockets may be missing
+/// from the sample. Fail closed: any warning not known to be about other
+/// processes, the Shield's event stream or byte counters counts.
+fn blinds_self_check(w: &str) -> bool {
+    const HARMLESS: [&str; 5] = [
+        // Other processes' identities (macOS without the helper).
+        "could not be inspected; they are shown by name only",
+        // Short-lived flows from the Shield; sampling still lists sockets.
+        "event stream is not connected",
+        "Shield events were dropped",
+        // UDP rows are still listed, just without byte counters.
+        "UDP rows have no bytes",
+        // farfieldd mode falls back to this user's own processes.
+        "showing your own processes only",
+    ];
+    !HARMLESS.iter().any(|h| w.contains(h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blinds_self_check;
+
+    #[test]
+    fn only_listing_failures_fail_the_self_check() {
+        assert!(!blinds_self_check("3 process(es) with network sockets could not be inspected; they are shown by name only."));
+        assert!(!blinds_self_check("Farfield Shield's event stream is not connected: short-lived flows may be missed"));
+        assert!(!blinds_self_check("UDP sock_diag failed (x; is the udp_diag module loaded?): UDP rows have no bytes"));
+        assert!(blinds_self_check("nettop: nettop timed out"));
+        assert!(blinds_self_check("nettop is stale; dropping the previous sample"));
+        assert!(blinds_self_check("something new"), "unknown warnings fail closed");
+    }
 }

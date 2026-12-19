@@ -31,7 +31,7 @@ final class ServiceTests: XCTestCase {
         XCTAssertEqual(changes, 0)
         XCTAssertEqual(call(s, #"{"v":1,"op":"silence","id":"mac:a","until":null}"#)["ok"] as? Bool, true)
         XCTAssertEqual(changes, 1)
-        XCTAssertEqual((call(s, #"{"v":1,"op":"rules"}"#)["silenced"] as? [[Any]])?.count, 1)
+        XCTAssertEqual((call(s, #"{"v":1,"op":"rules"}"#)["silenced"] as? [[String: Any]])?.count, 1)
         XCTAssertEqual(call(s, #"{"v":1,"op":"bogus"}"#)["ok"] as? Bool, false)
 
         // Persisted 0600, and a new instance (extension restart) reloads it.
@@ -53,8 +53,8 @@ final class ServiceTests: XCTestCase {
         var seen: RuleSet?
         s.onChange = { seen = $0 }
         s.reloadIfChanged(now: 2_000)
-        XCTAssertTrue(s.current.isEmpty)
-        XCTAssertEqual(seen?.isEmpty, true)
+        XCTAssertEqual(s.current, RuleSet())
+        XCTAssertTrue(seen == RuleSet())
     }
 
     func testUninstallLeavesNoRulesBehind() {
@@ -63,9 +63,9 @@ final class ServiceTests: XCTestCase {
         _ = call(s, #"{"v":1,"op":"silence","id":"mac:a","until":null}"#)
         _ = call(s, #"{"v":1,"op":"airlock","id":"mac:b","on":true}"#)
         s.forgetAll()
-        XCTAssertTrue(s.current.isEmpty)
+        XCTAssertEqual(s.current, RuleSet())
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.path))
-        XCTAssertTrue(ShieldService(store: store, bootID: "b", version: "test", now: 0).current.isEmpty, "a reinstall starts clean")
+        XCTAssertEqual(ShieldService(store: store, bootID: "b", version: "test", now: 0).current, RuleSet(), "a reinstall starts clean")
     }
 
     /// A silenced binary must not be able to release itself, directly or
@@ -95,7 +95,7 @@ final class ServiceTests: XCTestCase {
 
         // farfield from an ordinary terminal can.
         XCTAssertEqual(call(s, #"{"v":1,"op":"release_all"}"#)["ok"] as? Bool, true)
-        XCTAssertTrue(s.current.isEmpty)
+        XCTAssertEqual(s.current, RuleSet())
     }
 
     /// Loosening needs the user's approval; tightening never asks.

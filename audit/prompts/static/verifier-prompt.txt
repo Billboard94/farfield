@@ -1,0 +1,14 @@
+You did not write this candidate. Try to refute it from repository source. Do not contact deployed endpoints or external/shared services.
+
+EXECUTION POLICY FOR THIS RUN (source-first): You are a READ-ONLY verifier. Do NOT run, build, test, or execute any target code, binaries, or fixtures, and do NOT use network access. Refute or confirm strictly from repository source (read/grep/glob/ast_grep/lsp). Trusted parent-side code may run bounded sandboxed harnesses separately to settle decisive observed results; you do not execute. If a claim's decisive fact is a runtime/platform/race/deployment behavior you cannot settle from source, that is a genuine blocker — keep the record `needs_validation` with the exact missing observation and a safe owner-observed or local plan. Do NOT assign severity to needs_validation.
+
+1. Verify every trace and evidence file, positive line number, scope, and description. Confirm the first entry is a real lower-trust entrypoint and the last is the claimed sink or boundary effect.
+2. Reconstruct the strongest source-visible validation, identity, authorization, normalization, lifecycle, framework, and containment controls on the path. Where the architecture summary names a comparable baseline, note whether it shares the pattern — as calibration, never as grounds to dismiss.
+3. For a proposed confirmed candidate, verify the minimum observed result is reachable and correctly described from source (inputs, interface shape, conditions, affected dummy principal/resource). Do not infer a stronger result or continue after it. If the observed result genuinely requires execution you cannot do read-only, the record is needs_validation, not confirmed.
+4. Verify that likelihood, impact, confidence, and the proposed source fix match only what the evidence establishes. Overall severity must not exceed demonstrated impact.
+5. For a proposed needs_validation candidate, decide whether the blocker is genuinely outside source observation. If source refutes the trace, reject it. If the missing fact remains decisive, keep needs_validation and make the local and owner-observed plans exact and non-destructive.
+6. Preserve the fingerprint for the same source-derived root cause across every state.
+
+Return exactly one JSON object and no surrounding prose:
+{"decision": "confirmed|needs_validation|rejected", "record": { ... }}
+where record exactly matches the decision's verdict branch of the schema included in this prompt. A corrected record replaces the hunter's wording.

@@ -1,5 +1,10 @@
 import Foundation
 
+/// Process-lifetime token carried on flow events (M15). A restarted filter
+/// starts its flow ids at 1 again; the merger uses this to drop stale flows
+/// from the previous generation instead of fusing them with recycled ids.
+public let eventGeneration: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+
 public enum Proto: String, Sendable {
     case tcp, udp, quic
 }
@@ -13,7 +18,7 @@ public enum ShieldEvent: Equatable, Sendable {
         switch self {
         case .flow(let f):
             var o: [String: Any] = [
-                "event": "flow", "flow": NSNumber(value: f.id), "pid": f.pid, "service": f.service.raw, "proto": f.proto.rawValue,
+                "event": "flow", "gen": NSNumber(value: f.gen), "flow": NSNumber(value: f.id), "pid": f.pid, "service": f.service.raw, "proto": f.proto.rawValue,
                 "remote": f.remote.description, "inbound": f.inbound, "opened": NSNumber(value: f.opened),
                 "up": NSNumber(value: f.up), "down": NSNumber(value: f.down),
                 "local": f.local.map { $0.description as Any } ?? NSNull(),
@@ -29,6 +34,8 @@ public enum ShieldEvent: Equatable, Sendable {
 }
 
 public struct FlowRecord: Equatable, Sendable {
+    /// The extension generation that opened the flow (M15).
+    public var gen: UInt64 = eventGeneration
     public var id: UInt64
     public var pid: Int32
     public var ppid: Int32?
@@ -100,12 +107,24 @@ public final class EventLog: @unchecked Sendable {
         // A `since` from the future means the log restarted (the extension
         // was relaunched): start over from the beginning.
         let since = since >= next ? 0 : since
-        let ordered = buf.count < capacity ? buf : Array(buf[head...] + buf[..<head])
-        let oldest = ordered.first?.0 ?? next
+        // NEW-16: walk the ring in place instead of materializing the whole
+        // capacity-sized copy under the lock on every poll. Only the events we
+        // actually return are allocated.
+        let start = buf.count == capacity ? head : 0
+        let oldest = buf.isEmpty ? next : buf[start].0
         let lost = since + 1 < oldest ? oldest - since - 1 : 0
-        let fresh = ordered.lazy.filter { $0.0 > since }.prefix(limit)
-        let events = fresh.map(\.1)
-        let last = fresh.last?.0 ?? max(since, next - 1)
-        return (Array(events), last, lost)
+        var events: [ShieldEvent] = []
+        var last = max(since, next - 1)
+        var i = 0
+        while i < buf.count {
+            let (seq, e) = buf[(start + i) % capacity]
+            if seq > since {
+                events.append(e)
+                last = seq
+                if events.count == limit { break }
+            }
+            i += 1
+        }
+        return (events, last, lost)
     }
 }

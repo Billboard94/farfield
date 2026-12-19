@@ -1,0 +1,182 @@
+[
+ {
+  "agent": "hunter-cli-demo",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "paths-farfieldd-socket-unscoped-demo-connect",
+  "title": "Demo/fixture sessions connect to and operate the real farfieldd: for_root does not scope the farfieldd socket and no synthetic-mode gate exists on the helper connect"
+ },
+ {
+  "agent": "hunter-cli2",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "app.rs/release-all-rules-file-clear-vs-helper-outcome",
+  "title": "release --all clears and persists rules.toml even when the helper release fails, leaving permanent enforcement/source-of-truth divergence"
+ },
+ {
+  "agent": "hunter-cli2",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "cli.rs/fixture-mode-actions-write-real-state",
+  "title": "--fixture replay mode lets fixture-controlled service identities write the real trust.toml and push machine-wide enforcement"
+ },
+ {
+  "agent": "hunter-cli2",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "doctor.rs/self-check-vacuous-pass-on-empty-nettop-sample",
+  "title": "doctor P1 self-check passes vacuously when the macOS nettop sample fails or returns nothing"
+ },
+ {
+  "agent": "hunter-collectors",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity",
+  "title": "Crafted --fixture snapshots bypass the terminal-sanitize control via blocked[].service and ProcessRecord.identity"
+ },
+ {
+  "agent": "hunter-collectors",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "src/collector/nettop.rs:parse_sample-structural-trust-of-names",
+  "title": "nettop CSV structure is steerable by attacker-chosen process names (flow-row impersonation and mid-sample header injection)"
+ },
+ {
+  "agent": "hunter-collectors2",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "collector-events-delegation-pid-recount",
+  "title": "Delegated-flow pid re-attribution re-counts cumulative bytes in the engine's per-socket deltas"
+ },
+ {
+  "agent": "hunter-collectors3",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "collector-linux-blocked-service-id-unvalidated",
+  "title": "farfieldd blocked-attempt service ids reach the CLI terminal unvalidated and unsanitized"
+ },
+ {
+  "agent": "hunter-collectors3",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "collector-macos-signing-ident-unsanitized",
+  "title": "macOS code-signing identifiers bypass the snapshot cleaning backstop and reach the TUI detail view"
+ },
+ {
+  "agent": "hunter-daemon",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "farfieldd-requester-pid-namespace-identity",
+  "title": "Requester identity resolved from SO_PEERCRED pid via /proc without pid-namespace handling can evaluate the wrong process's rule chain"
+ },
+ {
+  "agent": "hunter-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "src/enforce/plan.rs:dest-match-cost-unbounded",
+  "title": "Unbounded dest-table matching cost per enforcement sync: quadratic in rule count, linear in every socket on the host"
+ },
+ {
+  "agent": "hunter-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "src/enforce/linux.rs:sockdiag-skip-fail-open",
+  "title": "sock_diag dump failure silently degrades existing-connection enforcement while rule changes still ack as fully enforced"
+ },
+ {
+  "agent": "hunter-engine",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "engine/rules.rs/in_temp_location/apptranslocation-substring-bypass",
+  "title": "AppTranslocation substring exemption lets crafted temp/download paths evade D1"
+ },
+ {
+  "agent": "hunter-engine",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "engine/mod.rs/worst_identity/unsigned-member-not-downgraded",
+  "title": "worst_identity downgrades only Invalid: unsigned/ad-hoc members hide behind signed ones (D3/N3 suppressed)"
+ },
+ {
+  "agent": "hunter-engine",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "engine/ai.rs/by_service-slot/hashmap-order-nondeterminism",
+  "title": "AI catalogue slot resolution depends on HashMap iteration order"
+ },
+ {
+  "agent": "hunter-engine",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "engine/ai.rs/spawned-pids/pid-reuse-without-start-binding",
+  "title": "Spawned-pid accounting has no start-time binding: PID reuse misattributes far-field traffic to inference sessions"
+ },
+ {
+  "agent": "hunter-engine",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "engine/ai.rs/classify/comm-fallback-forged-exe-name",
+  "title": "classify falls back to prctl-forgeable comm when exe is unreadable (Linux)"
+ },
+ {
+  "agent": "hunter-shield-auth",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-bridge-approval-stale-maychange",
+  "title": "Console-user verdict is not re-checked after the approval prompt, so a loosening rule change can apply with a stale mayChange=true"
+ },
+ {
+  "agent": "hunter-shield-auth",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-xpc-approved-assertion-clause-only-requirement",
+  "title": "Root extension's rule-change authority rests on bridge-asserted mayChange/approved, pinned only by a clause-only code-sign requirement"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-f3-peek-window-1mib",
+  "title": "F-ACT-3 mid-stream cut is throttled by a 1 MiB peek window that deviates from the SPEC's zero-peek design"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-airlock-ppid-ancestry-escape",
+  "title": "Airlock's spawned scope misses descendants reparented to launchd (double-fork or launchd-launched), and the same ancestry gap bypasses the rule-change refusal gate"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-hostname-remote-skip-block-cut",
+  "title": "Flows whose remote endpoint is a hostname (or otherwise unparseable) skip block_dest matching, mid-stream cut, and event visibility — they get .allow() with no further callbacks"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-nonsocket-traffic-unfiltered",
+  "title": "Non-socket traffic (e.g. ICMP tunnels from unprivileged ping) is outside the filter's verdicts: the app configures filterPackets = false, and evaluate fails open on any flow that is not an NEFilterSocketFlow"
+ },
+ {
+  "agent": "hunter-shield-enforce",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield-reported-liveness-vs-enforcement",
+  "title": "Reported Shield liveness derives from configuration/registration/handshake signals that do not observe enforcement: the app shows 'Filter: On'/active from NEFilterManager preferences alone, 'Bridge … Running' from SMAppService .enabled, and the CLI hello can succeed even when filter settings failed to apply"
+ },
+ {
+  "agent": "hunter-shield2",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield/rules-persist-tmp-exposure",
+  "title": "Shield rules temp file is world-readable during persist and stale temp files are never cleaned"
+ },
+ {
+  "agent": "hunter-shield2",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield/rules-no-cardinality-cap",
+  "title": "Shield RuleSet enforces no rule-count cap, unlike farfieldd's MAX_RULES/MAX_BLOCKED"
+ },
+ {
+  "agent": "hunter-shield2",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "shield/flow-id-restart-collision",
+  "title": "Flow ids restart at 1 on extension restart and collide with lingering flows in the Rust event merger"
+ },
+ {
+  "agent": "hunter-supply-infra",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "farfieldd-ebpf-dropin-capability-bounding-set-replacement",
+  "title": "Opt-in eBPF drop-in replaces farfieldd's capability bounding set, silently dropping the caps cross-user attribution needs"
+ },
+ {
+  "agent": "hunter-supply-scripts",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "release-scripts/notarytool-password-argv-exposure",
+  "title": "Notary app-specific password exposed in the process table during macOS release submission"
+ },
+ {
+  "agent": "hunter-supply-scripts",
+  "proposed_verdict": "needs_validation",
+  "fingerprint": "release.yml/iptoasn-unpinned-dataset",
+  "title": "Release ASN table is built from an unpinned, mutable third-party dataset with no integrity gate"
+ }
+]

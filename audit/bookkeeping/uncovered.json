@@ -1,0 +1,57 @@
+[
+ {
+  "surface": "src/collector/macos/libproc.rs (cs_identity via csops CS_OPS_IDENTITY, cs_blob :338-352)",
+  "boundary": "ProcessRecord.identity strings -> engine svc.identity (src/engine/mod.rs:512) -> CodeIdentity.describe() / signed_id ServiceId value -> TUI rendering (src/tui/view.rs:736,739)",
+  "subsystem": "src/collector",
+  "attack_class": "ATTACK-CLASSES.md#Injection",
+  "starting_paths": [
+   "src/collector/macos/libproc.rs",
+   "src/collector/macos/macos/mod.rs",
+   "src/collector/macos/mod.rs",
+   "src/engine/grouping.rs",
+   "src/tui/view.rs"
+  ],
+  "reason": "The same is_clean/sanitize omission (fingerprint src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity) is reachable from the real macOS collector, not just fixtures: cs_team is filtered to ASCII-alphanumeric (libproc.rs:358) but cs_identity passes the kernel's signing identifier through unfiltered (bounded to 255 bytes, no character filtering), and signed_id (grouping.rs:116) places it into the ServiceId value rendered raw at view.rs:736. If an attacker can carry control/bidi characters in a self-signed (ad-hoc `codesign --identifier`) signing identifier, their own process could inject terminal escapes or spoof service identity in the victim user's TUI. Whether codesign identifiers may contain control characters, and what csops returns for them, is a platform fact outside the repository, and the macOS libproc/codesign collector is not covered by any assigned coverage unit — it needs its own deterministic coverage unit and a codesign-semantics check.",
+  "agent": "hunter-collectors"
+ },
+ {
+  "surface": "farfield CLI helper-socket selection (FARFIELDD_SOCKET / FARFIELD_SHIELD_SOCKET environment overrides)",
+  "boundary": "the client chooses which unix socket it trusts as the privileged helper before sending rule-change requests",
+  "subsystem": "src/paths.rs, src/helper.rs, shield bridge",
+  "attack_class": "ATTACK-CLASSES.md#Access control (claimed principal versus channel identity)",
+  "starting_paths": [
+   "src/paths.rs",
+   "src/helper.rs",
+   "shield/Sources/farfield-shield-bridge/main.swift"
+  ],
+  "reason": "The CLI resolves its helper socket from environment variables (paths.rs:64,71), so a process that controls the caller's environment can redirect rule-change requests to a rogue socket and have them silently dropped or answered with fabricated state, breaking the 'enforcement actually happened' invariant. This is a client-side channel-identity boundary adjacent to daemon-auth but owned by the client/helper units (cli-demo-isolation / helper-protocol-validation / shield-bridge-auth); the daemon itself binds a fixed root-owned path and is unaffected, so it is returned here for routing rather than hunted as a finding.",
+  "agent": "hunter-daemon"
+ },
+ {
+  "surface": "src/enforce/plan.rs#Slots owner bookkeeping in rule-to-eBPF-map sync",
+  "boundary": "src/enforce/plan.rs#Slots never pruned (cumulative growth across the daemon's lifetime)",
+  "subsystem": "src/enforce",
+  "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+  "starting_paths": [
+   "src/enforce/plan.rs",
+   "src/enforce/mod.rs",
+   "src/daemon.rs"
+  ],
+  "reason": "Slots.ids/index gains one permanent entry per distinct service that ever carries a rule and is observed on a process (own/held/lineage/ancestors match, src/enforce/plan.rs:258-279, :284-298); MAX_RULES caps the current rule set, not the cumulative count, and there is no pruning API. A farfield-group member churning silences across new ServiceIds (each <=1024 bytes, src/model.rs:36) while processes bearing them are observed (e.g. exec churn) grows farfieldd memory without bound across its lifetime. Linear per op and a semi-trusted principal, so likely hardening-grade, but it lies outside both assigned boundaries (dest_table matching, sock_diag dump cap) and needs its own deterministic coverage unit to settle the growth and the observation precondition.",
+  "agent": "hunter-enforce"
+ },
+ {
+  "surface": "contrib/systemd/farfieldd-ebpf.conf (opt-in eBPF drop-in)",
+  "boundary": "farfieldd's effective CapabilityBoundingSet and SystemCallFilter when eBPF mode is enabled",
+  "subsystem": "deployment/systemd",
+  "attack_class": "ATTACK-CLASSES.md#Business logic (default and fallback behavior)",
+  "starting_paths": [
+   "contrib/systemd/farfieldd-ebpf.conf",
+   "contrib/systemd/farfieldd.service",
+   "src/bin/farfieldd.rs",
+   "docs/farfieldd.md"
+  ],
+  "reason": "Found while reviewing daemon startup; routed here instead of duplicating the peer-owned supply-systemd-hardening unit. The drop-in sets bare `CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN` and `SystemCallFilter=bpf`, which under systemd list-drop-in semantics replace (not add to) the base unit's `CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH` and `SystemCallFilter=@system-service ...`. If replacement holds: (a) eBPF mode loses CAP_SYS_PTRACE/CAP_DAC_READ_SEARCH, so reading other users' /proc/<pid>/fd, fdinfo and /exe fails — those processes are neither attributed nor tagged, and silencing silently fails open for every user except root while the base unit's own comment states those caps are what reading other users' /proc needs; (b) a SystemCallFilter of only `bpf` would EPERM every other syscall, making the daemon fail to start at all. docs/farfieldd.md:91 says the drop-in grants CAP_BPF/CAP_NET_ADMIN but does not mention what it removes. This is platform semantics that cannot be settled from source (no execution permitted, systemd not present on this host); owner-observed check on a Linux host with the drop-in installed: `systemd-analyze cat-config systemd/system/farfieldd.service` to see the effective merged settings and `grep CapBnd /proc/$(pidof farfieldd)/status` to see the daemon's effective capabilities.",
+  "agent": "hunter-enforce2"
+ }
+]

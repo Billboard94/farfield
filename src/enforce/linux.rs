@@ -80,6 +80,11 @@ struct Inner {
     destroy_from: usize,
     /// Why there are no process events, if there aren't.
     no_events: Option<String>,
+    /// Last successfully planned cookie map per (family, protocol). A failed
+    /// sock_diag dump must not wipe the guard's socket map (M8).
+    last_family: HashMap<(u8, u8), BTreeMap<u64, u32>>,
+    /// Why sock_diag cannot currently enumerate sockets (M8).
+    diag_problem: Option<String>,
     last_rescan: Option<Instant>,
     /// Events were lost (a full buffer): read everything at the next sync.
     lost: bool,
@@ -118,6 +123,8 @@ impl LinuxEnforcer {
             destroy: Destroy::Untried,
             destroy_from: 0,
             no_events,
+            last_family: HashMap::new(),
+            diag_problem: None,
             last_rescan: None,
             lost: false,
         }));
@@ -198,6 +205,9 @@ impl Enforce for LinuxEnforcer {
         if let Some(why) = &g.no_events {
             caveats.push(format!("new processes are matched within a second (no process events: {why})"));
         }
+        if let Some(why) = &g.diag_problem {
+            caveats.push(why.clone());
+        }
         if let Destroy::Unsupported(why) = &g.destroy {
             caveats.push(format!("open connections are cut, but apps notice only when they time out ({why})"));
         }
@@ -228,7 +238,15 @@ impl Inner {
         let cgroups: Vec<(u64, String)> = self.cgroups.iter().map(|(i, p)| (*i, p.clone())).collect();
         let (owners, _) = plan::plan_owners(rules, &mut self.slots, &procs, &cgroups, now);
         let table = plan::dest_table(rules.lan, &rules.near, &rules.blocked);
-        let (cookies, destroy) = if any { self.sockets(&owners.tgids, &table) } else { (BTreeMap::new(), Vec::new()) };
+        let (cookies, destroy) = if any {
+            self.sockets(&owners.tgids, &table)
+        } else {
+            // Nothing to enforce: forget the per-family fallback so a later
+            // dump failure cannot resurrect sockets from an older rule set.
+            self.last_family.clear();
+            self.diag_problem = None;
+            (BTreeMap::new(), Vec::new())
+        };
 
         // Destinations first, then owners: a new owner never meets an
         // empty trie.
@@ -268,9 +286,16 @@ impl Inner {
             let Some(tgid) = e.file_name().to_str().and_then(|n| n.parse::<Pid>().ok()) else { continue };
             seen.insert(tgid);
             if !full {
-                let start = std::fs::read_to_string(format!("/proc/{tgid}/stat")).ok().and_then(|s| lp::parse_stat(&s)).map(|s| s.start_ticks);
-                if start.is_some() && self.known.get(&tgid).map(|k| k.start) == start {
-                    continue;
+                // NEW-5: `start` survives exec and a cgroup move emits no
+                // connector event, so start alone is not enough to keep the
+                // cached identity. `comm` comes free from this stat read and
+                // the cgroup file is tiny: require all three to match before
+                // skipping the full read_proc + observe path.
+                let st = std::fs::read_to_string(format!("/proc/{tgid}/stat")).ok().and_then(|s| lp::parse_stat(&s));
+                if let (Some(st), Some(k)) = (st.as_ref(), self.known.get(&tgid)) {
+                    if same_identity(st, &cgroup_of(tgid), k) {
+                        continue;
+                    }
                 }
             }
             match read_proc(tgid) {
@@ -343,21 +368,6 @@ impl Inner {
     /// Every socket (sock_diag), the owners of those that belong to
     /// processes with a rule, and the plan for both.
     fn sockets(&mut self, tgids: &BTreeMap<Pid, u32>, table: &[plan::DestEntry]) -> (BTreeMap<u64, u32>, Vec<Sock>) {
-        let Some(diag) = self.diag.as_mut() else { return (BTreeMap::new(), Vec::new()) };
-        let mut socks = Vec::new();
-        for (family, protocol) in [(2, lp::IPPROTO_TCP), (10, lp::IPPROTO_TCP), (2, lp::IPPROTO_UDP), (10, lp::IPPROTO_UDP)] {
-            if let Ok(entries) = diag.dump(family, protocol) {
-                socks.extend(entries.into_iter().map(|e| Sock {
-                    cookie: e.cookie,
-                    inode: e.inode,
-                    protocol,
-                    family: e.family,
-                    state: e.state,
-                    local: e.local,
-                    remote: e.remote,
-                }));
-            }
-        }
         let mut owner_of: HashMap<u64, Pid> = HashMap::new();
         for &tgid in tgids.keys() {
             let Ok(rd) = std::fs::read_dir(format!("/proc/{tgid}/fd")) else { continue };
@@ -367,7 +377,48 @@ impl Inner {
                 }
             }
         }
-        plan::plan_sockets(tgids, &owner_of, &socks, table)
+
+        // A preserved entry only stands while its owner slot is still in use:
+        // a released rule's (or a reassigned slot's) old sockets must not be
+        // kept enforced from a stale map.
+        let live: std::collections::BTreeSet<u32> = tgids.values().copied().collect();
+        let keep = |(&c, &v): (&u64, &u32)| live.contains(&v).then_some((c, v));
+        if self.diag.is_none() {
+            let preserved: BTreeMap<u64, u32> = self.last_family.values().flat_map(|m| m.iter().filter_map(keep)).collect();
+            self.diag_problem = Some("sock_diag is unavailable; existing connections may not be enforced".into());
+            return (preserved, Vec::new());
+        }
+        let diag = self.diag.as_mut().expect("checked above");
+
+        // M8: plan each family separately. A dump that fails or hits the cap
+        // keeps its last successful cookie map instead of contributing an
+        // empty family that would wipe those entries from the guard.
+        let mut cookies = BTreeMap::new();
+        let mut destroy = Vec::new();
+        let mut problem = None;
+        for (family, protocol) in [(2, lp::IPPROTO_TCP), (10, lp::IPPROTO_TCP), (2, lp::IPPROTO_UDP), (10, lp::IPPROTO_UDP)] {
+            match diag.dump(family, protocol) {
+                Ok(entries) => {
+                    let socks: Vec<Sock> = entries
+                        .into_iter()
+                        .map(|e| Sock { cookie: e.cookie, inode: e.inode, protocol, family: e.family, state: e.state, local: e.local, remote: e.remote })
+                        .collect();
+                    let (found, to_destroy) = plan::plan_sockets(tgids, &owner_of, &socks, table);
+                    self.last_family.insert((family, protocol), found.clone());
+                    cookies.extend(found);
+                    destroy.extend(to_destroy);
+                }
+                Err(e) => {
+                    log(&format!("sock_diag failed for family {family} protocol {protocol}: {e}; keeping its previous socket entries"));
+                    problem = Some(format!("sock_diag failed for a socket family ({e}); existing connections may not be enforced"));
+                    if let Some(prev) = self.last_family.get(&(family, protocol)) {
+                        cookies.extend(prev.iter().filter_map(keep));
+                    }
+                }
+            }
+        }
+        self.diag_problem = problem;
+        (cookies, destroy)
     }
 
     fn destroy_all(&mut self, socks: &[Sock]) {
@@ -523,13 +574,25 @@ fn socket_inode(link: &str) -> Option<u64> {
     link.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
 }
 
+/// NEW-5: whether the cheap markers from this sample still describe the
+/// known process. A reused pid, an exec that changes `comm`, or a cgroup
+/// move all force a full re-read.
+fn same_identity(st: &lp::Stat, cgroup: &str, k: &Known) -> bool {
+    st.start_ticks == k.start && st.comm == k.proc_.name && cgroup == k.proc_.cgroup
+}
+
+/// The cgroup v2 path of a process, normalised as `read_proc` reads it.
+fn cgroup_of(tgid: Pid) -> String {
+    std::fs::read_to_string(format!("/proc/{tgid}/cgroup"))
+        .ok()
+        .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(String::from)))
+        .unwrap_or_default()
+}
+
 /// A process from `/proc`, with its start time.
 fn read_proc(tgid: Pid) -> Option<(u64, Proc)> {
     let stat = lp::parse_stat(&std::fs::read_to_string(format!("/proc/{tgid}/stat")).ok()?)?;
-    let cgroup = std::fs::read_to_string(format!("/proc/{tgid}/cgroup"))
-        .ok()
-        .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(String::from)))
-        .unwrap_or_default();
+    let cgroup = cgroup_of(tgid);
     let exe = std::fs::read_link(format!("/proc/{tgid}/exe")).ok().map(|p| match p.to_string_lossy().strip_suffix(" (deleted)") {
         Some(s) => PathBuf::from(s),
         None => p,
@@ -650,6 +713,21 @@ mod tests {
         assert_eq!(socket_inode("socket:[4242]"), Some(4242));
         assert_eq!(socket_inode("pipe:[4242]"), None);
         assert_eq!(socket_inode("socket:[x]"), None);
+    }
+
+    #[test]
+    fn fast_path_detects_exec_and_cgroup_moves() {
+        // NEW-5: the start time alone must not keep a stale identity.
+        let st = lp::Stat { comm: "curl".into(), ppid: 1, cpu_ticks: 0, start_ticks: 42 };
+        let k = Known {
+            start: 42,
+            proc_: Proc { tgid: 7, name: "curl".into(), cgroup: "/user.slice".into(), ..Default::default() },
+            service: ServiceId::new("path", "/usr/bin/curl"),
+        };
+        assert!(same_identity(&st, "/user.slice", &k));
+        assert!(!same_identity(&lp::Stat { comm: "payload".into(), ..st }, "/user.slice", &k), "exec changed comm");
+        assert!(!same_identity(&st, "/other.slice", &k), "cgroup moved");
+        assert!(!same_identity(&lp::Stat { start_ticks: 43, ..st }, "/user.slice", &k), "pid reused");
     }
 
     #[test]

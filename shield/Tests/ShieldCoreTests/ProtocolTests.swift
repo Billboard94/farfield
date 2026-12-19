@@ -55,8 +55,9 @@ final class ProtocolTests: XCTestCase {
     /// The event lines the Shield writes. A Rust test reads the same golden
     /// file through `helper::Event`, so the two sides can't drift apart.
     func testEventsMatchTheGoldenFile() throws {
-        let flow = FlowRecord(id: 42, pid: 90, ppid: 1, appPID: 500, service: try ServiceID(parsing: "mac:com.spotify.client"), proto: .tcp,
+        var flow = FlowRecord(id: 42, pid: 90, ppid: 1, appPID: 500, service: try ServiceID(parsing: "mac:com.spotify.client"), proto: .tcp,
                               local: SocketAddress("192.168.1.10:50000"), remote: SocketAddress("[2a00:1450:4001::5]:443")!, inbound: false, opened: 1_700_000_000_000)
+        flow.gen = 1 // a fixed generation keeps the golden file deterministic (M15)
         var closed = flow
         closed.closed = 1_700_000_001_500
         closed.up = 4_000
@@ -80,7 +81,7 @@ final class ProtocolTests: XCTestCase {
         r.apply(.silence(id: try ServiceID(parsing: "mac:a"), until: nil, lan: false, untilRestart: false))
         r.apply(.blockDest(CIDR("203.0.113.0/24")!))
         XCTAssertEqual(String(decoding: Wire.rules(r), as: UTF8.self),
-                       #"{"airlocked":[],"blocked_dests":["203.0.113.0/24"],"silenced":[["mac:a",null],["mac:b",5000]],"v":1}"# + "\n")
+                       #"{"airlocked":[],"blocked_dests":["203.0.113.0/24"],"silenced":[{"id":"mac:a","lan":false,"until":null},{"id":"mac:b","lan":false,"until":5000}],"v":1}"# + "\n")
         XCTAssertEqual(String(decoding: Wire.ack("nope"), as: UTF8.self), #"{"error":"nope","ok":false,"v":1}"# + "\n")
     }
 }

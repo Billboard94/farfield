@@ -10,7 +10,6 @@ final class RulesTests: XCTestCase {
 
     func testDecisions() {
         var r = RuleSet()
-        XCTAssertTrue(r.isEmpty)
         XCTAssertEqual(r.decide(service: spotify, remote: far, now: 0), .allow)
         r.apply(.silence(id: spotify, until: nil, lan: false, untilRestart: false))
         XCTAssertEqual(r.decide(service: spotify, remote: far, now: 0), .drop(.silence))
@@ -31,7 +30,7 @@ final class RulesTests: XCTestCase {
         XCTAssertEqual(r.apply(.unblockDest(CIDR("10.0.0.0/8")!)), "not blocked")
         XCTAssertEqual(r.apply(.release(id: curl)), "not silenced")
         r.apply(.releaseAll)
-        XCTAssertTrue(r.isEmpty)
+        XCTAssertEqual(r, RuleSet())
     }
 
     func testUnknownRemoteFailsClosed() {
@@ -42,7 +41,7 @@ final class RulesTests: XCTestCase {
         XCTAssertEqual(r.decide(service: spotify, remote: nil, now: 0), .drop(.silence), "unknown counts as far")
         XCTAssertEqual(r.decide(service: curl, ancestors: [ollama], remote: nil, now: 0), .drop(.airlock))
         XCTAssertEqual(r.decide(service: curl, remote: nil, now: 0), .allow)
-        XCTAssertTrue(r.hasIdentityRules)
+        XCTAssertTrue(r.hasIdentityRules(now: 0))
     }
 
     func testLoosening() {

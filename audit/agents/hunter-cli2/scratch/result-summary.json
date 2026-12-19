@@ -1,0 +1,263 @@
+{
+  "agent_id": "hunter-cli2",
+  "candidates": [
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "app.rs/release-all-rules-file-clear-vs-helper-outcome",
+        "title": "release --all clears and persists rules.toml even when the helper release fails, leaving permanent enforcement/source-of-truth divergence",
+        "description": "App::release_all (src/app.rs:407-429) records the helper release_all result, then clears and saves rules.toml and reloads policy unconditionally. Three partial-failure variants share this ordering defect: (a) helper present but ReleaseAll fails (ack error: broken connection, timeout, or daemon refusal) — the function returns the bare helper error at :418 without mentioning that rules.toml was already cleared and saved, so the user's mental model ('release failed, rules intact') is wrong while the file (documented source of truth, section 11/F-ACT-8) now contradicts the helper's retained enforcement; (b) helper unreachable or lacking Cap::Silence — the file is still cleared and the message 'Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced' (:423) asserts absence from mere unreachability; on Linux there is no equivalent of the macOS Shield rules-file clear (clear_shield_rules_file returns Ok(false) for non-macOS, :70), so farfieldd's persisted rules.json survives and is re-enforced at daemon start (src/daemon.rs:171-174); (c) mirror case — helper release succeeds but save_rules fails, so the file keeps every rule and the next startup's sync_rules re-applies all of them, re-silencing everything the user released. The divergence is permanent because helper-side reconciliation is add-only (sync_rules 'Never removes', src/app.rs:79-99; the test at :768 pins 'sync never removes') and only airlocks reconcile (src/app.rs:481-492). File-based views (policy.silenced, src/policy.rs:168-178) then report nothing silenced while enforcement persists machine-wide; only `farfield rules` reveals helper-only entries (src/cli.rs:456-459). Related variant: single release refuses when the helper answers 'not silenced' (src/enforce/mod.rs:57-62, test :249), leaving stale/expired file rules removable only via --all. Impact direction is over-enforcement (availability/integrity of the rule set), not a privacy leak; no attacker principal is strictly required — transient helper/disk failure suffices.",
+        "claimed_root_cause": "release/release_all mutate the helper and rules.toml as independent steps with no rollback, no reconcile of helper-held rules (sync is add-only), and user-facing messages that misdescribe the outcome: the persisted file clear is not disclosed on helper failure, and 'No helper is running / nothing was being enforced' is asserted from unreachability rather than observed absence.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/cli.rs",
+            "line": 161,
+            "scope": "Cmd::Release { all: true }",
+            "description": "`farfield release --all` dispatches to App::release_all; the returned Err propagates as a nonzero exit with the helper's error text only"
+          },
+          {
+            "kind": "propagation",
+            "file": "src/app.rs",
+            "line": 410,
+            "scope": "App::release_all",
+            "description": "helper_result = helper_for(Cap::Silence).map(release_all); a failure here does not stop the subsequent file mutations"
+          },
+          {
+            "kind": "propagation",
+            "file": "src/app.rs",
+            "line": 414,
+            "scope": "App::release_all",
+            "description": "rules.toml is cleared (:411-413) and persisted via save_rules regardless of the helper outcome, then reload_policy (:415) makes every file-based view report nothing silenced"
+          },
+          {
+            "kind": "sink",
+            "file": "src/app.rs",
+            "line": 418,
+            "scope": "App::release_all match arms",
+            "description": "Ok(Err(e)) returns the helper error without disclosing the persisted clear; Ok(false) on Linux claims 'nothing was being enforced' (:423); because sync_rules never removes and farfieldd re-enforces its persisted rules.json at start (src/daemon.rs:171-174), the enforcement/file divergence is permanent"
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/app.rs",
+            "line": 416,
+            "description": "match helper_result: Ok(Err(e)) => Err(e) — the rules.toml clear at :411-414 already happened and is not mentioned in the error path"
+          },
+          {
+            "file": "src/app.rs",
+            "line": 423,
+            "description": "'Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced.' — asserted whenever helper_for failed, including unreachable-but-enforcing helpers; clear_shield_rules_file is a no-op on Linux (:70)"
+          },
+          {
+            "file": "src/app.rs",
+            "line": 82,
+            "description": "sync_rules 'Never removes: the helper may also hold until-restart silences' — add-only file-to-helper push; test at :768 pins 'sync never removes'"
+          },
+          {
+            "file": "src/daemon.rs",
+            "line": 171,
+            "description": "farfieldd enforces saved rules at start ('applying the saved rules'), test saved_rules_are_enforced_at_start (:663-684) — a cleared rules.toml cannot un-enforce farfieldd's persisted rules.json"
+          },
+          {
+            "file": "src/enforce/mod.rs",
+            "line": 249,
+            "description": "Op::Release can be refused 'not silenced' — single release of a file rule the helper doesn't hold errors out and leaves the file unchanged"
+          },
+          {
+            "file": "src/cli.rs",
+            "line": 456,
+            "description": "`farfield rules` prints helper-only silences — the only surface that reveals the divergence"
+          }
+        ],
+        "blockers": [
+          "Source-first policy for this run forbids executing target code, so no bounded local harness observed the post-failure state (cleared rules.toml plus retained enforcement plus message text); the promotion allowlist is empty",
+          "Whether farfieldd is running and enforcing while unreachable from the CLI (socket permissions, farfield group membership, FARFIELDD_SOCKET override, or a daemon lacking Cap::Silence) is a deployment/runtime fact not observable from source"
+        ],
+        "validation_plan": {
+          "local": "cargo test in the style of the existing fake-helper test (src/app.rs:615-647): a fake helper acks Op::ReleaseAll with ok=false; call App::release_all(); assert (a) rules.toml on disk is cleared, (b) the returned error text does not mention the cleared file, (c) a following sync_rules does not remove helper-held rules. Mirror case: helper acks ok and save_rules fails via an unwritable config dir; assert the retained file rules are re-applied by sync_rules on the next App::load",
+          "deployment": "Linux test machine with farfieldd enabled: seed a silence, stop farfieldd (or drop socket access), run `farfield release --all`, observe the 'No helper is running, so nothing was being enforced' message; restart farfieldd and confirm the service is still silenced from /var/lib/farfield/rules.json. macOS: with the Shield bridge unreachable and /Library/Application Support/Farfield Shield/rules.json present, run release --all and observe the osascript administrator-prompt clear path (src/app.rs:69-77)"
+        }
+      }
+    },
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "cli.rs/fixture-mode-actions-write-real-state",
+        "title": "--fixture replay mode lets fixture-controlled service identities write the real trust.toml and push machine-wide enforcement",
+        "description": "--fixture (src/cli.rs:26-27, documented for demos and bug reports, src/collector/mod.rs:63-64) replaces only the collector: App::load still connects to the real helper (src/app.rs:172-187) and uses the real config/state paths (src/paths.rs:24-32), and no command or TUI action gates on fixture mode. Fixture frames deserialize into Snapshots whose process records carry attacker-chosen service_hint ServiceIds (src/engine/grouping.rs:32; ServiceId::parse accepts any known-scheme id, src/model.rs:61-68). Attack chain: an attacker sends a victim a fixture file (bug-report workflow); the victim replays it and trusts a service shown in it (`farfield --fixture f.jsonl trust <name>`, src/cli.rs:190-194, or TUI `t`, src/tui/mod.rs:669-690) — pick() resolves against fixture-derived services and app.trust (src/app.rs:321-328) persists the fixture's ServiceId/name/fingerprint to the real trust.toml with no existence or identity check. The engine then suppresses N1–N3 noise rules for any real service with that id (src/engine/rules.rs:37,69,83,96; DANGER rules still apply, :49), so an attacker whose own process carries a crafted id gets its far-field noise muted on the victim's machine. With a live helper, `silence` on a fixture row pushes the fixture-chosen id machine-wide (src/app.rs:369-388); guards inspect the fixture-supplied name/id tail (src/app.rs:133-159), so innocuously-named non-guarded services are unaffected by the guard table. Aggravating factor: unlike --demo, which is isolated in a fresh 0700 tempdir (src/tui/mod.rs:900-907), fixture mode shows a normal live header (src/tui/view.rs:345-352) with the fixture marker only in the transient first-sample line (:1179), so replayed data is presented as machine state. Realization requires the victim to deliberately perform a trust/silence action against the attacker's fixture — a user-interaction condition.",
+        "claimed_root_cause": "Fixture replay is treated as observation-only, but the flag never gates state-changing actions: untrusted fixture content (attacker-chosen ServiceId/name/fingerprint) flows through pick()/target() into app.trust/app.silence, which write the real trust.toml and, with a live helper, real machine-wide enforcement; the helper authorizes by peer credentials only and cannot see that the arguments originated from untrusted fixture content.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/cli.rs",
+            "line": 191,
+            "scope": "Cmd::Trust (and TUI toggle_trust, src/tui/mod.rs:669-690)",
+            "description": "`farfield --fixture FILE trust <q>` (or TUI `t` on a fixture row) — the fixture flag is global and documented for replaying others' bug reports"
+          },
+          {
+            "kind": "propagation",
+            "file": "src/cli.rs",
+            "line": 239,
+            "scope": "observe()",
+            "description": "FixtureCollector supplies Snapshot frames deserialized verbatim (src/collector/mod.rs:93-105); service_hint ids are consumed by the engine (src/engine/grouping.rs:32), so fixture content controls ServiceId/name/fingerprint"
+          },
+          {
+            "kind": "propagation",
+            "file": "src/cli.rs",
+            "line": 192,
+            "scope": "pick() / resolve()",
+            "description": "The user's query resolves against fixture-derived services (src/cli.rs:391-395); no validation that the service exists on the real machine"
+          },
+          {
+            "kind": "sink",
+            "file": "src/app.rs",
+            "line": 325,
+            "scope": "App::trust -> Store::save_trust",
+            "description": "The fixture-chosen ServiceId is persisted to the real trust.toml (no helper needed); engine/rules.rs:37,69,83,96 then suppress N1–N3 for any real service with that id. With a live helper, app.silence (src/app.rs:375) pushes the fixture-chosen id machine-wide instead"
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/cli.rs",
+            "line": 26,
+            "description": "--fixture is a global flag: 'Replay recorded snapshots (JSON lines) instead of watching this machine: for demos and bug reports' — bug-report replay means untrusted content"
+          },
+          {
+            "file": "src/collector/mod.rs",
+            "line": 63,
+            "description": "'Used by tests, by --fixture for demos and TUI development, and for bug reports' — fixture frames are arbitrary Snapshot JSONL"
+          },
+          {
+            "file": "src/engine/grouping.rs",
+            "line": 32,
+            "description": "service_hint is consumed as the service id when it parses — fixture authors control ServiceIds"
+          },
+          {
+            "file": "src/app.rs",
+            "line": 321,
+            "description": "App::trust writes the entry with no existence/identity check beyond ServiceId format"
+          },
+          {
+            "file": "src/app.rs",
+            "line": 172,
+            "description": "App::load connects to the real helper and pushes real rules.toml even under --fixture — no fixture isolation"
+          },
+          {
+            "file": "src/tui/mod.rs",
+            "line": 903,
+            "description": "Contrast: --demo uses a fresh private tempdir (mkdtemp, 0700) removed on exit; --fixture uses real paths with no such isolation"
+          },
+          {
+            "file": "src/tui/view.rs",
+            "line": 345,
+            "description": "Header shows the normal live line (mode, interval, window) in fixture mode; the 'fixture (N frames)' marker appears only in the transient first-sample line (:1179)"
+          },
+          {
+            "file": "src/engine/rules.rs",
+            "line": 37,
+            "description": "trusted services skip N1–N3 rules (:69, :83, :96); DANGER rules still apply (:49) — impact is noise-suppression, not full danger bypass"
+          }
+        ],
+        "blockers": [
+          "Source-first policy for this run forbids executing target code; no bounded harness observed the crafted fixture writing trust.toml or reaching a live helper",
+          "Whether a real farfieldd/Shield helper is running to receive fixture-driven silence ops is a deployment fact",
+          "Realization of harm requires the victim to run the trust/silence action against the attacker's fixture — a user-interaction condition not observable from source"
+        ],
+        "validation_plan": {
+          "local": "Sandboxed, offline, owner-observed: point FARFIELD_CONFIG_DIR at a temp root; write a one-frame fixture JSONL whose process record carries service_hint 'path:/tmp/evil' (any known scheme) with a matching name; run `farfield --fixture f.jsonl trust <name>`; assert the temp trust.toml gains that ServiceId with the fixture's fingerprint. Enforcement variant: run a fake helper socket using the src/app.rs:615-647 pattern at FARFIELDD_SOCKET and run `farfield --fixture f.jsonl silence <name>`; observe the Silence op carrying the fixture-chosen id",
+          "deployment": "Isolated test machine with farfieldd enabled: same commands against the real config root with a benign dummy fixture; observe the machine-wide rule change via `farfield rules` and confirm a process with the crafted id stops triggering N1–N3"
+        }
+      }
+    },
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "doctor.rs/self-check-vacuous-pass-on-empty-nettop-sample",
+        "title": "doctor P1 self-check passes vacuously when the macOS nettop sample fails or returns nothing",
+        "description": "The P1 self-check asserts ok = far==0 over the sockets the collector sampled for farfield's own pid (src/doctor.rs:74-88), and doctor exits 0/1 from it (src/cli.rs:205). The zone classification itself is sound and default-far (src/net.rs:180-192), so any counted socket to a non-near IP is caught. But on macOS in Depth::Quick mode, a failed nettop run degrades silently: network() pushes a warning and substitutes NettopSample::default() — an empty socket list — while sample() still returns Ok (src/collector/macos/mod.rs:97-103,366-376); run_once kills nettop at a 3s deadline and never checks its exit status, so a non-zero exit with empty output also parses to an empty sample (src/collector/macos/mod.rs:401-424; src/collector/nettop.rs:63-65). doctor then computes far==0 over the empty list and reports a check-marked 'farfield holds 0 network sockets and 0 far-field connections' with exit 0 — 'no sockets observed' is indistinguishable from 'farfield holds no sockets', the very invariant being proven. doctor also discards snap.warnings, so the nettop failure never appears in the report (src/doctor.rs:74-92; the warnings field is only consumed by the engine, src/engine/mod.rs:627, which doctor does not run on this snapshot). This is fail-open on dependency failure, inconsistent with the fail-closed design elsewhere (hard sample error yields ok=false, src/doctor.rs:90; airlock fail-closed, src/app.rs:496-498). Secondary scope limits, not part of this candidate: unconnected sockets (remote.is_none(), e.g. UDP sends) are never counted, and the single Quick sample misses transient connections.",
+        "claimed_root_cause": "SelfCheck.ok is computed solely as far==0 over the sampled sockets with no requirement that the sample actually observed anything, and doctor discards the snapshot's warnings; a failed, timed-out, or empty nettop run on macOS is therefore reported as proof that the P1 invariant holds, instead of failing closed like a hard collector error.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "src/cli.rs",
+            "line": 199,
+            "scope": "Cmd::Doctor",
+            "description": "`farfield doctor` runs doctor::run; the exit code is derived from self_check.ok (src/cli.rs:205)"
+          },
+          {
+            "kind": "propagation",
+            "file": "src/collector/macos/mod.rs",
+            "line": 97,
+            "scope": "MacCollector::network (Depth::Quick)",
+            "description": "run_once() failure (spawn error or 3s timeout) pushes a warning and substitutes NettopSample::default() — an empty socket list; the exit status of nettop is never checked (:411-423), so empty output also parses to an empty sample (src/collector/nettop.rs:63-65)"
+          },
+          {
+            "kind": "propagation",
+            "file": "src/collector/macos/mod.rs",
+            "line": 366,
+            "scope": "MacCollector::sample",
+            "description": "sample() returns Ok(Snapshot) with the empty socket list and the warnings vector — observation failure is not an error"
+          },
+          {
+            "kind": "sink",
+            "file": "src/doctor.rs",
+            "line": 80,
+            "scope": "doctor::run SelfCheck",
+            "description": "far==0 over the empty list yields ok=true; doctor reports a check-marked '0 far-field connections' and exits 0, discarding snap.warnings so the nettop failure is never surfaced — vacuous proof of the P1 invariant"
+          }
+        ],
+        "evidence": [
+          {
+            "file": "src/doctor.rs",
+            "line": 77,
+            "description": "mine = snap.sockets filtered by pid == self_pid; far counts remote.is_some_and(classify == Far); ok = far == 0 (:80) — no requirement that the sample observed anything"
+          },
+          {
+            "file": "src/doctor.rs",
+            "line": 90,
+            "description": "Contrast: a hard sample Err yields ok=false ('could not sample') — fail-closed only for errors, not for empty/degraded observation"
+          },
+          {
+            "file": "src/collector/macos/mod.rs",
+            "line": 100,
+            "description": "Quick path: nettop failure pushes 'nettop: {e}' and uses NettopSample::default() (empty sockets); sample() still returns Ok (:366-376)"
+          },
+          {
+            "file": "src/collector/macos/mod.rs",
+            "line": 415,
+            "description": "run_once kills nettop at a 3s deadline and never inspects the child's exit status; parse_sample of empty/partial output yields an empty sample (src/collector/nettop.rs:63-65)"
+          },
+          {
+            "file": "src/cli.rs",
+            "line": 205,
+            "description": "doctor exit code = if r.self_check.ok { 0 } else { 1 } — a vacuous pass exits 0"
+          },
+          {
+            "file": "src/net.rs",
+            "line": 180,
+            "description": "ZoneMap::classify is default-far (anything not always_near/private/user_near is Far), so classification scope is robust; the hole is observation scope, not classification"
+          }
+        ],
+        "blockers": [
+          "Source-first policy for this run forbids executing target code; no bounded harness observed the vacuous pass on a real macOS host",
+          "Whether nettop fails, times out, or returns empty output on a given macOS system is a runtime fact; the source path is decisive but trigger frequency is not observable here"
+        ],
+        "validation_plan": {
+          "local": "cargo test: drive doctor::run with a collector stub whose sample() returns Ok(Snapshot with empty sockets and a 'nettop: ...' warning) — or unit-test MacCollector::network with run_once failing — and assert SelfCheck.ok is currently true (demonstrating the vacuous pass); after the fix (require successful observation, e.g. fail when the Quick sample is empty-with-warnings or surface snap.warnings), assert it is false",
+          "deployment": "macOS host: run `farfield doctor --json` while /usr/bin/nettop execution is denied or made to hang past the 3s deadline (e.g. a sandbox-exec profile denying its exec); observe self_check.ok=true, exit code 0, and no nettop warning anywhere in the report, then confirm the fix flips the result to fail-closed"
+        }
+      }
+    }
+  ],
+  "hardening": [
+    "src/main.rs:8-11: --i-know bypasses the root refusal for every command, not only the 'diagnostics only' the message promises; running farfield as root gains nothing beyond root's own authority (helper ops are peer-credential authenticated, config writes stay in root's own dirs), but restricting --i-know to read-only commands (status/list/doctor/rules) would match the documented behavior.",
+    "src/tui/mod.rs:587-590,697: Rules-panel and context-flow actions select by list index (rule_sel/ctx_sel) against lists rebuilt per action; actions bind to current entries and clamp() (:397-408) bounds the index, but carrying the selected identity (as services do via Row::Service) would remove residual stale-frame ambiguity.",
+    "src/doctor.rs:74-92: the self-check discards the snapshot's warnings field; surfacing collector warnings in the doctor report would inform the user whenever observation was degraded (e.g. 'nettop: skipped N lines'), independent of the vacuous-pass candidate.",
+    "src/app.rs:69-77: clear_shield_rules_file verified sound — constant command string, constant path, env_clear'd osascript behind a matching administrator prompt, and system_shield=false for test roots (src/paths.rs:34-36, test src/app.rs:610); no change needed."
+  ],
+  "uncovered": []
+}

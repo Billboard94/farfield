@@ -92,7 +92,11 @@ public struct RuleSet: Equatable, Sendable {
     }
 
     /// Whether any rule is about identities (as opposed to destinations).
-    public var hasIdentityRules: Bool { !silences.isEmpty || !airlocked.isEmpty }
+    /// Expiry-aware: a timed silence that has lapsed no longer counts, so
+    /// unknown flows are not dropped forever after it ends (NEW-14).
+    public func hasIdentityRules(now: Millis) -> Bool {
+        silences.values.contains { s in s.until.map { $0 > now } ?? true } || !airlocked.isEmpty
+    }
 
     /// A process that is, or descends from, a silenced or airlocked service.
     /// It may not change rules: a silenced binary must not release itself.
@@ -114,10 +118,6 @@ public struct RuleSet: Equatable, Sendable {
         case .blockDest, .hello, .snapshot, .subscribe, .rules: return false
         }
     }
-
-    /// True when nothing would ever be dropped: the filter can stay out of
-    /// the data path entirely.
-    public var isEmpty: Bool { silences.isEmpty && blocked.isEmpty && airlocked.isEmpty }
 
     // MARK: persistence
 

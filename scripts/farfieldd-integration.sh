@@ -53,7 +53,7 @@ assert d["helper"]["running"], d["helper"]
 assert "attribution" in d["helper"]["caps"], d["helper"]
 assert d["capabilities"]["all_users"], d["capabilities"]
 assert d["collector"].startswith("farfieldd"), d["collector"]
-assert d["self_check"]["far"] == 0, d["self_check"]
+assert d["self_check"]["ok"], d["self_check"]
 print("member: attribution from", d["collector"])'
 
 # Without eBPF, rules are refused with what is missing.

@@ -1,0 +1,305 @@
+{
+ "units": [
+  {
+   "coverage_id": "shield%2FSources%2Ffarfield-shield-bridge%23user%20shield%20socket::shield%2FSources%2Ffarfield-shield-bridge%2Fmain.swift%23uid%20gate%2C%20console%20user%2C%20approval%20prompt::shield%2Fbridge::ATTACK-CLASSES.md%23Access%20control",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "shield/Sources/farfield-shield-bridge/main.swift",
+    "shield/Support/com.nearfield.farfield.shield.bridge.plist",
+    "shield/Support/Bridge-Info.plist",
+    "shield/Sources/ShieldCore/Protocol.swift",
+    "shield/Sources/ShieldCore/ServiceID.swift",
+    "shield/Sources/ShieldCore/ShieldService.swift",
+    "docs/shield.md"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "shield/Sources/farfield-shield-bridge/main.swift"
+     ],
+     "invariant": "Only processes with the bridge's uid may connect to the user shield socket",
+     "method": "source",
+     "result": "serve() checks getpeereid(fd) == getuid() once at connect (main.swift:257); getpeereid is the kernel-supplied peer credential (main.swift:108-110) and a getpeereid failure is fail-closed. Root and other-uid processes are rejected. The audit token is captured once at connect via LOCAL_PEERTOKEN (main.swift:101-106), so a later exec/pid-reuse cannot lend the connection a new identity.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "shield/Sources/farfield-shield-bridge/main.swift",
+      "shield/Sources/ShieldCore/ShieldService.swift"
+     ],
+     "invariant": "Only the console user's rule changes are accepted",
+     "method": "source",
+     "result": "mayChange = consoleUID() == uid is recomputed per request line (main.swift:268); consoleUID() uses SCDynamicStoreCopyConsoleUser and maps 'loginwindow'/failure to nil (main.swift:93-97), fail-closed. The extension re-checks mayChange before any mutation (ShieldService.swift:93), so a non-console verdict is refused even with a prior approval.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "shield/Sources/farfield-shield-bridge/main.swift"
+     ],
+     "invariant": "Loosening rule changes require explicit user consent with a safe default",
+     "method": "source",
+     "result": "CFUserNotificationDisplayAlert with a 120 s timeout, caution level, and default button 'Don't Allow' (main.swift:130-133); allowed = r==0 && (response & 0x3) == kCFUserNotificationAlternateResponse (main.swift:134). Per the macOS SDK CFUserNotification.h, kCFUserNotificationDefaultResponse==0, AlternateResponse==1, OtherResponse==2, CancelResponse==3, so a default-button click (0), cancel/Esc (3), and timeout all fail closed; only the 'Allow' button (1) passes. The asking program is named via proc_pidpath_audittoken from the connect-time audit token (main.swift:146), not the reusable pid; a dead/exec'd token yields nil and no prompt (fail closed). One prompt at a time (Approval.lock); a refusal sets a 30 s per-connection cooldown (main.swift:276).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "shield/Sources/farfield-shield-bridge/main.swift",
+      "docs/shield.md"
+     ],
+     "invariant": "Approval is bound to the specific operation/resource being confirmed",
+     "method": "source",
+     "result": "One approval sets approved=true for the whole connection, so all later loosening ops on that connection apply without further prompts (main.swift:272-273). The prompt body discloses this ('this program can loosen Farfield Shield's rules until it quits') and docs/shield.md:27-28 documents per-connection approval ('so a farfield session asks at most once'). The displayed action is narrower than the granted scope; recorded as hardening, not a finding, because the scope is disclosed and intended.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "shield/Sources/farfield-shield-bridge/main.swift"
+     ],
+     "invariant": "Socket file is 0600 in a private directory and not hijackable across users",
+     "method": "source",
+     "result": "umask 0177 before bind makes the socket 0600 (main.swift:202-204); mkdir 0700 (main.swift:181, return unchecked when the directory pre-exists); lstat refuses to replace a path that is not our own socket (main.swift:185-189); isLive prevents taking over from a still-serving bridge (main.swift:190-192); SIGTERM unlinks the socket. FARFIELD_SHIELD_SOCKET can override the path (bridge requires a leading '/', main.swift:154) \u2014 a same-user env substitution only, not a principal crossing.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "shield/Sources/farfield-shield-bridge/main.swift",
+      "shield/Sources/ShieldCore/ShieldService.swift"
+     ],
+     "invariant": "The console-user verdict is current at the moment the change is applied",
+     "method": "source",
+     "result": "mayChange is computed once per line before Approval.ask (main.swift:268) and reused for the post-approval re-request (main.swift:273) across a prompt that blocks up to 120 s. If the console user changes during that window, the re-request still carries the stale true and the extension applies the change (ShieldService.swift:93,111). The decisive facts (console change during the prompt window, prompt answerability) are runtime/platform and not settleable from source, so this is returned as needs_validation.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "shield-bridge-approval-stale-maychange"
+   ],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "shield%2FFilter%2FXPCServer.swift%23XPC%20request%20forwarding%20to%20extension::shield%2FFilter%2FXPCServer.swift%23code-sign%20requirement%20and%20mayChange%2Fapproved%20passthrough::shield%2Ffilter::ATTACK-CLASSES.md%23Access%20control",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "shield/Filter/XPCServer.swift",
+    "shield/Sources/ShieldCore/ShieldService.swift",
+    "shield/Sources/ShieldCore/Protocol.swift",
+    "shield/Sources/ShieldCore/Rules.swift",
+    "shield/Filter/FilterDataProvider.swift",
+    "shield/Filter/IdentityResolver.swift",
+    "shield/Filter/main.swift",
+    "shield/Support/Filter-Info.plist",
+    "shield/project.yml",
+    "scripts/shield-macos.sh",
+    "src/app.rs",
+    "docs/shield.md"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "shield/Filter/XPCServer.swift",
+      "shield/project.yml",
+      "scripts/shield-macos.sh",
+      "shield/Support/Filter-Info.plist"
+     ],
+     "invariant": "Only the code-signed farfield bridge may connect to the extension's XPC service",
+     "method": "source",
+     "result": "shouldAcceptNewConnection fails closed when FarfieldTeamID is absent or non-alphanumeric (XPCServer.swift:61-71). The requirement is 'anchor apple generic and certificate leaf[subject.OU] = \"<team>\" and identifier \"com.nearfield.farfield.shield.bridge\"' (XPCServer.swift:63); the team is validated alphanumeric so the string cannot be injected. setCodeSigningRequirement is set (XPCServer.swift:73); per NSXPCConnection.h a malformed requirement throws and a non-matching message invalidates the connection. project.yml signs the bridge with --identifier com.nearfield.farfield.shield.bridge under team 2363CD2MP7, and scripts/shield-macos.sh verifies TeamIdentifier, hardened runtime, secure timestamp, and absence of get-task-allow. A tree grep confirms the bridge is the only NSXPCConnection client; no other component reaches the mach service.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "shield/Filter/XPCServer.swift",
+      "shield/Sources/ShieldCore/ShieldService.swift",
+      "shield/Filter/IdentityResolver.swift",
+      "shield/Sources/ShieldCore/Protocol.swift"
+     ],
+     "invariant": "The extension authorizes each request and does not trust caller-declared fields beyond the pinned channel",
+     "method": "source",
+     "result": "The extension re-parses every line (Request.parse, Protocol.swift), re-resolves the requester from the forwarded connect-time audit token (XPCServer.swift:86; IdentityResolver keys the cache by pid+pidversion so a reused or exec'd pid fails the check), and re-checks restricts/loosens/refusal (ShieldService.swift:98,103,141-146). mayChange and approved are the only bridge-supplied trust inputs and are passed straight to handle (XPCServer.swift:91). Unknown requesters may only tighten; silenced/airlocked services and their descendants may not loosen (ShieldService.swift:141-146, Rules.loosens). The residual trust in the two booleans is recorded as a needs_validation candidate.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "src/app.rs",
+      "shield/Filter/FilterDataProvider.swift",
+      "docs/shield.md"
+     ],
+     "invariant": "No weaker path reaches the same rule-state change",
+     "method": "source",
+     "result": "The only other access path to the rule state is 'release --all' with the bridge gone, which deletes the root-owned rules file via osascript 'with administrator privileges' (src/app.rs clear_shield_rules_file): the command is a fixed const path with no input interpolation, gated by macOS administrator authorization, and system_shield is off for test roots. That is a stronger check than the console-user path, not a weaker one. stopFilter(.configurationRemoved)->forgetAll (FilterDataProvider.swift) is gated by the macOS uninstall flow. No inconsistent/weaker second path found.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-shield-auth",
+     "reviewed_paths": [
+      "shield/Filter/XPCServer.swift",
+      "shield/Sources/ShieldCore/ShieldService.swift",
+      "shield/Sources/farfield-shield-bridge/main.swift"
+     ],
+     "invariant": "The code-sign gate is sufficient to authenticate the bridge that asserts mayChange/approved",
+     "method": "source",
+     "result": "The requirement is clause-only (anchor/OU/identifier) with no explicit signature-validity clause. Whether requirement evaluation rejects a client whose signature was invalidated after signing is not observable from source; if it does not, a post-signing-tampered bridge could assert approved=true and the root extension would apply a loosening change without the consent prompt. Returned as needs_validation with the exact blockers.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "shield-xpc-approved-assertion-clause-only-requirement"
+   ],
+   "unresolved": []
+  }
+ ],
+ "candidates": [
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield-bridge-approval-stale-maychange",
+    "title": "Console-user verdict is not re-checked after the approval prompt, so a loosening rule change can apply with a stale mayChange=true",
+    "description": "In the bridge's serve loop, mayChange is computed once per request line (consoleUID() == uid) before the approval prompt, and the same value is reused for the post-approval re-request. The prompt blocks up to 120 s. If the console user changes during that window (fast user switching), the re-request still carries mayChange=true and the root extension \u2014 which trusts mayChange \u2014 applies the loosening rule change even though the bridge's user is no longer the console user. The console-user gate ('only the console user may change rules') is therefore not current at the moment of application. The impact is narrow: it still requires a genuine 'Allow' click from the (now non-console) logged-in user, and the change is a loosening of that user's own enforcement state. Whether the console user can actually change mid-prompt while the original user's answer is still accepted is a runtime/platform behavior that cannot be settled from source.",
+    "claimed_root_cause": "mayChange is captured before Approval.ask (main.swift:268) and reused for the post-approval re-request (main.swift:273) instead of being recomputed at the moment the change is applied; the extension trusts this bridge-supplied verdict (ShieldService.swift:93).",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 268,
+      "scope": "serve()",
+      "description": "mayChange = consoleUID() == uid is computed once per request line, before any approval prompt."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 271,
+      "scope": "serve()",
+      "description": "Approval.ask blocks up to 120 s while the user decides; the console user can change during this window."
+     },
+     {
+      "kind": "sink",
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 273,
+      "scope": "serve()",
+      "description": "The post-approval re-request reuses the mayChange captured before the prompt rather than recomputing consoleUID() == uid."
+     },
+     {
+      "kind": "sink",
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 111,
+      "scope": "handle()",
+      "description": "The extension trusts mayChange and, with approved=true, applies the loosening rule change via rules.apply."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 268,
+      "description": "let mayChange = consoleUID() == uid \u2014 captured before the prompt and not refreshed across it."
+     },
+     {
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 273,
+      "description": "reply = link.request(line, mayChange: mayChange, peerToken: token, approved: true) \u2014 the stale mayChange is resent after approval."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 93,
+      "description": "guard mayChange else { refuse } \u2014 the extension's only console-user check, fed entirely by the bridge's verdict."
+     }
+    ],
+    "blockers": [
+     "Whether the console user can change during the Approval.ask window (fast user switching, or logout) while the original user's 'Allow' is still accepted; on logout the session ends and the prompt cannot be answered, so the race hinges on fast-switch behaviour.",
+     "Whether a CFUserNotification remains answerable by a user whose session is no longer the console session during the 120 s window."
+    ],
+    "validation_plan": {
+     "local": "On a two-user test Mac/VM with dummy rules: from user U's session, start a loosening rule change via farfield so the bridge shows the approval prompt; while the prompt is up, fast-switch to user V; if U's session still accepts the 'Allow' click within 120 s, check 'farfield rules' and the unified log (subsystem com.nearfield.farfield.shield) to see whether the change applied while U was not the console user. Stop at the boundary result; no production rules or credentials.",
+     "deployment": "Owner-observed on a signed test build. Minimal fix to validate alongside: recompute consoleUID() == uid immediately before the post-approval re-request (main.swift:273), and/or have the extension re-derive the console-user verdict from the forwarded audit token (audit_token_to_euid) at apply time."
+    }
+   }
+  },
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "shield-xpc-approved-assertion-clause-only-requirement",
+    "title": "Root extension's rule-change authority rests on bridge-asserted mayChange/approved, pinned only by a clause-only code-sign requirement",
+    "description": "The root filter extension authorizes rule changes based on two booleans (mayChange, approved) asserted by the user-level bridge, and forwards them to ShieldService.handle unchanged. The only control that authenticates the bridge is a code-signing requirement composed of clauses (anchor apple generic, certificate leaf[subject.OU]=<team>, identifier) with no explicit signature-validity/integrity clause. This is the standard Apple team-id idiom and may well be sufficient \u2014 macOS requirement evaluation might reject a client whose signature was invalidated after signing. But that is not observable from source. If requirement evaluation does not enforce validity, a post-signing-tampered bridge (preserving its embedded signing metadata) could assert approved=true for arbitrary requests, and the root extension would apply loosening rule changes without the user-consent prompt. The same-user code-injection path is separately blocked by the bridge's hardened runtime and absence of get-task-allow (verified in scripts/shield-macos.sh), so tampering of the embedded binary is the relevant path; whether the installed bundle is writable by a principal below the console user is a packaging/ACL fact.",
+    "claimed_root_cause": "The extension's authorization for rule changes depends entirely on bridge-asserted mayChange/approved (XPCServer.swift:91 -> ShieldService.swift:93,103,111), and the bridge is authenticated only by a clause-only requirement (XPCServer.swift:63) whose sufficiency against post-signing tampering is not source-visible.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "shield/Filter/XPCServer.swift",
+      "line": 63,
+      "scope": "clientRequirement",
+      "description": "The client gate is a clause-only code-sign requirement: anchor apple generic + certificate leaf[subject.OU]=team + identifier, with no explicit signature-validity clause."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Filter/XPCServer.swift",
+      "line": 73,
+      "scope": "shouldAcceptNewConnection",
+      "description": "setCodeSigningRequirement pins the connection to that requirement; fail-closed without a team id (XPCServer.swift:69-71)."
+     },
+     {
+      "kind": "propagation",
+      "file": "shield/Filter/XPCServer.swift",
+      "line": 91,
+      "scope": "request",
+      "description": "mayChange and approved are forwarded from the bridge to service.handle unchanged."
+     },
+     {
+      "kind": "sink",
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 111,
+      "scope": "handle",
+      "description": "With mayChange=true and approved=true the extension applies a loosening rule change; these two booleans are the only bridge-asserted trust inputs."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "shield/Filter/XPCServer.swift",
+      "line": 63,
+      "description": "Requirement string contains anchor/OU/identifier clauses but no validity/integrity clause."
+     },
+     {
+      "file": "shield/Filter/XPCServer.swift",
+      "line": 91,
+      "description": "service.handle(line, mayChange: mayChange, requester: requester, approved: approved, ...) \u2014 the assertions are passed through."
+     },
+     {
+      "file": "shield/Sources/ShieldCore/ShieldService.swift",
+      "line": 103,
+      "description": "rules.loosens(req.op) && !approved gates approval; approved originates from the bridge."
+     },
+     {
+      "file": "shield/Sources/farfield-shield-bridge/main.swift",
+      "line": 36,
+      "description": "Comment: '.privileged ... The extension checks this bridge's code signature.' \u2014 the bridge is the sole, signed XPC client."
+     }
+    ],
+    "blockers": [
+     "Whether macOS XPC code-sign requirement evaluation (setCodeSigningRequirement) rejects a client whose code signature was invalidated after signing (post-signing tampering of the embedded bridge), or evaluates only the requirement clauses against the embedded signing metadata. Not observable from source.",
+     "Whether the installed FarfieldShield.app bundle (Contents/MacOS/farfield-shield-bridge) is writable by a principal below the console user (bundle ownership/ACL after install, /Applications writability). Packaging/deployment fact."
+    ],
+    "validation_plan": {
+     "local": "On a signed test Mac/VM with dummy rules: modify the bridge binary inside an app copy so it asserts approved=true for a loosening request, run it as a non-console user, and observe via the unified log whether the XPC connection is accepted and whether the rule change applies without the consent prompt. Bounded; stop at the boundary result. The same-user injection path is separately blocked by hardened runtime + no get-task-allow (scripts/shield-macos.sh), so tampering is the path to assess.",
+     "deployment": "Owner-observed on a signed test build; verify the installed bundle's ownership/ACL and whether requirement evaluation enforces signature validity. Minimal hardening to validate alongside: add an explicit validity clause to the requirement, and/or re-derive the console-user verdict extension-side from the forwarded audit token's av_euid (audit_token_to_euid) rather than fully trusting mayChange."
+    }
+   }
+  }
+ ],
+ "hardening": [
+  "Approval scope: a single approval authorizes all subsequent loosening ops on the connection (main.swift:272-273). The prompt body and docs/shield.md:27-28 disclose this, so it is intended, but the displayed action is narrower than the granted scope. Consider binding the approval to the specific normalized op + resource, or re-prompting for a materially different loosening op.",
+  "Refusal cooldown is per-connection (refusedUntil, main.swift:265,276): a refused program can reconnect and re-prompt immediately. Consider a per-program/per-user cooldown that survives reconnection to blunt prompt-fatigue spam.",
+  "FARFIELD_SHIELD_SOCKET overrides the socket path (bridge requires a leading '/', main.swift:154; the Rust CLI accepts any path, src/paths.rs:63-67). A same-user env substitution can redirect the socket. Consider dropping the override in signed builds or validating it more strictly.",
+  "Defense in depth for mayChange: the forwarded audit token carries the requester's euid (audit_token_to_euid, bsm/libbsm.h:1492). The extension could cross-check that euid against the console uid instead of fully trusting the bridge's mayChange verdict.",
+  "ShieldService.handle persists rules while holding the lock (ShieldService.swift:111-113 -> persist inside the lock); this is a latency note for the XPC path, not a security issue."
+ ],
+ "uncovered": []
+}

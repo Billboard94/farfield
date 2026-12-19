@@ -1,0 +1,313 @@
+{
+ "units": [
+  {
+   "coverage_id": "src%2Fcollector%2Fnettop.rs%23nettop%20CSV%20stream::src%2Fcollector%2Fnettop.rs%23CSV%20line%20parsing%20and%20split::src%2Fcollector::ATTACK-CLASSES.md%23Injection",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "src/collector/nettop.rs",
+    "src/collector/macos/mod.rs",
+    "src/net.rs",
+    "src/snapshot.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-collectors",
+     "reviewed_paths": [
+      "src/collector/nettop.rs"
+     ],
+     "invariant": "parse_sample and every helper (columns, is_header, proto_len, flow_prefix, parse_process, parse_endpoint, parse_ip_scoped) must be panic-free and bounds-safe on hostile CSV, and flow attribution must not be steerable by attacker-chosen process names",
+     "method": "source",
+     "result": "Panic-safety holds: all field access uses Vec::get / Option combinators, all numeric parses use .parse().ok(), rsplit_once/split_once are total, proto_len never indexes out of bounds (flow_prefix requires a space first), parse_ip_scoped trims and parses via std. proptest 'never_panics' covers structured garbage. run_once caps nettop stdout at 16 MiB (macos/mod.rs:408) with a 3 s deadline and kills the child on timeout. However the parser structurally trusts CSV shape carried by attacker-chosen executable names (the low-trust principal controls its own process name): a process line whose name starts with a flow kind prefix (e.g. 'tcp6 2001:db8::1.53<->2001:db8::2.443') parses as a flow row attributed to the previously listed pid (parse_sample:71-129, flow_prefix:143), because the v6 '.' separator absorbs the appended '.pid' suffix; a name starting with ',' or 'time,' containing 'bytes_in'/'state' triggers is_header mid-sample (nettop.rs:42,71), resetting pid attribution and remapping columns for all following rows. No cross-check re-validates a flow row against the process table. Reachability hinges on /usr/bin/nettop emitting such names verbatim and unescaped \u2014 external system-binary behavior not settleable from source \u2014 so this is returned as a needs_validation candidate, not confirmed.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-collectors",
+     "reviewed_paths": [
+      "src/collector/nettop.rs",
+      "src/collector/macos/mod.rs"
+     ],
+     "invariant": "the streaming sample path bounds buffering and does not depend on dead code",
+     "method": "source",
+     "result": "SampleSplitter (nettop.rs:188-211) guards a 16 MiB per-sample buffer but has no production caller \u2014 run_once (macos/mod.rs:401-419) parses each one-shot nettop sample directly, so the streaming guard is dead code; the live bound is the take(16 << 20) plus 3 s deadline, which holds. Hardening note recorded.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "src/collector/nettop.rs:parse_sample-structural-trust-of-names"
+   ],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fcollector%2Flinux.rs%23%2Fproc%20and%20sock_diag%20netlink::src%2Fcollector%2Flinux_parse.rs%23proc%2Fnetlink%20parsing%20bounds::src%2Fcollector::ATTACK-CLASSES.md%23Injection",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "src/collector/linux_parse.rs",
+    "src/collector/linux.rs",
+    "src/enforce/linux.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-collectors",
+     "reviewed_paths": [
+      "src/collector/linux_parse.rs"
+     ],
+     "invariant": "every /proc, sock_diag netlink, proc-connector and inotify parse is bounds-checked and panic-free on malformed input (SEC-5), including hostile lengths and short buffers",
+     "method": "source",
+     "result": "Holds. parse_diag (linux_parse.rs:349) and parse_proc_events (:266) check len >= 16 and off + len <= buf.len() before slicing, and advance by (len + 3) & !3 only after that check passes, so no overflow or short read. parse_diag_msg (:374) requires body >= 72 bytes before reading family/state/ports/addresses, reads uid@64/inode@68/cookie@44-52 inside that bound, and walks rtattrs with alen >= 4 and off + alen <= b.len(). parse_ack (:221) requires 20 <= len <= buf.len() before reading the error field. parse_inotify (:299) breaks when off + 16 + len > buf.len(). All little-endian/native reads go through u16_ne/u32_ne/u64_ne using slice .get(). parse_stat (:93) counts fields from rfind(')'), which is always the real comm closer because later fields are numeric, so comm containing parentheses/spaces is handled (tested); cpu_ticks uses saturating_add. parse_hex_endpoint (:60) only accepts 8/32-hex-digit addresses. parse_proc_net (:41) requires 10 whitespace fields. proptest parsers_never_panic (:596-613) fuzzes all of them. No candidate.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-collectors",
+     "reviewed_paths": [
+      "src/collector/linux.rs",
+      "src/enforce/linux.rs"
+     ],
+     "invariant": "parser callers bound recv buffers and per-sample accumulation so hostile kernel-side volume cannot exhaust the collector or daemon",
+     "method": "source",
+     "result": "Holds. Diag::dump (linux.rs:859) uses a 64 KiB recv buffer with at most 10,000 iterations per dump and a 1 s SO_RCVTIMEO, so a dump is bounded (~10k entries) and fails over to /proc/net/tcp on timeout. The farfieldd event thread (enforce/linux.rs:593) uses a 256 KiB buffer for proc-connector/inotify recv, and the proc socket caps its buffer at 4 MiB via SO_RCVBUFFORCE (enforce/linux.rs:560). Per-sample accumulation is capped: scan_fds takes 65,536 fds per pid (linux.rs:273), udp_peers keeps MAX_PEERS=64 per cookie (:735, :446, :535) and is retained against open sockets each sample, cgroup_paths stops at 50,000 entries with depth 12 (:157), known/inodes/orphans maps are retained per sample, seen_alive is replaced each sample. Only residual growth is PackageCache.map (hardening note). No candidate.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "src%2Fcollector%2Fmod.rs%23--fixture%20JSONL%20replay::src%2Fcollector%2Fmod.rs%23FixtureCollector%20untrusted-input%20handling::src%2Fcollector::ATTACK-CLASSES.md%23Injection::fixture",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "src/collector/mod.rs",
+    "src/cli.rs",
+    "src/tui/mod.rs",
+    "src/app.rs",
+    "src/snapshot.rs",
+    "src/engine/mod.rs",
+    "src/engine/grouping.rs",
+    "src/model.rs",
+    "src/tui/view.rs",
+    "src/format.rs"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-collectors",
+     "reviewed_paths": [
+      "src/collector/mod.rs",
+      "src/app.rs",
+      "src/snapshot.rs",
+      "src/engine/mod.rs",
+      "src/engine/grouping.rs",
+      "src/tui/view.rs"
+     ],
+     "invariant": "attacker-controlled snapshot fields in an untrusted --fixture file must not reach the terminal past the designated sanitize control (Snapshot::is_clean/sanitize, added because 'text from other processes reaches the terminal')",
+     "method": "source",
+     "result": "Control has a source-visible omission. FixtureCollector::load (collector/mod.rs:93-105) deserializes each JSONL line as Snapshot with no field validation; ServiceId is #[serde(transparent)] (model.rs:32) so blocked[].service accepts any string including C0/C1 and bidi characters. Snapshot::is_clean (snapshot.rs:167-181) and sanitize (:186-220) cover process name/exe/group/ai models/service_hint/state_text/hostnames/warnings \u2014 service_hint is even validated via ServiceId::parse (:213) \u2014 but they never check or fix Snapshot.blocked[].service or ProcessRecord.identity.team/ident. app.ingest (app.rs:269-275) therefore skips sanitize for a fixture carrying only those fields. Downstream: engine turns blocked ids into present services (engine/mod.rs:464-472) and, lacking a process group, builds display_name = raw id.value() (:499), bypassing grouping::group's clean_name (grouping.rs:21); group()'s empty-name fallback also copies raw id.value() (grouping.rs:23); signed_id puts identity.ident into the ServiceId value (grouping.rs:116-122). Sinks render these raw via put -> ratatui set_stringn -> crossterm: display_name at tui/view.rs:573,652,863,933, s.id.as_str() at :736, identity.describe() at :739 (describe interpolates ident/team, model.rs:133). The repo's own threat model confirms the sink class: format.rs:148-156 exists to strip terminal escapes and the snapshot test (snapshot.rs:229) uses an OSC-52 clipboard payload. A crafted fixture (bug-report attachment, shared demo) can thus inject terminal escapes or spoof service identity past the control. Decisive confirmation needs a runtime render observation, which this source-only pass may not run \u2014 returned as needs_validation.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-collectors",
+     "reviewed_paths": [
+      "src/collector/mod.rs",
+      "src/cli.rs",
+      "src/tui/mod.rs"
+     ],
+     "invariant": "fixture replay stays within the requester's own process and does not pollute shared state files",
+     "method": "source",
+     "result": "Mostly holds: status.json is only written by the TUI and gated off in fixture mode (tui/mod.rs:923 writes_status, :953-954), status reads are gated (cli.rs:257,525), history is not enabled in TUI fixture mode (tui/mod.rs:909), and FixtureCollector::new/live/sample never touch enforcement. Residual same-principal weaknesses: load() has no line/file-size cap and rebase arithmetic can underflow on out-of-order fixture timestamps (collector/mod.rs:120 span, :128-130 s.at - base \u2014 debug panic, release wrap to garbage Millis). Recorded as hardening, not a finding (self-principal, no shared effect).",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity"
+   ],
+   "unresolved": []
+  }
+ ],
+ "candidates": [
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity",
+    "title": "Crafted --fixture snapshots bypass the terminal-sanitize control via blocked[].service and ProcessRecord.identity",
+    "description": "farfield sanitizes every outside-world string before it reaches the terminal (Snapshot::is_clean/sanitize in src/snapshot.rs, applied in App::ingest at src/app.rs:269-275; format::clean_name exists specifically to strip C0/C1/bidi characters). The control checks process names, exe paths, group hints, fingerprints, AI model names/paths, service_hint (validated with ServiceId::parse), socket state_text, hostnames and warnings \u2014 but it never checks or fixes two fields that also reach the terminal: Snapshot.blocked[].service (a ServiceId string) and ProcessRecord.identity.team/ident. ServiceId deserializes transparently (src/model.rs:32), so an untrusted --fixture JSONL file (bug-report attachment, shared demo, TUI development file \u2014 the fixture lifecycle's stated inputs) can carry control characters in those fields. The engine converts blocked ids into services with no process group using display_name = raw id.value() (src/engine/mod.rs:497-501, bypassing grouping::group's clean_name), group()'s empty-name fallback copies raw id.value() (src/engine/grouping.rs:23), signed_id places identity.ident into the ServiceId value (src/engine/grouping.rs:116-122), and the TUI renders all of these raw via put -> ratatui set_stringn -> crossterm (src/tui/view.rs:573, 652, 736, 739, 863, 865, 933). Effect: a file the user is asked to run can inject terminal escape sequences (display corruption, OSC-52-style clipboard writes on terminals that honor them) or spoof service identity in the monitor, exactly the class the sanitize control was built to stop. The same omission is reachable from the real macOS collector only if a self-signed signing identifier can carry control characters (see uncovered entry); the fixture path needs no such platform fact.",
+    "claimed_root_cause": "Snapshot::is_clean and Snapshot::sanitize omit the blocked[].service and ProcessRecord.identity string fields from the check/fix lists, and two engine paths (engine/mod.rs:499 fallback display_name, grouping.rs:23 empty-name fallback) copy the unvalidated ServiceId value into rendered display names, so attacker-controlled fixture fields reach the terminal without cleaning.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "src/cli.rs",
+      "line": 239,
+      "scope": "observe()/status() build FixtureCollector::load(cli.fixture); the TUI does the same at src/tui/mod.rs:919",
+      "description": "User runs farfield --fixture <file> on an untrusted fixture (bug report, demo, shared file); every JSONL line becomes a Snapshot via serde with no field validation."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/collector/mod.rs",
+      "line": 93,
+      "scope": "FixtureCollector::load",
+      "description": "serde_json::from_str::<Snapshot> accepts blocked[].service as any string because ServiceId is #[serde(transparent)] (src/model.rs:32); control characters survive deserialization."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/app.rs",
+      "line": 269,
+      "scope": "App::ingest \u2014 the designated terminal-injection control",
+      "description": "is_clean() (src/snapshot.rs:167-181) returns true for a fixture whose only hostile fields are blocked[].service / identity (they are not in the checked list), so sanitize() is skipped; sanitize() itself (src/snapshot.rs:186-220) would also leave them unchanged \u2014 contrast service_hint, which it validates via ServiceId::parse at :213."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/engine/mod.rs",
+      "line": 499,
+      "scope": "evaluate() service construction",
+      "description": "blocked ids are added to present (:472) and, with no process group, get display_name = id.value().to_string() \u2014 the raw, uncleaned ServiceId value; grouping::group's clean_name (src/engine/grouping.rs:21) is bypassed. identity strings flow to svc.identity at :512, and service_names at :568 feed AI runtime display names."
+     },
+     {
+      "kind": "sink",
+      "file": "src/tui/view.rs",
+      "line": 573,
+      "scope": "service list / detail rendering via put -> ratatui Buffer::set_stringn -> crossterm",
+      "description": "display_name is rendered at :573, :652, :863, :865, :933; the raw ServiceId at :736 (s.id.as_str()); identity.describe() at :739 (interpolates ident/team, src/model.rs:133). C0/C1 and bidi bytes pass through to the terminal \u2014 the exact threat format::clean_name documents (src/format.rs:148-156) and the snapshot test at src/snapshot.rs:229 demonstrates with an OSC-52 payload."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "src/snapshot.rs",
+      "line": 167,
+      "description": "is_clean() field list: processes (name, exe, bundle, bundle_name, bundle_id, launchd_label, unit, fingerprint, sandbox_app, ai.models, ai.model_files, service_hint), sockets.state_text, hostnames, warnings \u2014 blocked and identity are absent."
+     },
+     {
+      "file": "src/snapshot.rs",
+      "line": 213,
+      "description": "sanitize() drops service_hint when ServiceId::parse fails, proving the intended control validates ServiceId strings \u2014 yet blocked[].service never passes through any parse/clean."
+     },
+     {
+      "file": "src/model.rs",
+      "line": 32,
+      "description": "#[serde(transparent)] pub struct ServiceId(pub String): fixture JSON deserializes arbitrary strings (including control characters) as service ids; the strict parse() at :61 is only invoked for service_hint and helper-protocol validation."
+     },
+     {
+      "file": "src/engine/mod.rs",
+      "line": 499,
+      "description": "Process-less (blocked-only) services get display_name = id.value().to_string() with no clean_name \u2014 the fallback is the only path that skips grouping::group's cleaning."
+     },
+     {
+      "file": "src/engine/grouping.rs",
+      "line": 23,
+      "description": "group() cleans display_name, then if empty falls back to raw id.value(); combined with signed_id (:116, identity.ident -> ServiceId value) a fixture process with name=\"\" and hostile ident yields a raw display name."
+     },
+     {
+      "file": "src/tui/view.rs",
+      "line": 739,
+      "description": "Detail view renders s.identity.describe() (raw ident/team) and :736 renders s.id.as_str() (raw ServiceId) via put, which does no sanitization."
+     },
+     {
+      "file": "src/tui/mod.rs",
+      "line": 919,
+      "description": "TUI fixture mode: FixtureCollector::load(f)?.live(now) \u2014 the file-supplied snapshots feed the live TUI render loop (tui.ingest -> app.ingest -> engine -> view)."
+     }
+    ],
+    "blockers": [
+     "Confirming the rendered effect requires executing farfield against a crafted fixture and capturing terminal output (pty); this audit is source-only and the promotion allowlist for this run is empty, so no bounded local check may be executed here.",
+     "No other source-visible validation layer rejects control characters in blocked[].service or identity strings (serde is transparent; is_clean/sanitize omit them; ServiceId::parse is applied only to service_hint), so the sole unresolved fact is the terminal-render observation."
+    ],
+    "validation_plan": {
+     "local": "Parent-side sandbox (pty capture, offline, ulimit, read-only source): write fixture.jsonl containing one frame {\"at\":1,\"process_count\":0,\"sockets\":[],\"processes\":[],\"blocked\":[{\"service\":\"mac:\\u001b[31mPWNED\",\"pid\":null,\"remote\":null,\"count\":1}],\"warnings\":[]} and run `farfield --fixture fixture.jsonl` in TUI mode; capture the tty stream and check whether the raw ESC/CSI bytes of the service row reach the terminal (expected: yes, because is_clean() returns true and sanitize is skipped). Second variant: a frame with processes:[{\"pid\":4242,\"name\":\"\",\"identity\":{\"status\":\"signed\",\"team\":\"T\",\"ident\":\"\\u001b[2Jevil\",\"platform\":false}, ...}] to observe raw id.value()/identity.describe() rendering through the grouping fallback. Minimal expected result: hostile bytes present in captured output at the service row / identity line."
+    }
+   }
+  },
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "src/collector/nettop.rs:parse_sample-structural-trust-of-names",
+    "title": "nettop CSV structure is steerable by attacker-chosen process names (flow-row impersonation and mid-sample header injection)",
+    "description": "nettop CSV embeds each process's name in the first comma field with no quoting, and parse_sample (src/collector/nettop.rs:63-137) decides row kind purely from that field's shape. Two steerable variants: (1) flow-row impersonation \u2014 a process whose executable name begins with a flow kind prefix plus space and endpoints (e.g. 'tcp6 2001:db8::1.53<->2001:db8::2.443') makes its own nettop process line parse as a flow row, attributed to `current`, the pid of the process listed immediately before it (parse_sample:71-129); the v6 '.' endpoint separator absorbs nettop's appended '.pid' suffix, so attacker-chosen local/remote (remote port = the attacker's pid) and the attacker's byte counters land on an unrelated service's SocketRecord, which the engine counts as that service's far-field traffic (src/engine/mod.rs:449) \u2014 framing another service (verdict/level/rule effects) and hiding the attacker's own process (parse_process is never run for that line). (2) mid-sample header injection \u2014 a name starting with ',' or 'time,' and containing 'bytes_in'/'state' satisfies is_header (nettop.rs:42), resetting pid attribution and remapping the state/bytes columns for every following row. The repo itself proves names pass through structurally (names with spaces and dots are accepted, nettop.rs:155 and the shipped fixture test 'Google Chrome Helper' at :246-247), but whether /usr/bin/nettop emits names containing ',', ' ', '<', '>' verbatim and unescaped \u2014 and which name source nettop uses \u2014 is external system-binary behavior (the module doc states the format is undocumented), so reachability cannot be settled from source.",
+    "claimed_root_cause": "parse_sample trusts the CSV structure that attacker-chosen process names can dictate (row-kind discrimination by first-field shape, header detection by prefix/substring), and flow rows are attributed to the previously seen pid without any cross-check against the process table.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "src/collector/macos/mod.rs",
+      "line": 401,
+      "scope": "run_once()",
+      "description": "Captures /usr/bin/nettop -x -n -J state,bytes_in,bytes_out -L 1 stdout (16 MiB cap at :408, 3 s deadline) and feeds it to nettop::parse_sample; the CSV's process names are chosen by observed low-trust processes via their executable names."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/collector/nettop.rs",
+      "line": 143,
+      "scope": "flow_prefix + parse_sample row dispatch",
+      "description": "Any first comma field of the form '<kind> <endpoints>' with kind in {tcp4,tcp6,udp4,udp6,quic4,quic6} is treated as a flow row for `current` (the previously parsed process line's pid); a process named like a v6 endpoint pair parses as such a row with attacker-chosen endpoints and its own byte counters, and the attacker's process is never registered via parse_process (:155)."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/collector/nettop.rs",
+      "line": 42,
+      "scope": "is_header mid-sample",
+      "description": "A process name starting with ',' or 'time,' and containing 'bytes_in' or 'state' satisfies is_header, so parse_sample:71 treats the attacker's process line as a new header: current=None (following flow rows skipped) and columns() remaps state/bytes_in/bytes_out for all subsequent rows of the sample."
+     },
+     {
+      "kind": "sink",
+      "file": "src/collector/nettop.rs",
+      "line": 117,
+      "scope": "out.sockets.push(SocketRecord { ... }) -> engine flow accounting (src/engine/mod.rs:449)",
+      "description": "The fabricated/misattributed SocketRecord carries attacker-chosen remote and byte counts under another pid; the engine attributes its far-field bytes to that process's service, changing talker/verdict/rule outcomes, while the attacker's own traffic is concealed."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "src/collector/nettop.rs",
+      "line": 155,
+      "scope": "parse_process",
+      "description": "Doc comment: 'name.pid: the name may itself contain dots and spaces' \u2014 names pass through the CSV structurally; the parser's own fixture test (:246-247) accepts 'Google Chrome Helper' and 'com.apple.WebKit.Networking' as names, proving space-bearing names appear verbatim in nettop output."
+     },
+     {
+      "file": "src/collector/nettop.rs",
+      "line": 75,
+      "scope": "parse_sample flow branch",
+      "description": "A flow row requires only that `current` is Some; there is no validation that the row's endpoints or the attribution agree with any process-table fact, so shape alone decides attribution."
+     },
+     {
+      "file": "src/collector/nettop.rs",
+      "line": 1,
+      "scope": "module doc",
+      "description": "'nettop's output format is undocumented' \u2014 the repo does not pin down how nettop handles names containing ',', ' ', '<' or '>', which is the decisive reachability fact."
+     },
+     {
+      "file": "src/collector/nettop.rs",
+      "line": 283,
+      "scope": "proptest never_panics_on_structured_garbage",
+      "description": "Existing fuzzing proves panic-safety on structured garbage but does not test the attribution invariant (a flow row must belong to its own process), so the misattribution shape is unguarded."
+     }
+    ],
+    "blockers": [
+     "The decisive fact is /usr/bin/nettop's output behavior for executable names containing ',', ' ', '<', '>' \u2014 whether it emits them verbatim and unquoted into the CSV, and whether its displayed name is the attacker-controlled executable name (proc_name) rather than a bundle display name. nettop is an external system binary with an undocumented format; the repository ships only benign captured output (tests/fixtures/nettop.csv), so reachability cannot be settled from source and this audit is source-only.",
+     "The misattribution effect (a SocketRecord landing under the wrong pid) is fully source-visible, but observing it requires running nettop against a specially named process and feeding the captured output through parse_sample \u2014 execution reserved to the trusted parent side."
+    ],
+    "validation_plan": {
+     "local": "Parent-side sandbox (offline, ulimit, read-only source, writes only in scratch): create executables named 'tcp6 2001:db8::1.53<->2001:db8::2.443' and ',state,bytes_in,bytes_out,x' (copies of a small program that opens one UDP/TCP socket), run them, capture `/usr/bin/nettop -x -n -J state,bytes_in,bytes_out -L 1`, and feed that capture into a minimal harness calling collector::nettop::parse_sample. Observe whether a flow row is attributed to the pid of the process listed immediately before the specially named one (SocketRecord.pid mismatch / skipped count), or whether a mid-sample header is emitted. Minimal expected result: one SocketRecord under the wrong pid, or skipped >= 1 with the attacker's own flows absent."
+    }
+   }
+  }
+ ],
+ "hardening": [
+  "src/collector/mod.rs FixtureCollector: load() has no line-count, line-length or file-size cap (a multi-GB fixture is fully buffered as frames), and the rebase arithmetic underflows on out-of-order fixture timestamps \u2014 `frames.last().at - frames[0].at` (:120) and `s.at - base` (:128-130) panic in debug and wrap to garbage Millis in release. Use checked/saturating arithmetic and bound fixture size; impact is same-principal (the person running the fixture), so not a finding.",
+  "src/collector/linux.rs PackageCache.map (:886-898): one HashMap entry per distinct executable path that ever held a socket, inserted lazily and never pruned across farfieldd's lifetime \u2014 slow unbounded growth in a root daemon (each entry costs the attacker an exec plus network use). Bound it (LRU or per-rescan clear).",
+  "src/collector/nettop.rs SampleSplitter (:188-211): dead code \u2014 no production caller (run_once parses whole one-shot samples directly), so its 16 MiB streaming guard is never exercised on the live path. Remove it or wire it into the stream path.",
+  "src/collector/linux_parse.rs parse_inotify (:299): `off + 16 + len as usize` can overflow usize on a 32-bit target with a hostile huge lenfield before the `end > buf.len()` break; no 32-bit target is shipped and the sender is the kernel, so it is not exploitable here, but checked_add would make the module's 'never panics' invariant explicit.",
+  "src/snapshot.rs: consider routing blocked[].service through ServiceId::parse the way service_hint already is (:213) \u2014 a parse-and-drop at the control would close the fixture-path omission at its source instead of relying on downstream renderers."
+ ],
+ "uncovered": [
+  {
+   "surface": "src/collector/macos/libproc.rs (cs_identity via csops CS_OPS_IDENTITY, cs_blob :338-352)",
+   "boundary": "ProcessRecord.identity strings -> engine svc.identity (src/engine/mod.rs:512) -> CodeIdentity.describe() / signed_id ServiceId value -> TUI rendering (src/tui/view.rs:736,739)",
+   "subsystem": "src/collector",
+   "attack_class": "ATTACK-CLASSES.md#Injection",
+   "starting_paths": [
+    "src/collector/macos/libproc.rs",
+    "src/collector/macos/macos/mod.rs",
+    "src/collector/macos/mod.rs",
+    "src/engine/grouping.rs",
+    "src/tui/view.rs"
+   ],
+   "reason": "The same is_clean/sanitize omission (fingerprint src/snapshot.rs:is_clean-sanitize-omits-blocked-and-identity) is reachable from the real macOS collector, not just fixtures: cs_team is filtered to ASCII-alphanumeric (libproc.rs:358) but cs_identity passes the kernel's signing identifier through unfiltered (bounded to 255 bytes, no character filtering), and signed_id (grouping.rs:116) places it into the ServiceId value rendered raw at view.rs:736. If an attacker can carry control/bidi characters in a self-signed (ad-hoc `codesign --identifier`) signing identifier, their own process could inject terminal escapes or spoof service identity in the victim user's TUI. Whether codesign identifiers may contain control characters, and what csops returns for them, is a platform fact outside the repository, and the macOS libproc/codesign collector is not covered by any assigned coverage unit \u2014 it needs its own deterministic coverage unit and a codesign-semantics check."
+  }
+ ]
+}

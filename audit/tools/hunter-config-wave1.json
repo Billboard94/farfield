@@ -1,0 +1,149 @@
+[
+  {
+    "agent_id": "hunter-daemon",
+    "labels": [
+      "daemon-auth",
+      "daemon-rule-authority"
+    ],
+    "peers": [
+      "helper-protocol-validation",
+      "helper-protocol-bounds",
+      "enforce-dest-table",
+      "enforce-sockdiag-cap",
+      "shield-bridge-auth",
+      "shield-xpc-forwarding",
+      "shield-filter-verdicts",
+      "shield-app-liveness",
+      "collector-nettop-parser",
+      "collector-linux-parsers",
+      "collector-fixture",
+      "cli-demo-isolation"
+    ]
+  },
+  {
+    "agent_id": "hunter-helper",
+    "labels": [
+      "helper-protocol-validation",
+      "helper-protocol-bounds"
+    ],
+    "peers": [
+      "daemon-auth",
+      "daemon-rule-authority",
+      "enforce-dest-table",
+      "enforce-sockdiag-cap",
+      "shield-bridge-auth",
+      "shield-xpc-forwarding",
+      "shield-filter-verdicts",
+      "shield-app-liveness",
+      "collector-nettop-parser",
+      "collector-linux-parsers",
+      "collector-fixture",
+      "cli-demo-isolation"
+    ]
+  },
+  {
+    "agent_id": "hunter-enforce",
+    "labels": [
+      "enforce-dest-table",
+      "enforce-sockdiag-cap"
+    ],
+    "peers": [
+      "daemon-auth",
+      "daemon-rule-authority",
+      "helper-protocol-validation",
+      "helper-protocol-bounds",
+      "shield-bridge-auth",
+      "shield-xpc-forwarding",
+      "shield-filter-verdicts",
+      "shield-app-liveness",
+      "collector-nettop-parser",
+      "collector-linux-parsers",
+      "collector-fixture",
+      "cli-demo-isolation"
+    ]
+  },
+  {
+    "agent_id": "hunter-shield-auth",
+    "labels": [
+      "shield-bridge-auth",
+      "shield-xpc-forwarding"
+    ],
+    "peers": [
+      "daemon-auth",
+      "daemon-rule-authority",
+      "helper-protocol-validation",
+      "helper-protocol-bounds",
+      "enforce-dest-table",
+      "enforce-sockdiag-cap",
+      "shield-filter-verdicts",
+      "shield-app-liveness",
+      "collector-nettop-parser",
+      "collector-linux-parsers",
+      "collector-fixture",
+      "cli-demo-isolation"
+    ]
+  },
+  {
+    "agent_id": "hunter-shield-enforce",
+    "labels": [
+      "shield-filter-verdicts",
+      "shield-app-liveness"
+    ],
+    "peers": [
+      "daemon-auth",
+      "daemon-rule-authority",
+      "helper-protocol-validation",
+      "helper-protocol-bounds",
+      "enforce-dest-table",
+      "enforce-sockdiag-cap",
+      "shield-bridge-auth",
+      "shield-xpc-forwarding",
+      "collector-nettop-parser",
+      "collector-linux-parsers",
+      "collector-fixture",
+      "cli-demo-isolation"
+    ]
+  },
+  {
+    "agent_id": "hunter-collectors",
+    "labels": [
+      "collector-nettop-parser",
+      "collector-linux-parsers",
+      "collector-fixture"
+    ],
+    "peers": [
+      "daemon-auth",
+      "daemon-rule-authority",
+      "helper-protocol-validation",
+      "helper-protocol-bounds",
+      "enforce-dest-table",
+      "enforce-sockdiag-cap",
+      "shield-bridge-auth",
+      "shield-xpc-forwarding",
+      "shield-filter-verdicts",
+      "shield-app-liveness",
+      "cli-demo-isolation"
+    ]
+  },
+  {
+    "agent_id": "hunter-cli-demo",
+    "labels": [
+      "cli-demo-isolation"
+    ],
+    "peers": [
+      "daemon-auth",
+      "daemon-rule-authority",
+      "helper-protocol-validation",
+      "helper-protocol-bounds",
+      "enforce-dest-table",
+      "enforce-sockdiag-cap",
+      "shield-bridge-auth",
+      "shield-xpc-forwarding",
+      "shield-filter-verdicts",
+      "shield-app-liveness",
+      "collector-nettop-parser",
+      "collector-linux-parsers",
+      "collector-fixture"
+    ]
+  }
+]

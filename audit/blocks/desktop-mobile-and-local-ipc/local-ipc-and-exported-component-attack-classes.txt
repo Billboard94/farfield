@@ -1,0 +1,1 @@
+## Local IPC and exported-component attack classes (subagent_type: `general`)

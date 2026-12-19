@@ -63,10 +63,10 @@ impl Loaded {
     pub fn hourly(&self, id: &ServiceId, from: Millis, to: Millis) -> Vec<u64> {
         let first = from - from % HOUR_MS;
         let n = (to.saturating_sub(first) / HOUR_MS + 1) as usize;
-        let mut v = vec![0; n.min(24 * RETENTION_DAYS as usize)];
+        let mut v = vec![0u64; n.min(24 * RETENTION_DAYS as usize)];
         for h in self.hours.iter().filter(|h| &h.service == id && h.hour >= first) {
             if let Some(slot) = v.get_mut(((h.hour - first) / HOUR_MS) as usize) {
-                *slot += h.up + h.down;
+                *slot = (*slot).saturating_add(h.up).saturating_add(h.down);
             }
         }
         v
@@ -86,9 +86,9 @@ impl Loaded {
             });
             e.hour = e.hour.min(h.hour);
             e.name.clone_from(&h.name);
-            e.up += h.up;
-            e.down += h.down;
-            e.attempts += h.attempts;
+            e.up = e.up.saturating_add(h.up);
+            e.down = e.down.saturating_add(h.down);
+            e.attempts = e.attempts.saturating_add(h.attempts);
         }
         let mut v: Vec<HourTotals> = m.into_values().collect();
         v.sort_by_key(|t| std::cmp::Reverse(t.up + t.down));

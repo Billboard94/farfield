@@ -149,15 +149,16 @@ impl AsnTable {
     }
 
     pub fn discover(home: &Path) -> (Self, Option<String>) {
+        let mut last_err: Option<String> = None;
         for c in Self::candidates(home) {
             if c.is_file() {
-                return match Self::load(&c) {
-                    Ok(t) => (t, None),
-                    Err(e) => (Self::default(), Some(format!("ASN table unusable: {e:#}"))),
-                };
+                match Self::load(&c) {
+                    Ok(t) => return (t, None),
+                    Err(e) => last_err = Some(format!("ASN table unusable: {e:#}")),
+                }
             }
         }
-        (Self::default(), None)
+        (Self::default(), last_err)
     }
 
     pub fn lookup(&self, ip: IpAddr) -> Option<&str> {

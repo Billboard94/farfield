@@ -36,7 +36,13 @@ for c in "$app" "$filter" "$bridge"; do
   grep -qx "TeamIdentifier=$team" <<<"$info" || { echo "$c: not signed by team $team"; exit 1; }
   grep -q "flags=.*runtime" <<<"$info" || { echo "$c: no hardened runtime"; exit 1; }
   grep -q "^Timestamp=" <<<"$info" || { echo "$c: no secure timestamp"; exit 1; }
-  ! codesign -d --entitlements - --xml "$c" 2>/dev/null | grep -q get-task-allow || { echo "$c: has get-task-allow"; exit 1; }
+  # L-P7: capture the entitlement dump first so a codesign failure aborts
+  # (set -e) instead of grepping empty input and passing vacuously.
+  ent=$(codesign -d --entitlements - --xml "$c")
+  if grep -q get-task-allow <<<"$ent"; then
+    echo "$c: has get-task-allow"
+    exit 1
+  fi
 done
 codesign -d --entitlements - --xml "$filter" 2>/dev/null | grep -q content-filter-provider-systemextension \
   || { echo "the filter lacks the content filter entitlement"; exit 1; }

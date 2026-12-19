@@ -1,0 +1,379 @@
+{
+ "units": [
+  {
+   "coverage_id": "contrib%2Fsystemd%23farfieldd%20service%20and%20eBPF%20drop-in::contrib%2Fsystemd%2Ffarfieldd.service%23capability%20and%20sandbox%20sets::contrib%2Fsystemd::ATTACK-CLASSES.md%23Access%20control::deploy",
+   "disposition": "candidate",
+   "reviewed_paths": [
+    "contrib/systemd/farfieldd.service",
+    "contrib/systemd/farfieldd-ebpf.conf",
+    "contrib/systemd/farfield.sysusers",
+    "docs/farfieldd.md",
+    "src/bin/farfieldd.rs",
+    "src/daemon.rs",
+    "src/collector/linux.rs",
+    "src/collector/ebpf.rs",
+    "src/doctor.rs",
+    "scripts/farfieldd-integration.sh"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "contrib/systemd/farfieldd.service",
+      "docs/farfieldd.md",
+      "src/bin/farfieldd.rs"
+     ],
+     "invariant": "The base unit's capability bounding set matches the documented need for cross-user attribution, and any deviation is surfaced",
+     "method": "source",
+     "result": "Base unit grants CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH (farfieldd.service:23), matching the unit comment (:20) and docs/farfieldd.md:196-197 ('reading other users' fd tables and /proc/<pid>/exe'). The daemon never verifies effective capabilities (no capget/CapEff anywhere in src; farfieldd.rs:26-28 only warns when not root), so a shrunk bounding set would not fail loudly.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "contrib/systemd/farfieldd-ebpf.conf",
+      "contrib/systemd/farfieldd.service",
+      "src/collector/linux.rs",
+      "src/doctor.rs",
+      "scripts/farfieldd-integration.sh"
+     ],
+     "invariant": "The opt-in eBPF drop-in extends, not replaces, the base capability bounding set",
+     "method": "source",
+     "result": "farfieldd-ebpf.conf:14 assigns CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN; under systemd drop-in semantics a scalar assignment replaces the base value, dropping CAP_SYS_PTRACE/CAP_DAC_READ_SEARCH that cross-user /proc attribution needs. scan_fds silently skips /proc/<pid>/fd read failures (linux.rs:270) and all_users is computed from geteuid()==0 alone (linux.rs:696-698), so doctor keeps asserting full attribution (doctor.rs:207). Returned as a needs_validation candidate: the decisive facts (systemd replacement semantics, kernel cap gating, runtime degradation) are platform behavior not settleable from this source-only macOS host.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "contrib/systemd/farfieldd.service",
+      "src/daemon.rs",
+      "scripts/farfieldd-integration.sh"
+     ],
+     "invariant": "UMask=0077 does not lock out the farfield group from the daemon socket",
+     "method": "source",
+     "result": "bind() explicitly sets the socket to 0660 and fixes the group when needed (daemon.rs:433-449, comment acknowledges UMask=0077); the CI integration script asserts mode '660 root farfield' (farfieldd-integration.sh:40-41). Control holds; UMask/RuntimeDirectoryMode interaction is settled by source.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "contrib/systemd/farfieldd.service",
+      "src/daemon.rs",
+      "src/bin/farfieldd.rs"
+     ],
+     "invariant": "RestrictAddressFamilies/IPAddressDeny enforce P1 (farfieldd opens no network connections)",
+     "method": "source",
+     "result": "Unit sets RestrictAddressFamilies=AF_UNIX AF_NETLINK and IPAddressDeny=any (farfieldd.service:35-36); the daemon binds only the AF_UNIX socket (daemon.rs:435) and uses AF_NETLINK sock_diag; no AF_INET use in the daemon path. Consistent with P1.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "contrib/systemd/farfield.sysusers",
+      "contrib/debian/postinst",
+      "contrib/rpm/post_install.sh"
+     ],
+     "invariant": "The farfield group the socket gate relies on is created at install",
+     "method": "source",
+     "result": "farfield.sysusers creates 'g farfield -'; postinst:6 and post_install.sh:1 fall back to groupadd --system when systemd-sysusers is unavailable. Group creation does not depend on any lower-trust input.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [
+    "farfieldd-ebpf-dropin-capability-bounding-set-replacement"
+   ],
+   "unresolved": []
+  },
+  {
+   "coverage_id": ".github%2Fworkflows%23ci%2C%20release%2C%20seal%20triggers%20and%20permissions::.github%2Fworkflows%23trigger%2C%20checkout%20ref%2C%20secrets%2C%20environment%20gates::.github%2Fworkflows::SUPPLY-CHAIN-AND-RELEASE.md%23Untrusted%20code%20in%20a%20privileged%20workflow",
+   "disposition": "covered",
+   "reviewed_paths": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+    ".github/workflows/seal.yml",
+    "scripts/farfieldd-integration.sh",
+    "scripts/release-macos.sh",
+    "contrib/homebrew/farfield.rb"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      ".github/workflows/ci.yml",
+      ".github/workflows/release.yml",
+      ".github/workflows/seal.yml"
+     ],
+     "invariant": "Untrusted (fork/PR/issue) code never runs in a workflow holding write permissions, secrets, or deployment authority",
+     "method": "source",
+     "result": "ci.yml (push + pull_request) has top-level permissions contents:read and no secrets.*/vars.* references (grep across .github found only github.token in release.yml:111 and seal.yml:37); fork PR code therefore runs on ephemeral runners with a read-only token and no secrets. release.yml triggers only on v* tag pushes (write-access principals); seal.yml only on workflow_dispatch with a hard GITHUB_REF=refs/heads/main check (seal.yml:44). No pull_request_target, workflow_run, or reusable-workflow uses exist. No untrusted-code-in-privileged-workflow boundary is crossed from source.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      ".github/workflows/release.yml",
+      ".github/workflows/seal.yml"
+     ],
+     "invariant": "Attacker-influenced strings (tag names, dispatch inputs) do not enter shell commands or action inputs unvalidated",
+     "method": "source",
+     "result": "Tag names are regex-validated before use: release.yml:30 validates GITHUB_REF_NAME and gates the linux/draft jobs via needs:asn; seal.yml:45 validates TAG and :44 pins the dispatch ref. seal.yml:49 interpolates inputs.tag into checkout ref only after validation. All shell uses are quoted (\"$GITHUB_REF_NAME\", \"$TAG\", \"$f\"); no ${{ }} expression appears inside any run: block. No command/expression confusion path.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      ".github/workflows/release.yml",
+      ".github/workflows/seal.yml"
+     ],
+     "invariant": "Released artifacts are bound to a trusted producer and the signing identity is pinned",
+     "method": "source",
+     "result": "seal.yml verifies build provenance for every Linux asset with --signer-workflow <repo>/.github/workflows/release.yml and --source-ref refs/tags/$TAG (seal.yml:70-77), requires the exact expected asset set (seal.yml:62-64), validates Developer ID team 2363CD2MP7 + hardened runtime + notarisation (+ stapler for Shield) on macOS artifacts (seal.yml:78-104), signs SHA256SUMS keyless via Sigstore, and the published notes pin the cosign certificate identity to seal.yml@refs/heads/main with the OIDC issuer (seal.yml:125-127). The human draft-review gate before publishing is documented (release.yml:10). Reviewer enforcement on the 'release' environment is a repository setting (deployment fact) and is not load-bearing for any source-visible check.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      ".github/workflows/release.yml",
+      ".github/workflows/ci.yml"
+     ],
+     "invariant": "Cross-job artifact and cache channels do not mix trust between untrusted and protected runs",
+     "method": "source",
+     "result": "The asn artifact is produced and consumed within one release.yml run (release.yml:38-41, 61-64); download-artifact without run-id is scoped to the current run. ci.yml's rust-cache is keyed per repo/job/lockfile; poisoning would require cargo's own checksum/fingerprint validation to be bypassed, and no released artifact is consumed from cache. No persisted channel crossing between untrusted and protected events is visible in source.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "deny.toml%20%2B%20Cargo.lock%23dependency%20policy::deny.toml%23ban%20coverage%20incl%20fuzz%20workspace::root::SUPPLY-CHAIN-AND-RELEASE.md%23Dependency%20source%20and%20namespace%20confusion",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "deny.toml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "fuzz/Cargo.toml",
+    "fuzz/Cargo.lock",
+    "xtask/Cargo.toml"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "Cargo.lock",
+      "fuzz/Cargo.lock",
+      "Cargo.toml",
+      "xtask/Cargo.toml",
+      "fuzz/Cargo.toml"
+     ],
+     "invariant": "Every dependency resolves from crates.io with a pinned checksum; no git/path/mirror source or namespace confusion",
+     "method": "source",
+     "result": "Both lockfiles (root: 154 packages, fuzz: 129) contain only registry+https://github.com/rust-lang/crates.io-index sources with checksums (grep for non-registry 'source =' returned nothing); the only path dependencies are workspace-internal (farfield, xtask). All direct dependency names are canonical (clap, ratatui, serde, libc, sha2, tempfile, toml, core-foundation, plist, proptest, libfuzzer-sys, arbitrary); unusual transitive names (zmij via serde_json 1.0.157, bytes/borsh via the proptest dev chain, core_detect via core-foundation-sys) trace to legitimate crates.io parents. deny.toml sets unknown-registry and unknown-git to deny and wildcards to deny; no wildcard version requirements exist. Release builds use --locked (release.yml:66, release-macos.sh:41).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "deny.toml",
+      "Cargo.lock",
+      "fuzz/Cargo.lock"
+     ],
+     "invariant": "No banned crate (HTTP/TLS/DNS/pcap/telemetry/self-update) enters the tree directly or transitively",
+     "method": "source",
+     "result": "Full package lists of both lockfiles were cross-checked against deny.toml's ban list: no banned name is present (reqwest/hyper/ureq/rustls/openssl/trust-dns/hickory/pcap/pnet/sentry/opentelemetry/self_update/update-informer absent). The single advisory ignore (paste, RUSTSEC-2024-0436) is documented as compile-time-only via ratatui; yanked=deny. Network-capable-adjacent crates present (mio via crossterm, getrandom, bytes) do not create connections.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "deny.toml",
+      "fuzz/Cargo.toml",
+      ".github/workflows/ci.yml"
+     ],
+     "invariant": "The ban/advisory/source policy covers every build workspace, including the fuzz workspace",
+     "method": "source",
+     "result": "fuzz/ is a separate workspace (fuzz/Cargo.toml:16-18) with its own lockfile; the CI deny job (ci.yml:103-110) runs EmbarkStudios/cargo-deny-action at the repository root, which analyzes the root workspace (members '.', 'xtask') only \u2014 fuzz/Cargo.lock is not checked by any job. The current fuzz tree contains no banned crates, so no present violation; the coverage gap is recorded as hardening (a future fuzz dependency would bypass the P1/P2 bans, advisories, and source checks).",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "Cargo.toml",
+      "contrib/homebrew/farfield.rb"
+     ],
+     "invariant": "Package build context includes only intended release inputs (no secrets, repo metadata, or fixtures ship)",
+     "method": "source",
+     "result": "Deb and RPM asset lists are explicit (Cargo.toml:72-81, 89-97): the two binaries, asn.bin, the systemd unit/sysusers/drop-in docs, README and farfieldd.md \u2014 no globs, no .git, no credentials (repo root contains no secret files). The Homebrew formula installs only bin/farfield, asn.bin and README (farfield.rb:14-18). Maintainer scripts are the declared contrib/debian/ set.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  },
+  {
+   "coverage_id": "contrib%2Fdebian%20%2B%20contrib%2Frpm%23maintainer%20scripts::contrib%2Fdebian%2Fpostrm%20%2B%20contrib%2Frpm%2Fpre_uninstall.sh%23purge%20cleanup::contrib::ATTACK-CLASSES.md%23Resource%20and%20file%20handling::deploy",
+   "disposition": "covered",
+   "reviewed_paths": [
+    "contrib/debian/postinst",
+    "contrib/debian/postrm",
+    "contrib/debian/prerm",
+    "contrib/rpm/post_install.sh",
+    "contrib/rpm/pre_uninstall.sh",
+    "Cargo.toml"
+   ],
+   "checks": [
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "contrib/debian/postrm",
+      "contrib/debian/prerm",
+      "contrib/rpm/pre_uninstall.sh"
+     ],
+     "invariant": "Purge/remove cleanup performs no file, symlink, or path operations a lower-trust actor could steer",
+     "method": "source",
+     "result": "postrm runs only 'systemctl daemon-reload' (postrm:3); prerm runs only 'systemctl disable --now farfieldd.service' on remove/purge (prerm:3-4); rpm pre_uninstall runs the same only on erase ($1=0, pre_uninstall.sh:2-3). There is no rm/unlink/mv/symlink handling anywhere in the maintainer scripts, so there is no traversal, zip-slip, or symlink-race surface in purge cleanup. /var/lib/farfield (rules.json) and the group survive purge \u2014 standard data retention; no privileged cleanup exists to attack.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "contrib/debian/postinst",
+      "contrib/rpm/post_install.sh",
+      "Cargo.toml"
+     ],
+     "invariant": "Root maintainer scripts act only on package-owned inputs and do not start the privileged helper without explicit admin action",
+     "method": "source",
+     "result": "Scripts invoke only systemd-sysusers, getent, groupadd, systemctl daemon-reload/try-restart with fixed arguments \u2014 no attacker-influenced values. The farfield group is created before first use (postinst:6, post_install.sh:1). farfieldd is installed but never enabled by the scripts (postinst:2-3 comment; no enable call in any script), so the root daemon does not start until an admin runs systemctl enable \u2014 least privilege by default. The 'systemd-sysusers farfield.conf' invocation is a dead relative path (cwd is / during maintainer scripts) that falls through to groupadd; recorded as hardening, no security effect.",
+     "artifact": null
+    },
+    {
+     "agent_id": "hunter-supply-infra",
+     "reviewed_paths": [
+      "contrib/debian/prerm",
+      "contrib/debian/postinst",
+      "contrib/rpm/pre_uninstall.sh",
+      "contrib/rpm/post_install.sh"
+     ],
+     "invariant": "Upgrade keeps the running helper consistent with the new unit/binary and never disables it mid-transaction",
+     "method": "source",
+     "result": "prerm disables only on remove/purge (not upgrade/failed-upgrade); rpm disables only on erase ($1=0). postinst/post_install do daemon-reload then try-restart so an already-running farfieldd picks up the new binary/unit (postinst:7-9). bind() replaces a stale socket and errors on a live one (daemon.rs:420-429), so a restart cannot double-bind. No path in the scripts leaves the helper stopped-and-enabled or started-with-stale-unit in a way a lower-trust actor can exploit.",
+     "artifact": null
+    }
+   ],
+   "candidate_fingerprints": [],
+   "unresolved": []
+  }
+ ],
+ "candidates": [
+  {
+   "proposed_verdict": "needs_validation",
+   "record": {
+    "verdict": "needs_validation",
+    "fingerprint": "farfieldd-ebpf-dropin-capability-bounding-set-replacement",
+    "title": "Opt-in eBPF drop-in replaces farfieldd's capability bounding set, silently dropping the caps cross-user attribution needs",
+    "description": "The documented opt-in eBPF drop-in (contrib/systemd/farfieldd-ebpf.conf) assigns CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN (line 14). Under systemd's drop-in semantics a scalar assignment in a drop-in replaces the base unit's value, so installing the drop-in exactly as documented (farfieldd-ebpf.conf:8-10, into /etc/systemd/system/farfieldd.service.d/ebpf.conf) leaves farfieldd with only CAP_BPF and CAP_NET_ADMIN \u2014 dropping CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH, which the base unit (contrib/systemd/farfieldd.service:20-23) and docs/farfieldd.md:196-197 state are what the daemon needs to read other users' /proc/<pid>/fd, fdinfo and /proc/<pid>/exe \u2014 the core of the 'attributes every user's sockets' guarantee (src/daemon.rs:3-4). With those caps gone, scan_fds silently skips /proc/<pid>/fd read failures (src/collector/linux.rs:270, 'else { continue }'), so non-root users' long-lived sockets lose pid/exe attribution and are served ownerless, while the all_users capability flag is computed from geteuid()==0 alone (src/collector/linux.rs:696-698) and doctor keeps printing 'can see \u2713 every user's sockets' (src/doctor.rs:207). Nothing in src verifies effective capabilities (no capget/CapEff), so the degradation fails open and invisible \u2014 precisely in the mode that enables silencing. eBPF-tracked flows still carry owner info in-kernel (FlowRecord tgid/uid/comm, src/collector/ebpf.rs:696-713), so the degradation is partial; the repo's own CI integration script exercises this exact configuration (scripts/farfieldd-integration.sh:130-137) but asserts only the euid-derived flag (line 172) and pid attribution for eBPF-record-backed flows, so it can neither refute nor confirm the degradation from source. The decisive facts \u2014 systemd replacement semantics, kernel capability gating of /proc reads, and the runtime effect \u2014 are platform behavior this source-only macOS host cannot settle.",
+    "claimed_root_cause": "The drop-in's CapabilityBoundingSet assignment replaces rather than extends the base unit's bounding set (systemd scalar drop-in semantics), silently removing CAP_SYS_PTRACE/CAP_DAC_READ_SEARCH that cross-user /proc attribution requires; the collector skips fd-scan failures silently and the all_users capability flag is euid-only, so the loss is never surfaced to the user or the capability surface.",
+    "trace": [
+     {
+      "kind": "entrypoint",
+      "file": "contrib/systemd/farfieldd-ebpf.conf",
+      "line": 14,
+      "scope": "eBPF drop-in, [Service] section",
+      "description": "CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN \u2014 a scalar assignment installed as documented (lines 8-10) into /etc/systemd/system/farfieldd.service.d/ebpf.conf; the drop-in's own comment (lines 3-4) says it 'gives farfieldd CAP_BPF and CAP_NET_ADMIN', i.e. additive intent."
+     },
+     {
+      "kind": "propagation",
+      "file": "contrib/systemd/farfieldd.service",
+      "line": 23,
+      "scope": "base unit, [Service] section",
+      "description": "The base CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH (with the comment at :20 that these are 'only what reading other users' /proc/<pid>/fd and fdinfo needs') is replaced by the drop-in value under systemd drop-in semantics; docs/farfieldd.md:196-197 states the same dependency for other users' fd tables and /proc/<pid>/exe."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/collector/linux.rs",
+      "line": 270,
+      "scope": "LinuxCollector::scan_fds",
+      "description": "'let Ok(rd) = std::fs::read_dir(&dir) else { continue };' \u2014 /proc/<pid>/fd read failures (EPERM/EACCES without CAP_SYS_PTRACE on another user's process) are silently skipped, so those sockets never map to a pid; /proc/<pid>/exe, maps and fdinfo reads fail the same way (linux.rs:305, 606-607) with silent fallbacks."
+     },
+     {
+      "kind": "propagation",
+      "file": "src/collector/linux.rs",
+      "line": 696,
+      "scope": "LinuxCollector::capabilities",
+      "description": "'let root = unsafe { libc::geteuid() } == 0;' and 'all_users: root' (line 698) \u2014 the all_users capability reflects only running as root, never whether cross-user /proc reads actually succeed; no capget/CapEff self-check exists anywhere in src."
+     },
+     {
+      "kind": "sink",
+      "file": "src/doctor.rs",
+      "line": 207,
+      "scope": "doctor output",
+      "description": "'can see {} every user's sockets' is printed from the all_users flag, so the privacy-monitoring claim keeps asserting full attribution while non-root users' untracked long-lived sockets are served ownerless \u2014 the invariant fails open and invisibly in the silencing-enabled mode."
+     }
+    ],
+    "evidence": [
+     {
+      "file": "contrib/systemd/farfieldd-ebpf.conf",
+      "line": 14,
+      "description": "CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN \u2014 the drop-in's only capability assignment."
+     },
+     {
+      "file": "contrib/systemd/farfieldd-ebpf.conf",
+      "line": 3,
+      "description": "Comment: 'It gives farfieldd CAP_BPF and CAP_NET_ADMIN (also needed for process events and for closing silenced connections)' \u2014 additive intent, not replacement."
+     },
+     {
+      "file": "contrib/systemd/farfieldd.service",
+      "line": 20,
+      "description": "Comment: 'root, with only what reading other users' /proc/<pid>/fd and fdinfo needs.' followed by CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH at :23."
+     },
+     {
+      "file": "docs/farfieldd.md",
+      "line": 196,
+      "description": "'The unit ... runs farfieldd as root with only CAP_SYS_PTRACE (reading other users' fd tables and /proc/<pid>/exe) and CAP_DAC_READ_SEARCH' \u2014 the documented requirement the drop-in's replacement removes."
+     },
+     {
+      "file": "src/collector/linux.rs",
+      "line": 270,
+      "description": "scan_fds: 'let Ok(rd) = std::fs::read_dir(&dir) else { continue };' \u2014 fd-scan failures produce no warning, no capability change, no error."
+     },
+     {
+      "file": "src/collector/linux.rs",
+      "line": 696,
+      "description": "capabilities(): all_users derived solely from geteuid()==0 (line 698); no effective-capability verification exists in src (grep for capget/CapEff found none)."
+     },
+     {
+      "file": "src/doctor.rs",
+      "line": 207,
+      "description": "doctor prints \"can see {} every user's sockets\" from all_users; doctor.rs:130 only adds a caveat when all_users is false, which it never is under the drop-in (daemon runs as root)."
+     },
+     {
+      "file": "scripts/farfieldd-integration.sh",
+      "line": 135,
+      "description": "CI installs the base unit plus the drop-in under systemd and asserts the all_users flag (:172) and pid attribution only for eBPF-record-backed flows (:168-182, :223-261); FlowRecord carries tgid/uid/comm in-kernel (src/collector/ebpf.rs:696-713), so CI passing would not prove /proc-based cross-user attribution still works."
+     }
+    ],
+    "blockers": [
+     "systemd's drop-in semantics for the scalar CapabilityBoundingSet assignment (the drop-in value replaces the base unit's value; capabilities have no append syntax) \u2014 platform behavior, not observable from this source-only macOS host.",
+     "the kernel's gating of /proc/<pid>/fd, /proc/<pid>/fdinfo and /proc/<pid>/exe for a root caller without CAP_SYS_PTRACE against a different-uid process \u2014 platform behavior; the repo's own unit comment and docs assert the dependency, but the runtime effect on the daemon is not observable here.",
+     "the actual runtime behavior of farfieldd under the installed drop-in (whether non-root users' untracked long-lived sockets are served ownerless while all_users still reports true, and whether scripts/farfieldd-integration.sh's pid assertions pass under the reduced caps) \u2014 requires a Linux host with kernel >= 5.7, cgroup v2 and systemd; this audit host is macOS arm64 and execution is prohibited."
+    ],
+    "validation_plan": {
+     "local": "On an isolated Linux host: install contrib/systemd/farfieldd.service and farfield.sysusers per docs/farfieldd.md, then the drop-in exactly as farfieldd-ebpf.conf:8-10 documents. Run 'systemctl show farfieldd -p CapabilityBoundingSet' (expect CAP_BPF CAP_NET_ADMIN only, i.e. CAP_SYS_PTRACE/CAP_DAC_READ_SEARCH dropped) and read /proc/<farfieldd-pid>/status CapEff. Start a dummy listener and an unconnected UDP sender as a second non-root user on loopback/TEST-NET only, then as a farfield member request one snapshot over /run/farfield/farfieldd.sock and run 'farfield doctor --json': check whether the dummy user's sockets appear without process attribution (ownerless rows) while capabilities.all_users is still true. Bounded: dummy loopback traffic, one snapshot, no persistence.",
+     "deployment": "Owner-observed in the existing CI: scripts/farfieldd-integration.sh already runs this exact configuration on ubuntu-latest (installs unit+drop-in at :130-137, asserts all_users at :172, pid attribution for eBPF-tracked flows at :168-182 and :223-261). Check whether that job is green: green means eBPF records carry tgid for the tested flows and the degradation is limited to untracked long-lived sockets plus /proc-derived exe/fdinfo/AI probing; red or skipped means cross-user attribution is broken in the shipped eBPF mode. No publication or live target needed."
+    }
+   }
+  }
+ ],
+ "hardening": [
+  "supply-ci-workflows: CI actions are pinned to mutable major tags (actions/checkout@v4, dtolnay/rust-toolchain@stable, Swatinem/rust-cache@v2, taiki-e/install-action@v2, EmbarkStudios/cargo-deny-action@v2, sigstore/cosign-installer@v3, actions/attest-build-provenance@v2, actions/upload-artifact@v4, actions/download-artifact@v4); the release/seal jobs hold id-token:write and contents:write, so a compromised upstream action tag would run with signing/release authority. SHA-pinning binds the identity; no demonstrated influence path from source, so hardening only.",
+  "supply-ci-workflows: release.yml has no environment gate and does not bind the release tag to the default branch \u2014 a tag can name any commit and release.yml builds/drafts it (draft job has contents:write); the documented human draft review (release.yml:10) is the only gate before publishing, and hosted tag protection is unknown. Only write-access principals can push tags, so no boundary is crossed from source; hardening.",
+  "supply-ci-workflows: seal.yml checks out the sealed tag (seal.yml:47-49) and takes the Homebrew formula template from that tree rather than main (seal.yml:113); a tag off main would seal a formula template differing from main's. The human tap copy is the gate; hardening.",
+  "supply-dependency-policy: cargo-deny does not cover fuzz/Cargo.lock (separate workspace, fuzz/Cargo.toml:16-18; the CI deny job runs at the repo root and analyzes only the root workspace). The current fuzz tree contains no banned crates, so no present violation, but the P1/P2 bans, advisories, yanked=deny and unknown-registry/git=deny do not apply there; running cargo-deny in fuzz/ would close the gap.",
+  "supply-dependency-policy: deny.toml's bans are name-based \u2014 a transitive crate could open sockets through libc (allowed) without tripping any ban; scripts/privacy-check.sh (binary symbol grep, run in ci.yml:37-40 and release.yml:67-70) is the second layer for P1 (that gate's coverage is a peer-owned unit). Design limitation, not a present violation.",
+  "supply-systemd-hardening: farfieldd.service:15 'ExecStartPre=-+modprobe -qa tcp_diag udp_diag' runs module loading outside the sandbox as full root ('+' prefix); documented, scoped to two modules, non-fatal ('-'). The one privileged pre-start step; worth noting alongside the drop-in capability review.",
+  "supply-systemd-hardening: the drop-in's 'SystemCallFilter=bpf' (farfieldd-ebpf.conf:15) requires a systemd version that knows the bpf syscall name; no systemd floor is documented, and an older systemd would fail the drop-in at daemon-reload, leaving silencing unavailable with a confusing error.",
+  "supply-packaging-scripts: contrib/debian/postinst:6 and contrib/rpm/post_install.sh:1 invoke 'systemd-sysusers farfield.conf' with a relative path (cwd is / during maintainer scripts), so the sysusers branch is dead and the groupadd fallback does the work; the documented manual 'sudo systemd-sysusers' (docs/farfieldd.md:22) is what actually applies /usr/lib/sysusers.d/farfield.conf. Passing the absolute path (or no argument) would make the packaged path effective. rpm's post_install.sh also lacks 'set -e' (harmless: its last command is '|| true').",
+  "supply-packaging-scripts: purge leaves /var/lib/farfield (rules.json \u2014 the machine-wide rule set) and the farfield group in place (postrm does daemon-reload only); standard data retention, but a purge-and-reinstall keeps prior rules, which the eBPF restart path re-applies by design (scripts/farfieldd-integration.sh:366-376). No privileged cleanup exists to attack."
+ ],
+ "uncovered": []
+}

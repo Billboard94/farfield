@@ -13,11 +13,12 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 
@@ -58,13 +59,18 @@ pub struct Peer {
     pub pid: Option<i32>,
     pub uid: u32,
     pub gid: u32,
+    /// The peer's start time at accept, from `/proc/<pid>/stat` field 22.
+    /// A different start at check time is a reused pid (M7).
+    pub start: Option<u64>,
 }
 
 impl Auth {
     fn allows(&self, peer: &Peer) -> bool {
         match *self {
             Auth::Uid(u) => peer.uid == u,
-            Auth::Group(g) => peer.uid == 0 || peer.gid == g || peer.pid.is_some_and(|pid| supplementary_groups(pid).contains(&g)),
+            Auth::Group(g) => {
+                peer.uid == 0 || peer.gid == g || peer.pid.is_some_and(|pid| peer.start.is_some_and(|start| supplementary_groups(pid, start).contains(&g)))
+            }
         }
     }
 }
@@ -72,11 +78,24 @@ impl Auth {
 /// The groups of a running process, from `/proc/<pid>/status` (Linux).
 /// Read from the process itself, not from NSS, so it is what the kernel
 /// enforces for that process.
-fn supplementary_groups(pid: i32) -> Vec<u32> {
+fn supplementary_groups(pid: i32, start: u64) -> Vec<u32> {
+    // M7: `pid` comes from SO_PEERCRED at connect; `/proc` is read now. If
+    // the pid was reused between the two, the groups we would read belong
+    // to a different process: fail closed rather than admit the inherited
+    // socket's holder.
+    if proc_start(pid).is_none_or(|now| now != start) {
+        return Vec::new();
+    }
     std::fs::read_to_string(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Groups:").map(|g| g.split_whitespace().filter_map(|n| n.parse().ok()).collect())))
         .unwrap_or_default()
+}
+
+/// `/proc/<pid>/stat` field 22, the boot-relative start time of a process.
+fn proc_start(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    crate::collector::linux_parse::parse_stat(&stat).map(|s| s.start_ticks)
 }
 
 /// The peer's credentials as the kernel recorded them at connect time.
@@ -91,7 +110,7 @@ pub fn peer_of(stream: &UnixStream) -> Result<Peer> {
         if r != 0 {
             return Err(std::io::Error::last_os_error()).context("SO_PEERCRED");
         }
-        Ok(Peer { pid: Some(cred.pid), uid: cred.uid, gid: cred.gid })
+        Ok(Peer { pid: Some(cred.pid), uid: cred.uid, gid: cred.gid, start: proc_start(cred.pid) })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -101,7 +120,7 @@ pub fn peer_of(stream: &UnixStream) -> Result<Peer> {
         if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
             return Err(std::io::Error::last_os_error()).context("getpeereid");
         }
-        Ok(Peer { pid: None, uid, gid })
+        Ok(Peer { pid: None, uid, gid, start: None })
     }
 }
 
@@ -432,21 +451,46 @@ pub fn bind(path: &Path, gid: Option<u32>) -> Result<UnixListener> {
     }
     // No umask games (it is process-wide): the unit runs with UMask=0077,
     // so the socket starts owner-only, and is opened to the group below.
-    let listener = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    // NEW-13: bind to an unpredictable sibling, fix its ownership and mode
+    // there, then rename it atomically onto the final path. Path-based
+    // chown/chmod on the final path could follow a symlink swapped in by an
+    // attacker with write access to a custom socket directory.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    // Keep the name short: sun_path is 104 bytes on macOS.
+    let tmp_name = format!(".{name}.{}.{:03x}.t", std::process::id() & 0xffff, nonce & 0xfff);
+    let tmp = path.with_file_name(tmp_name);
+    let listener = UnixListener::bind(&tmp).with_context(|| format!("binding {}", tmp.display()))?;
+
     // Under the unit's `Group=farfield` the socket already has the right
     // group (and its syscall filter forbids chown): only fix it otherwise.
+    let fd = listener.as_raw_fd();
     let current_gid = {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path)?.gid()
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: st is a valid, writable stat buffer and fd is an open socket.
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("inspecting the bound helper socket");
+        }
+        st.st_gid
     };
     if let Some(gid) = gid.filter(|&g| g != current_gid) {
-        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        let c = std::ffi::CString::new(tmp.as_os_str().as_encoded_bytes())?;
         // SAFETY: valid C string; uid -1 leaves the owner unchanged.
         if unsafe { libc::chown(c.as_ptr(), u32::MAX as libc::uid_t, gid as libc::gid_t) } != 0 {
+            let _ = std::fs::remove_file(&tmp);
             return Err(std::io::Error::last_os_error()).with_context(|| format!("giving {} to the farfield group", path.display()));
         }
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o660)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("setting the mode of {}", path.display()));
+    }
+    // rename replaces a symlink itself rather than following it, and is
+    // atomic: clients see either no socket or our fully configured one.
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("publishing {}", path.display()));
+    }
     Ok(listener)
 }
 
@@ -605,7 +649,7 @@ mod tests {
         c.block_dest("203.0.113.0/24".parse().unwrap()).unwrap();
         c.airlock(&ServiceId::new("path", "/usr/bin/ollama"), true).unwrap();
         let held = c.rules().unwrap();
-        assert_eq!(held.silenced, vec![(a.clone(), None)]);
+        assert_eq!(held.silenced, vec![crate::helper::SilencedRule { id: a.clone(), until: None, lan: Some(true) }]);
         assert_eq!(held.blocked_dests.len(), 1);
         assert_eq!(held.airlocked.len(), 1);
         // Enforced before the ack, and saved.
@@ -729,8 +773,29 @@ mod tests {
     }
 
     #[test]
+    fn supplementary_groups_refuse_a_reused_pid() {
+        // M7: a group check whose recorded start doesn't match the current
+        // process must fail closed, even if /proc lists the group.
+        assert!(supplementary_groups(std::process::id() as i32, u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_symlink_at_the_socket_path_is_never_followed() {
+        // NEW-13: a custom socket path in a writable directory must not let a
+        // planted symlink redirect chown/chmod onto an arbitrary file.
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "data").unwrap();
+        let sock = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&victim, &sock).unwrap();
+        assert!(bind(&sock, None).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "data");
+        assert!(std::fs::symlink_metadata(&sock).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
     fn group_membership() {
-        let peer = |uid, gid| Peer { pid: None, uid, gid };
+        let peer = |uid, gid| Peer { pid: None, uid, gid, start: None };
         assert!(Auth::Group(990).allows(&peer(0, 0)), "root");
         assert!(Auth::Group(990).allows(&peer(1000, 990)), "primary group");
         assert!(!Auth::Group(990).allows(&peer(1000, 1000)));

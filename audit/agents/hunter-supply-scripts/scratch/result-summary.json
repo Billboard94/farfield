@@ -1,0 +1,168 @@
+{
+  "agent_id": "hunter-supply-scripts",
+  "candidates": [
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "release-scripts/notarytool-password-argv-exposure",
+        "title": "Notary app-specific password exposed in the process table during macOS release submission",
+        "description": "Both release scripts pull the Apple app-specific notary password out of the login keychain into a shell variable and pass it as --password \"$password\" on the `xcrun notarytool submit ... --wait` command line (scripts/release-macos.sh:51-53, scripts/shield-macos.sh:48-50). The password therefore lives in the argv of the xcrun/notarytool processes for the entire submission window — minutes, because --wait blocks until Apple answers. On macOS, process argv is readable by every local user (ps shows all processes' full command lines), so another local user account or a process running as a different user on the maintainer's release Mac can read the credential while a release runs. The credential is the notarizing Apple ID's app-specific password (team 2363CD2MP7): its power is submitting binaries for notarization under the developer's identity until it is rotated/revoked — not code signing. `unset password` (release-macos.sh:54, shield-macos.sh:51) runs only after the submission, and no source-visible control (keychain ACL, --keychain-profile) prevents the argv exposure. The fix is `xcrun notarytool store-credentials` once, then submit with --keychain-profile and no password argument in either script.",
+        "claimed_root_cause": "The scripts deliver a keychain-protected credential into process argv (--password \"$password\") for a multi-minute notarytool submit --wait window, where macOS exposes argv to all local users; the documented safe path (--keychain-profile) is not used.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": "scripts/release-macos.sh",
+            "line": 51,
+            "scope": "release-macos.sh keychain read",
+            "description": "`security find-generic-password -a \"$APPLE_ID\" -s \"$keychain_item\" -w` reads the app-specific notary password from the login keychain into $password (shield-macos.sh:48 identical)."
+          },
+          {
+            "kind": "propagation",
+            "file": "scripts/shield-macos.sh",
+            "line": 48,
+            "scope": "shield-macos.sh keychain read",
+            "description": "The Shield release script performs the identical keychain read, so the same exposure exists in both release paths."
+          },
+          {
+            "kind": "sink",
+            "file": "scripts/release-macos.sh",
+            "line": 53,
+            "scope": "notarytool submission argv",
+            "description": "`xcrun notarytool submit ... --password \"$password\" --wait` places the secret in process argv for the whole submission window; readable cross-user via ps on macOS."
+          },
+          {
+            "kind": "sink",
+            "file": "scripts/shield-macos.sh",
+            "line": 50,
+            "scope": "notarytool submission argv",
+            "description": "Identical argv exposure in the Farfield Shield notarisation step."
+          }
+        ],
+        "evidence": [
+          {
+            "file": "scripts/release-macos.sh",
+            "line": 51,
+            "description": "Password pulled from the keychain into a shell variable."
+          },
+          {
+            "file": "scripts/release-macos.sh",
+            "line": 53,
+            "description": "--password \"$password\" on the notarytool command line with --wait (multi-minute window)."
+          },
+          {
+            "file": "scripts/release-macos.sh",
+            "line": 54,
+            "description": "unset password only after the submission — too late to prevent argv exposure."
+          },
+          {
+            "file": "scripts/shield-macos.sh",
+            "line": 50,
+            "description": "Identical --password \"$password\" notarytool submission for Farfield Shield."
+          },
+          {
+            "file": "scripts/release-macos.sh",
+            "line": 15,
+            "description": "Documented setup stores the app-specific password in keychain item meditor-apple-notary-pw; the script's own header (:7-8) states the password stays in the keychain, which the argv path contradicts."
+          }
+        ],
+        "blockers": [
+          "The decisive fact is the macOS platform behavior that process argv is visible to other local users (ps -axww); source-only policy forbids running or observing it here, and it cannot be settled from repository source.",
+          "Whether the release Mac actually hosts other local user accounts (or processes running as other users) able to read the process table during a release is a host fact not visible in source."
+        ],
+        "validation_plan": {
+          "local": "On an isolated macOS VM with two user sessions: start a stand-in long-running process carrying a secret-looking argv (e.g. python3 -c 'import time; time.sleep(300)' -- --password=DUMMY) from session A, and from session B run `ps -axww -o user,pid,command | grep DUMMY`. If the dummy appears in session B's ps output, cross-user argv exposure is confirmed; the script lines then transfer it to the real notarytool invocation. No real credential and no network submission is needed.",
+          "deployment": "Owner observes `ps -axww | grep notarytool` from a separate session during the next real release run (or confirms the release Mac's user list). If exposure holds: rotate the stored app-specific password, switch both scripts to `xcrun notarytool store-credentials` + --keychain-profile, and re-verify no secret appears in argv."
+        }
+      }
+    },
+    {
+      "proposed_verdict": "needs_validation",
+      "record": {
+        "verdict": "needs_validation",
+        "fingerprint": "release.yml/iptoasn-unpinned-dataset",
+        "title": "Release ASN table is built from an unpinned, mutable third-party dataset with no integrity gate",
+        "description": "release.yml's asn job fetches the iptoasn dataset with `curl -fsSL https://iptoasn.com/data/ip2asn-combined.tsv.gz | gunzip > ip2asn-combined.tsv` (line 35): a rolling URL with no version, no checksum pin, and no independent integrity root. gunzip detects truncation/corruption (and the step aborts on curl/gunzip failure), but a valid gzip of different data flows through unreviewed. xtask validates row structure only (xtask/src/main.rs:32-57; it bails only when zero usable rows), so mutated start/end/org rows are accepted into asn.bin. The table ships inside the Linux tarball/.deb/.rpm (release.yml:82) and is re-shipped in the macOS universal tarball (release-macos.sh:60-65); seal.yml's build provenance attests that the tarball was built by release.yml at the tag, not that the dataset is authentic, so the unbound content survives every downstream gate. The runtime consumer is display-only — src/engine/mod.rs:421 labels far-zone destinations with the org name, and near/far zones are IP-range based (src/net.rs:180 classify), ASN-independent — so a substituted dataset misleads the user about which organisation owns a far-field destination rather than bypassing enforcement. The lower-trust writer is whoever controls the dataset response (iptoasn.com compromise, or an interception position able to alter the runner's HTTPS fetch); the path into trusted build output is the shipped asn.bin.",
+        "claimed_root_cause": "The release pipeline consumes a mutable third-party dataset with no checksum/version pin and no independent integrity root; structural validation in xtask does not bind content provenance, so any content change at the source ships to users without review.",
+        "trace": [
+          {
+            "kind": "entrypoint",
+            "file": ".github/workflows/release.yml",
+            "line": 35,
+            "scope": "asn job dataset download",
+            "description": "`curl -fsSL https://iptoasn.com/data/ip2asn-combined.tsv.gz | gunzip > ip2asn-combined.tsv` — rolling URL, no pin, no checksum, no signature."
+          },
+          {
+            "kind": "propagation",
+            "file": "xtask/src/main.rs",
+            "line": 52,
+            "scope": "TSV to asn.bin conversion",
+            "description": "`b.add(start, end, &org)` accepts any structurally valid row; only a zero-row file fails closed (:55-57). Mutated ranges/orgs pass into the built table."
+          },
+          {
+            "kind": "propagation",
+            "file": ".github/workflows/release.yml",
+            "line": 82,
+            "scope": "packaging",
+            "description": "`cp target/asn/asn.bin \"$root/share/farfield/\"` puts the built table into the shipped tarball (and .deb/.rpm); release-macos.sh:60-65 re-ships it inside the macOS universal tarball."
+          },
+          {
+            "kind": "sink",
+            "file": "src/engine/mod.rs",
+            "line": 421,
+            "scope": "runtime label of far-field destinations",
+            "description": "The shipped table labels far-zone destinations for the user (`ctx.labels.org(remote.ip())`); a substituted table misattributes organisations in the UI. Zone enforcement is unaffected (src/net.rs:180 classify is ASN-free)."
+          }
+        ],
+        "evidence": [
+          {
+            "file": ".github/workflows/release.yml",
+            "line": 35,
+            "description": "Unpinned rolling dataset fetch; no checksum step anywhere in the workflow."
+          },
+          {
+            "file": "xtask/src/main.rs",
+            "line": 55,
+            "description": "Only failure mode is zero usable rows; per-row content is not validated against any trusted source."
+          },
+          {
+            "file": ".github/workflows/seal.yml",
+            "line": 73,
+            "description": "Provenance verification binds the Linux assets to release.yml at the tag (build identity), not to the dataset's authenticity — the ASN content gap survives sealing."
+          },
+          {
+            "file": "src/engine/mod.rs",
+            "line": 421,
+            "description": "ASN labels are display-only for far-zone destinations; not used for zones or enforcement."
+          },
+          {
+            "file": "src/net.rs",
+            "line": 180,
+            "description": "Zone classification is IP-range based and independent of the ASN table."
+          },
+          {
+            "file": "scripts/release-macos.sh",
+            "line": 60,
+            "description": "macOS tarball re-ships the asn.bin taken from the draft's Linux tarball, extending the same unbound content to the macOS release."
+          }
+        ],
+        "blockers": [
+          "Source-only policy: the pipeline cannot be run and the dataset cannot be fetched or substituted here, so the end-to-end behavior on a mutated dataset is not locally observed (only the source-visible absence of any pinning step).",
+          "Whether an out-of-band control exists — a maintainer dataset review before tagging, or seal.yml's release environment required reviewer (repository settings, not visible in source) checking ASN content — is not observable from the repository."
+        ],
+        "validation_plan": {
+          "local": "Parent-side sandboxed harness on a fixture repo: serve a mutated TSV from a local fixture (e.g. add a range mapping a test IP to a wrong org, or delete a well-known range), run `cargo run -p xtask --release -- asn <fixture> out.bin` with the workflow's exact command shape, and confirm the mutated rows produce a different asn.bin with no rejection — demonstrating that structural validation admits substituted content. Compare against a checksum-pinned variant to show the missing gate.",
+          "deployment": "Owner confirms whether any step verifies ASN content against an independent source (seal.yml environment reviewer settings, manual draft review notes). If none exists, pin the dataset (versioned URL + published checksum recorded in-repo, fetched from a second source) or record the accepted risk of display-only misattribution."
+        }
+      }
+    }
+  ],
+  "hardening": [
+    "scripts/release-macos.sh and scripts/shield-macos.sh: use `xcrun notarytool store-credentials` once and submit with --keychain-profile so neither the app-specific password nor the APPLE_ID email rides in process argv; this also removes the PII (Apple ID email) currently passed as --apple-id.",
+    "scripts/shield-macos.sh:39: the get-task-allow gate `! codesign -d --entitlements ... | grep -q get-task-allow || exit 1` passes silently when the entitlements dump itself fails (empty stdout makes grep fail, and `!` turns the failed pipeline into success). Unreachable in the current flow because line 33's `codesign --verify --deep --strict` aborts on any invalid signature first, but the gate is not robust in isolation; capture the dump once, fail on its non-zero exit, then grep the captured text.",
+    "scripts/privacy-check.sh: the nm pattern covers resolver and pcap symbols but not raw-socket syscalls (socket, connect, sendto, sendmsg, listen, accept), and the source grep misses TcpListener::bind and UdpSocket::connect; a deliberate hand-written libc bypass would pass both gates. Add those symbols for defense-in-depth (cargo-deny blocks known networking crates by name, deny.toml:38-78, but not raw-syscall behavior).",
+    ".github/workflows/release.yml, ci.yml and seal.yml: floating action refs (actions/checkout@v4, dtolnay/rust-toolchain@stable, taiki-e/install-action@v2, actions/attest-build-provenance@v2, Swatinem/rust-cache@v2, EmbarkStudios/cargo-deny-action@v2, sigstore/cosign-installer@v3) are mutable inputs; SHA-pin them. This boundary belongs to the peer-owned supply-ci-workflows unit; noted here only because release.yml is in my coverage.",
+    ".gitignore lists build dirs only; add .env*, *.pem, *.key and credentials* patterns defensively (no such files are currently tracked)."
+  ],
+  "uncovered": []
+}
