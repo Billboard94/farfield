@@ -78,7 +78,7 @@ a **silence receipt** for the sessions so far.
 brew trust billboard94/tap                # macOS: Homebrew asks you to trust the tap first
 brew install billboard94/tap/farfield
 brew install --cask billboard94/tap/farfield-shield   # optional: Farfield Shield, for silencing
-sudo apt install ./farfield_0.1.3-1_amd64.deb   # Linux; .rpm and tarballs too
+sudo apt install ./farfield_0.1.4-1_amd64.deb   # Linux; .rpm and tarballs too
 ```
 
 Downloads are on the [releases page](https://github.com/Billboard94/farfield/releases),
