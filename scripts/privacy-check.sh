@@ -41,7 +41,12 @@ check_bin() {
     fail=1
   else
     local syms bad
-    syms=$(nm -u "$bin" 2>/dev/null || nm -D --undefined-only "$bin" 2>/dev/null || true)
+    # A stripped ELF has no .symtab: `nm -u` prints nothing yet exits 0, so
+    # fall back to the dynamic table whenever the first read comes back empty.
+    syms=$(nm -u "$bin" 2>/dev/null || true)
+    if [[ -z "$syms" ]]; then
+      syms=$(nm -D --undefined-only "$bin" 2>/dev/null || true)
+    fi
     if [[ -z "$syms" ]]; then
       echo "privacy: nm returned no undefined symbols for $bin; the symbol gate cannot run"
       fail=1
