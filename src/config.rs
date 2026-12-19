@@ -150,6 +150,21 @@ impl Config {
         if self.ai.merge_gap_s > 3600 || self.ai.preroll_s > 60 {
             bail!("ai.merge_gap_s must be ≤ 3600 and ai.preroll_s ≤ 60");
         }
+        if self.linger_s == 0 || self.linger_s > 86_400 {
+            bail!("linger_s must be between 1 and 86400, got {}", self.linger_s);
+        }
+        if self.noise_floor_b == 0 {
+            bail!("noise_floor_b must be at least 1");
+        }
+        if self.exfil_bytes == 0 {
+            bail!("exfil_bytes must be at least 1");
+        }
+        if self.ai.sending_bytes == 0 {
+            bail!("ai.sending_bytes must be at least 1");
+        }
+        if self.ai.download_bytes == 0 {
+            bail!("ai.download_bytes must be at least 1");
+        }
         Ok(())
     }
 

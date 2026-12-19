@@ -142,11 +142,19 @@ pub struct HelloReply {
     pub version: String,
 }
 
+/// A held silence, with its `lan` scope so clients can converge on it (NEW-6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SilencedRule {
+    pub id: ServiceId,
+    pub until: Option<Millis>,
+    pub lan: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RulesReply {
     pub v: u32,
     #[serde(default)]
-    pub silenced: Vec<(ServiceId, Option<Millis>)>,
+    pub silenced: Vec<SilencedRule>,
     #[serde(default)]
     pub blocked_dests: Vec<Cidr>,
     #[serde(default)]
@@ -193,6 +201,10 @@ pub enum DropReason {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     Flow {
+        /// Extension generation (M15): a changed value means the filter
+        /// restarted and reused flow ids, so tracked flows must be dropped.
+        #[serde(default, rename = "gen")]
+        generation: u64,
         flow: u64,
         pid: crate::model::Pid,
         #[serde(default)]
@@ -555,7 +567,7 @@ mod tests {
                     Op::Hello => serde_json::to_string(&HelloReply { v: 1, caps: vec![Cap::Silence], version: "test".into() }).unwrap(),
                     Op::Rules => serde_json::to_string(&RulesReply {
                         v: 1,
-                        silenced: vec![(ServiceId::new("unit", "a.service"), None)],
+                        silenced: vec![crate::helper::SilencedRule { id: ServiceId::new("unit", "a.service"), until: None, lan: false }],
                         blocked_dests: vec![],
                         airlocked: vec![],
                     })

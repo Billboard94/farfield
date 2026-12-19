@@ -15,7 +15,7 @@ use crate::labels::{AsnTable, Labeler};
 use crate::model::{CaptureMode, Millis, Mode, Pid, ServiceId};
 use crate::net::Cidr;
 use crate::paths::Paths;
-use crate::policy::{DestRule, Policy, SilenceRule, Store, TrustEntry};
+use crate::policy::{DestRule, Policy, RulesFile, SilenceRule, Store, TrustEntry};
 use crate::snapshot::Snapshot;
 
 const POLICY_RELOAD: Duration = Duration::from_secs(2);
@@ -29,6 +29,9 @@ pub struct App {
     /// Why the ASN table is missing, if it is.
     pub labels_note: Option<String>,
     pub policy: Policy,
+    /// L-T1: rules.toml as of the last policy reload, so the TUI's rule list
+    /// reads them from memory instead of re-reading the file per frame.
+    pub rules: RulesFile,
     /// Problems with the user's files, shown in the TUI and `doctor`.
     pub notes: Vec<String>,
     /// "Until restart" silences: never written to rules.toml (F-ACT-8).
@@ -83,7 +86,7 @@ pub fn sync_rules(h: &mut helper::Client, file: &crate::policy::RulesFile, now: 
     let held = h.rules()?;
     let mut n = 0;
     for r in file.active_silence(now) {
-        let same = held.silenced.iter().any(|(id, until)| id == &r.id && *until == r.until);
+        let same = held.silenced.iter().any(|s| s.id == r.id && s.until == r.until && s.lan == r.lan);
         if !same {
             h.silence(&r.id, r.until, r.lan, false)?;
             n += 1;
@@ -163,15 +166,30 @@ impl App {
         Self::load_opts(paths, true)
     }
 
+    /// Loads without ever contacting a helper. `--demo` uses this so the
+    /// synthetic scenario cannot drive a real farfieldd through its fixed
+    /// `/run/farfield/farfieldd.sock` (M13).
+    pub fn load_offline(paths: Paths) -> Result<Self> {
+        Self::load_inner(paths, true, false)
+    }
+
     /// `with_labels = false` skips the ASN table, for `status --short`.
     pub fn load_opts(paths: Paths, with_labels: bool) -> Result<Self> {
+        Self::load_inner(paths, with_labels, true)
+    }
+
+    fn load_inner(paths: Paths, with_labels: bool, connect_helper: bool) -> Result<Self> {
         let cfg = Config::load(&paths.config_file()).with_context(|| format!("reading {}", paths.config_file().display()))?;
         let catalogue = Catalogue::load(&paths.user_catalogue())?;
         let (labels, labels_note) = if with_labels { AsnTable::discover(&paths.home) } else { (AsnTable::default(), None) };
         let store = Store::new(paths.clone());
-        let (mut helper, helper_problem) = match helper::try_connect(&paths) {
-            Ok(h) => (Some(h), None),
-            Err(why) => (None, why),
+        let (mut helper, helper_problem) = if connect_helper {
+            match helper::try_connect(&paths) {
+                Ok(h) => (Some(h), None),
+                Err(why) => (None, why),
+            }
+        } else {
+            (None, None)
         };
         if let Some(h) = helper.as_mut() {
             // The Shield classifies flows itself; give it our zones. An old
@@ -201,6 +219,7 @@ impl App {
             labels,
             labels_note,
             policy: Policy::default(),
+            rules: RulesFile::default(),
             notes: Vec::new(),
             session_silences: BTreeMap::new(),
             state: State::new(now),
@@ -236,6 +255,9 @@ impl App {
     pub fn reload_policy(&mut self, now: Millis) -> Result<()> {
         let (p, warnings) = self.store.policy(now, &self.session_silences)?;
         self.policy = p;
+        // L-T1: cache the rules at the single refresh point so the TUI's rule
+        // list reads them from memory instead of re-reading rules.toml per frame.
+        self.rules = self.store.load_rules().unwrap_or_default();
         self.notes = warnings;
         self.policy_loaded = Some(Instant::now());
         Ok(())
@@ -254,6 +276,13 @@ impl App {
         // fallback to sampling shows at once.
         let events = self.helper.as_ref().is_some_and(|h| h.can(&Cap::Events));
         self.capture = if events || snap.every_flow { CaptureMode::EventBased } else { CaptureMode::Sampled { interval_ms: self.cfg.interval_ms } };
+        // H1(c): the mode label must follow the helper's actual state, not the
+        // session-start one — a dead extension must not keep claiming shield.
+        self.mode = match self.helper.as_ref().filter(|h| h.usable()).map(|h| h.kind) {
+            Some(helper::Kind::Shield) => Mode::WatchShield,
+            Some(helper::Kind::Farfieldd) => Mode::WatchFarfieldd,
+            None => Mode::WatchOnly,
+        };
         let ctx = Ctx {
             cfg: &self.cfg,
             policy: &self.policy,
@@ -372,7 +401,10 @@ impl App {
             SilenceFor::Minutes(m) => Some(now + m * 60_000),
             SilenceFor::UntilRestart | SilenceFor::Always => None,
         };
-        self.helper_for(Cap::Silence)?.silence(id, until, lan, how == SilenceFor::UntilRestart)?;
+        // NEW-7: confirm enforcement is available before writing anything, so a
+        // save failure cannot leave a rule enforced-but-unresolvable (and `release`
+        // can still resolve it); with no helper, no rule is written (F-ACT-7).
+        self.helper_for(Cap::Silence)?;
         match how {
             SilenceFor::UntilRestart => {
                 self.session_silences.insert(id.clone(), None);
@@ -383,19 +415,31 @@ impl App {
                 self.store.save_rules(&r)?;
             }
         }
+        self.helper_for(Cap::Silence)?.silence(id, until, lan, how == SilenceFor::UntilRestart)?;
         self.reload_policy(now)?;
         Ok(format!("Silenced {name} {}. It keeps running, it just can't reach the far field. `u` undoes it.", how.label()))
     }
 
     pub fn release(&mut self, id: &ServiceId, name: &str) -> Result<String> {
         let mut r = self.store.load_rules()?;
-        let in_file = r.remove_silence(id);
-        let in_session = self.session_silences.remove(id).is_some();
-        if let Ok(h) = self.helper_for(Cap::Silence) {
-            h.release(id)?;
-        } else if !in_file && !in_session {
-            bail!("{name} is not silenced");
-        }
+        let in_file = r.silence.iter().any(|s| &s.id == id);
+        let in_session = self.session_silences.contains_key(id);
+        // M12: a release is only real once the enforcer confirms it. A dead or
+        // missing helper must not empty rules.toml and print success — the
+        // helper (or the Shield's own rules file) can still be enforcing.
+        // Fail closed and leave the file intact so the release can be retried.
+        let helper = match self.helper_for(Cap::Silence) {
+            Ok(h) => h,
+            Err(e) if in_file || in_session => {
+                return Err(e.context(format!(
+                    "cannot release {name}: no helper is reachable, so the release cannot be confirmed; rules.toml was left unchanged. Use `farfield release --all` to clear Farfield Shield's rules file too."
+                )));
+            }
+            Err(_) => bail!("{name} is not silenced"),
+        };
+        helper.release(id)?;
+        r.remove_silence(id);
+        self.session_silences.remove(id);
         if in_file {
             self.store.save_rules(&r)?;
         }
@@ -408,32 +452,47 @@ impl App {
         let mut r = self.store.load_rules()?;
         let n = r.silence.len() + r.block_dest.len() + self.session_silences.len();
         let helper_result = self.helper_for(Cap::Silence).map(|h| h.release_all());
-        r.silence.clear();
-        r.block_dest.clear();
-        self.session_silences.clear();
-        self.store.save_rules(&r)?;
-        self.reload_policy(self.now())?;
+        // deep#1/L-P6: only clear and persist rules.toml once the release is
+        // actually honored. A refused helper release must leave the file intact,
+        // or the helper keeps enforcing while rules.toml says released.
         match helper_result {
-            Ok(Ok(())) => Ok(format!("Released everything ({n} rules). Nothing is silenced or blocked.")),
+            Ok(Ok(())) => {
+                r.silence.clear();
+                r.block_dest.clear();
+                self.session_silences.clear();
+                self.store.save_rules(&r)?;
+                self.reload_policy(self.now())?;
+                Ok(format!("Released everything ({n} rules). Nothing is silenced or blocked."))
+            }
             Ok(Err(e)) => Err(e),
-            Err(_) => match clear_shield_rules_file(&self.paths) {
-                // §10.4: the bridge is gone but the extension still enforces
-                // its own rules file. Deleting it releases everything.
-                Ok(true) => Ok(format!("Released everything ({n} rules). Farfield Shield's rules file was cleared; it stops enforcing within a second.")),
-                Ok(false) => Ok(format!("Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced.")),
-                Err(e) => Err(e.context(
-                    "rules.toml is cleared, but Farfield Shield may still enforce its rules: open Farfield Shield, or deactivate it in System Settings",
-                )),
-            },
+            Err(_) => {
+                r.silence.clear();
+                r.block_dest.clear();
+                self.session_silences.clear();
+                self.store.save_rules(&r)?;
+                self.reload_policy(self.now())?;
+                match clear_shield_rules_file(&self.paths) {
+                    // §10.4: the bridge is gone but the extension still enforces
+                    // its own rules file. Deleting it releases everything.
+                    Ok(true) => Ok(format!("Released everything ({n} rules). Farfield Shield's rules file was cleared; it stops enforcing within a second.")),
+                    Ok(false) => Ok(format!("Cleared {n} rules from rules.toml. No helper is running, so nothing was being enforced.")),
+                    Err(e) => Err(e.context(
+                        "rules.toml is cleared, but Farfield Shield may still enforce its rules: open Farfield Shield, or deactivate it in System Settings",
+                    )),
+                }
+            }
         }
     }
 
     pub fn block_dest(&mut self, cidr: Cidr) -> Result<String> {
-        self.helper_for(Cap::BlockDest)?.block_dest(cidr)?;
+        // NEW-7: confirm enforcement is available before writing anything, so a
+        // save failure cannot leave a destination enforced-but-unresolvable.
+        self.helper_for(Cap::BlockDest)?;
         let mut r = self.store.load_rules()?;
         r.block_dest.retain(|d| d.cidr != cidr);
         r.block_dest.push(DestRule { cidr, since: self.now() });
         self.store.save_rules(&r)?;
+        self.helper_for(Cap::BlockDest)?.block_dest(cidr)?;
         self.reload_policy(self.now())?;
         Ok(format!("Blocked {cidr} for every service."))
     }
@@ -445,9 +504,13 @@ impl App {
         if r.block_dest.len() == before {
             bail!("{cidr} is not blocked");
         }
-        if let Ok(h) = self.helper_for(Cap::BlockDest) {
-            h.unblock_dest(cidr)?;
-        }
+        // M12: do not report success (or drop the file rule) unless the
+        // enforcer confirms the unblock. A dead helper can leave the daemon's
+        // own rules.json blocking the destination across restarts.
+        let helper = self.helper_for(Cap::BlockDest).map_err(|e| {
+            e.context(format!("cannot unblock {cidr}: no helper is reachable, so the unblock cannot be confirmed; rules.toml was left unchanged"))
+        })?;
+        helper.unblock_dest(cidr)?;
         self.store.save_rules(&r)?;
         self.reload_policy(self.now())?;
         Ok(format!("Unblocked {cidr}."))
@@ -474,10 +537,16 @@ impl App {
     /// Sends airlock changes to the helper. Failures are retried after 5 s
     /// and reported in the notes; they never stop the watch.
     fn drive_airlock(&mut self) {
-        let Some(h) = self.helper.as_mut().filter(|h| h.can(&Cap::Airlock)) else { return };
         if self.airlock.retry_at.is_some_and(|t| Instant::now() < t) {
             return;
         }
+        // NEW-3: helper_for is the sole reconnect path. Using self.helper here
+        // would wedge airlock driving after a helper restart: the broken client
+        // is never reconnected, so every later op fails immediately.
+        if self.helper_for(Cap::Airlock).is_err() {
+            return;
+        }
+        let Some(h) = self.helper.as_mut().filter(|h| h.can(&Cap::Airlock)) else { return };
         if !self.airlock.reconciled {
             match h.rules() {
                 Ok(r) => {
@@ -560,9 +629,14 @@ impl App {
         let text = match mode {
             Some(m) => {
                 self.cfg.ai.airlock.insert(name.clone(), m);
+                // NEW-2: the seal op is only sent by drive_airlock while
+                // farfield is running, so say so instead of implying the
+                // runtime is already sealed.
                 match m {
-                    crate::config::AirlockMode::Always => format!("Airlock on for {name}: it can never reach the far field."),
-                    crate::config::AirlockMode::Session => format!("Airlock on for {name}: no far-field traffic while it is inferring."),
+                    crate::config::AirlockMode::Always => format!("Airlock on for {name}: it can never reach the far field while farfield is running."),
+                    crate::config::AirlockMode::Session => {
+                        format!("Airlock on for {name}: no far-field traffic while it is inferring and farfield is running.")
+                    }
                 }
             }
             None => format!("Airlock off for {name}."),
@@ -586,6 +660,30 @@ mod tests {
         assert!(guard(&svc("mDNSResponder")).is_some());
         assert!(guard(&svc("Spotify")).is_none());
         assert!(guard(&svc("tailscaled")).unwrap().consequence.contains("VPN"));
+    }
+
+    #[test]
+    fn unconfirmed_release_keeps_the_rule() {
+        // M12: with no helper to confirm the release, a seeded rule must stay
+        // in rules.toml and the command must fail instead of claiming success.
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::for_root(d.path());
+        let mut app = App::load(paths).unwrap();
+        let id = ServiceId::new("mac", "com.evil.svc");
+        let mut rules = app.store.load_rules().unwrap();
+        rules.silence.push(crate::policy::SilenceRule { id: id.clone(), name: "EvilSvc".into(), until: None, lan: false, since: 0 });
+        app.store.save_rules(&rules).unwrap();
+        let err = app.release(&id, "EvilSvc").unwrap_err();
+        assert!(err.to_string().contains("cannot release"), "{err}");
+        let after = app.store.load_rules().unwrap();
+        assert_eq!(after.silence.len(), 1, "rules.toml must survive an unconfirmed release");
+
+        let mut rules = after;
+        rules.block_dest.push(crate::policy::DestRule { cidr: "203.0.113.0/24".parse().unwrap(), since: 0 });
+        app.store.save_rules(&rules).unwrap();
+        let err = app.unblock_dest("203.0.113.0/24".parse().unwrap()).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("helper"), "{err}");
+        assert_eq!(app.store.load_rules().unwrap().block_dest.len(), 1);
     }
 
     #[test]
@@ -741,7 +839,7 @@ mod tests {
                     // The helper already holds one of the two silences.
                     Op::Rules => serde_json::to_string(&RulesReply {
                         v: 1,
-                        silenced: vec![(ServiceId::new("mac", "held"), None)],
+                        silenced: vec![crate::helper::SilencedRule { id: ServiceId::new("mac", "held"), until: None, lan: false }],
                         blocked_dests: vec![],
                         airlocked: vec![],
                     })

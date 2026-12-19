@@ -47,6 +47,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
       - uses: sigstore/cosign-installer@v3
       - name: Fetch exactly the expected assets
         run: |

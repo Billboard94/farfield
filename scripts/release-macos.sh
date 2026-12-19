@@ -27,7 +27,9 @@ repo=Billboard94/farfield
 
 cd "$(git rev-parse --show-toplevel)"
 [ "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")" ] || { echo "check out $tag first: git switch --detach $tag"; exit 1; }
-git diff --quiet && git diff --cached --quiet || { echo "the tree has uncommitted changes"; exit 1; }
+# NEW-18: untracked files are auto-discovered by Cargo and xcodegen and would
+# ship signed, so the tree must be fully clean, not just free of tracked edits.
+[ -z "$(git status --porcelain)" ] || { echo "the tree has uncommitted or untracked changes"; exit 1; }
 [ "$(gh release view "$tag" -R "$repo" --json isDraft --jq .isDraft 2>/dev/null)" = true ] || { echo "no draft release $tag yet: release.yml makes it when the tag is pushed"; exit 1; }
 security find-identity -v -p codesigning | grep -qF "$identity" || { echo "no signing identity: $identity"; exit 1; }
 shield_v=$(sed -n 's/^ *MARKETING_VERSION: *//p' shield/project.yml)

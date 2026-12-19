@@ -107,17 +107,23 @@ pub fn write(paths: &Paths, status: &Status) -> std::io::Result<()> {
 /// Removes the file, but only if it is ours (another instance may own it).
 pub fn remove(paths: &Paths) {
     let p = paths.status_file();
-    if let Some(s) = read(&p) {
-        if s.pid != std::process::id() {
-            return;
-        }
+    // L-P5: delete only when read() confirmed the file is ours. A corrupted or
+    // planted file (read() -> None) is left alone, not removed.
+    match read(&p) {
+        Some(s) if s.pid == std::process::id() => {}
+        _ => return,
     }
     let _ = std::fs::remove_file(p);
 }
 
 pub fn read(path: &Path) -> Option<Status> {
-    let md = std::fs::symlink_metadata(path).ok()?;
-    // Never follow a symlink or read something huge planted in our place.
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Open once with O_NOFOLLOW and fstat the descriptor: a symlink swapped in
+    // between the check and the read is never followed (L-P5).
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
+    let md = file.metadata().ok()?;
+    // Never read something huge planted in our place.
     if !md.is_file() || md.len() > 32 << 20 {
         return None;
     }
@@ -126,7 +132,8 @@ pub fn read(path: &Path) -> Option<Status> {
     if std::os::unix::fs::MetadataExt::uid(&md) != unsafe { libc::getuid() } {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(32 << 20).read_to_end(&mut bytes).ok()?;
     let s: Status = serde_json::from_slice(&bytes).ok()?;
     (s.v == VERSION).then_some(s)
 }

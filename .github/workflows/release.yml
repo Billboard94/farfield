@@ -32,6 +32,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build the ASN table from iptoasn (PDDL)
         run: |
+          # deep#6/L-P2 — accepted risk, recorded explicitly. iptoasn is a rolling,
+          # unversioned dataset with no published checksum, so it cannot be
+          # integrity-pinned from a second source here. The table is display-only
+          # (a mislabeled AS never gates a security decision) and users can rebuild
+          # it locally: cargo run -p xtask --release -- asn <tsv> out.bin.
           curl -fsSL https://iptoasn.com/data/ip2asn-combined.tsv.gz | gunzip > ip2asn-combined.tsv
           mkdir -p target/asn
           cargo run -p xtask --release -- asn ip2asn-combined.tsv target/asn/asn.bin
@@ -57,6 +62,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:

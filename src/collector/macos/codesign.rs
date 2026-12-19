@@ -185,6 +185,11 @@ impl IdentityCache {
             }
         }
         let id = static_identity(path);
+        // Bound the cache: deleted executables would otherwise leave permanent
+        // misses that grow it forever (L-C9).
+        if self.map.len() > 4096 {
+            self.map.clear();
+        }
         self.map.insert(path.to_path_buf(), (mtime, id.clone()));
         id
     }

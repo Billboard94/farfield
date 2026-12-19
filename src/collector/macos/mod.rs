@@ -38,6 +38,8 @@ pub struct MacCollector {
     last_seq: u64,
     last_net: NettopSample,
     last_at: Millis,
+    /// When `last_net` was last successfully fetched, to cap staleness (M5).
+    last_net_at: Millis,
     ids: codesign::IdentityCache,
     bundles: bundles::BundleCache,
     launchd: bundles::LaunchdIndex,
@@ -45,7 +47,7 @@ pub struct MacCollector {
     catalogue: Catalogue,
     known: HashMap<(Pid, Millis), Known>,
     prev_cpu: HashMap<(Pid, Millis), (u64, Instant)>,
-    prev_gpu: HashMap<Pid, u64>,
+    prev_gpu: HashMap<(Pid, Millis), u64>,
 }
 
 /// What does not change while a process runs, computed once.
@@ -78,6 +80,7 @@ impl MacCollector {
             last_seq: 0,
             last_net: NettopSample::default(),
             last_at: 0,
+            last_net_at: 0,
             ids: Default::default(),
             bundles: Default::default(),
             launchd: bundles::LaunchdIndex::new(home.as_deref()),
@@ -108,10 +111,19 @@ impl MacCollector {
                         self.last_seq = seq;
                         self.last_at = at;
                         self.last_net = s;
+                        self.last_net_at = at;
                     }
                     None => {
+                        let now = probe::now_ms();
+                        // A stream error must not recycle stale network data
+                        // forever: past ~30 s emit an empty sample instead (M5).
+                        if now.saturating_sub(self.last_net_at) > 30_000 {
+                            warnings.push("nettop is stale; dropping the previous sample".into());
+                            self.last_at = now;
+                            return (now, NettopSample::default());
+                        }
                         warnings.push(st.error().unwrap_or_else(|| "nettop is late; reusing the previous sample".into()));
-                        self.last_at = probe::now_ms();
+                        self.last_at = now;
                     }
                 }
                 (self.last_at, self.last_net.clone())
@@ -120,10 +132,15 @@ impl MacCollector {
     }
 
     fn known(&mut self, pid: Pid, start: Millis, name: &str) -> Known {
-        if let Some(k) = self.known.get(&(pid, start)) {
-            return k.clone();
-        }
+        // execve keeps pid and start but replaces the image, signature and
+        // bundle: re-read the exe link each sample and rebuild when it moved
+        // (NEW-1).
         let exe = libproc::exe_path(pid);
+        if let Some(k) = self.known.get(&(pid, start)) {
+            if k.exe.as_deref() == exe.as_deref() {
+                return k.clone();
+            }
+        }
         let mut group = GroupHint::default();
         let (identity, fingerprint, platform) = self.identity(pid, exe.as_deref());
         if let Some(exe) = &exe {
@@ -278,7 +295,7 @@ impl Collector for MacCollector {
                 ai.gpu_ns = accel.gpu.get(&pid).copied();
                 ai.gpu_client = ai.gpu_ns.is_some();
                 ai.ane_client = accel.ane.contains(&pid);
-                let gpu_moving = ai.gpu_ns.is_some_and(|g| self.prev_gpu.get(&pid).is_some_and(|&p| g > p));
+                let gpu_moving = ai.gpu_ns.is_some_and(|g| self.prev_gpu.get(&(pid, b.start)).is_some_and(|&p| g > p));
                 let cpu_busy = cpu_ns.is_some_and(|c| {
                     self.prev_cpu.get(&(pid, b.start)).is_some_and(|&(p, t)| {
                         let wall = t.elapsed().as_nanos().max(1) as f64;
@@ -306,7 +323,7 @@ impl Collector for MacCollector {
                     ai.models = self.prober.model_names(&ai.model_files);
                 }
                 if let Some(g) = ai.gpu_ns {
-                    self.prev_gpu.insert(pid, g);
+                    self.prev_gpu.insert((pid, b.start), g);
                 }
                 if let Some(c) = cpu_ns {
                     self.prev_cpu.insert((pid, b.start), (c, Instant::now()));
@@ -346,7 +363,7 @@ impl Collector for MacCollector {
                 .or_else(|| libproc::name(s.pid))
                 .map(|n| crate::format::clean_name(&n))
                 .unwrap_or_else(|| format!("pid {}", s.pid));
-            if infos.contains_key(&s.pid) || libproc::exists(s.pid) {
+            if libproc::exists(s.pid) {
                 unreadable += 1;
             }
             processes.push(ProcessRecord { pid: s.pid, name, start: 0, ..Default::default() });
@@ -357,7 +374,7 @@ impl Collector for MacCollector {
 
         self.known.retain(|k, _| alive.contains(k));
         self.prev_cpu.retain(|k, _| alive.contains(k));
-        self.prev_gpu.retain(|p, _| infos.contains_key(p));
+        self.prev_gpu.retain(|k, _| alive.contains(k));
         self.prober.retain(&alive);
         if net.skipped > 0 {
             warnings.push(format!("nettop: skipped {} unrecognised lines", net.skipped));
@@ -408,9 +425,9 @@ fn run_once() -> Result<NettopSample> {
         let _ = std::io::Read::read_to_string(&mut BufReader::new(stdout).take(16 << 20), &mut s);
         s
     });
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
         }
         if Instant::now() > deadline {
             let _ = child.kill();
@@ -418,8 +435,13 @@ fn run_once() -> Result<NettopSample> {
             anyhow::bail!("nettop timed out");
         }
         std::thread::sleep(Duration::from_millis(2));
-    }
+    };
     out.push_str(&reader.join().unwrap_or_default());
+    // A non-zero nettop exit makes the sample untrustworthy; do not report an
+    // empty "successful" sample for it (L-C3).
+    if !status.success() {
+        anyhow::bail!("nettop exited unsuccessfully");
+    }
     Ok(nettop::parse_sample(&out))
 }
 

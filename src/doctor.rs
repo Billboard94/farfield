@@ -76,14 +76,27 @@ pub fn run(app: &mut App) -> Result<Report> {
                     let zones = app.cfg.zone_map();
                     let mine: Vec<_> = snap.sockets.iter().filter(|s| s.pid == app.self_pid).collect();
                     let far = mine.iter().filter(|s| s.remote.is_some_and(|r| zones.classify(r.ip()) == Zone::Far)).count();
+                    // M14: the invariant is zero network connections, not just
+                    // zero far-field ones; a LAN or listener socket must fail too.
+                    let connected = mine.iter().filter(|s| s.remote.is_some()).count();
+                    // deep#4: a sample carrying collector warnings is not a
+                    // complete observation; fail closed instead of passing
+                    // vacuously on an empty or failed sample.
+                    let observed = snap.warnings.is_empty();
                     SelfCheck {
-                        ok: far == 0,
+                        ok: connected == 0 && observed,
                         sockets: mine.len(),
                         far,
-                        detail: if far == 0 {
-                            format!("farfield holds {} network socket{} and 0 far-field connections.", mine.len(), if mine.len() == 1 { "" } else { "s" })
+                        detail: if !observed {
+                            format!(
+                                "the sample carried {} collector warning(s), so zero connections is unproven: {}",
+                                snap.warnings.len(),
+                                snap.warnings.join("; ")
+                            )
+                        } else if connected == 0 {
+                            format!("farfield holds {} network socket{} and no connections.", mine.len(), if mine.len() == 1 { "" } else { "s" })
                         } else {
-                            format!("farfield holds {far} far-field connection(s). It never should (P1): please report this as a bug.")
+                            format!("farfield holds {connected} connection(s), {far} far-field. It never should (P1): please report this as a bug.")
                         },
                     }
                 }

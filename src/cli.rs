@@ -432,7 +432,9 @@ fn silence(paths: crate::paths::Paths, cli: &Cli, q: &str, how: SilenceFor, lan:
 fn rules(paths: crate::paths::Paths, json: bool) -> Result<i32> {
     let mut app = App::load(paths)?;
     let r = app.store.load_rules()?;
-    let enforced = app.helper.as_mut().and_then(|h| h.rules().ok());
+    // NEW-4: a watch-only helper answers Op::Rules but cannot enforce; only a
+    // helper with the Silence capability counts as enforcing.
+    let enforced = app.helper.as_mut().filter(|h| h.can(&crate::helper::Cap::Silence)).and_then(|h| h.rules().ok());
     if json {
         #[derive(serde::Serialize)]
         struct Out<'a> {
@@ -454,8 +456,8 @@ fn rules(paths: crate::paths::Paths, json: bool) -> Result<i32> {
         println!("✕ block    {}  for every service", d.cidr);
     }
     if let Some(h) = enforced {
-        for (id, _) in h.silenced.iter().filter(|(id, _)| !r.silence.iter().any(|s| &s.id == id)) {
-            println!("✕ silence  {id}  until restart (helper only)");
+        for s in h.silenced.iter().filter(|s| !r.silence.iter().any(|x| x.id == s.id)) {
+            println!("✕ silence  {}  until restart (helper only)", s.id);
         }
     } else if !r.silence.is_empty() || !r.block_dest.is_empty() {
         match app.helper_problem {

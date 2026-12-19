@@ -13,7 +13,7 @@ pub mod linux;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::helper::{Op, RulesReply, PROTOCOL_VERSION};
+use crate::helper::{Op, RulesReply, SilencedRule, PROTOCOL_VERSION};
 use crate::model::{Millis, ServiceId};
 use crate::net::{Cidr, LanMode};
 use crate::snapshot::BlockedAttempt;
@@ -22,6 +22,51 @@ use crate::snapshot::BlockedAttempt;
 pub const MAX_RULES: usize = 4096;
 /// Most blocked destinations.
 pub const MAX_BLOCKED: usize = 4096;
+
+/// True if the CIDRs' union covers a whole address family (`0.0.0.0/0` or
+/// `::/0`). M10: two /1 rules tile a family, so the per-rule `prefix == 0`
+/// check in `Request::validate` is not enough — the union is.
+fn covers_full_space(cidrs: &[Cidr]) -> bool {
+    fn spans(mut ranges: Vec<(u128, u128)>, full_end: u128) -> bool {
+        ranges.sort();
+        let mut merged: Vec<(u128, u128)> = Vec::new();
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged.iter().any(|&(s, e)| s == 0 && e == full_end)
+    }
+    let mut v4: Vec<(u128, u128)> = Vec::new();
+    let mut v6: Vec<(u128, u128)> = Vec::new();
+    for c in cidrs {
+        match *c {
+            Cidr::V4 { net, prefix } => {
+                if prefix == 0 {
+                    v4.push((0, u128::from(u32::MAX)));
+                } else {
+                    let host = 32 - u32::from(prefix);
+                    let start = (u128::from(net) >> host) << host;
+                    v4.push((start, start + (1u128 << host) - 1));
+                }
+            }
+            Cidr::V6 { net, prefix } => {
+                if prefix == 0 {
+                    v6.push((0, u128::MAX));
+                } else {
+                    let host = 128 - u32::from(prefix);
+                    let start = (net >> host) << host;
+                    v6.push((start, start + (1u128 << host) - 1));
+                }
+            }
+        }
+    }
+    spans(v4, u128::from(u32::MAX)) || spans(v6, u128::MAX)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Silence {
@@ -68,6 +113,12 @@ impl RuleSet {
                 if !self.blocked.contains(cidr) && self.blocked.len() >= MAX_BLOCKED {
                     return Err(format!("farfieldd blocks at most {MAX_BLOCKED} destinations"));
                 }
+                // M10: the union must not tile a whole family (two /1 rules).
+                let mut all: Vec<Cidr> = self.blocked.iter().copied().collect();
+                all.push(*cidr);
+                if covers_full_space(&all) {
+                    return Err("refusing to block the whole address space".into());
+                }
                 self.blocked.insert(*cidr);
             }
             Op::UnblockDest { cidr } => {
@@ -86,6 +137,10 @@ impl RuleSet {
                 }
             }
             Op::Zones { lan, near } => {
+                // M10: a near set tiling a family makes every silence a no-op.
+                if covers_full_space(near) {
+                    return Err("a near network cannot cover the whole address space".into());
+                }
                 self.lan = *lan;
                 self.near = near.clone();
             }
@@ -133,7 +188,7 @@ impl RuleSet {
     pub fn reply(&self) -> RulesReply {
         RulesReply {
             v: PROTOCOL_VERSION,
-            silenced: self.silences.iter().map(|(id, s)| (id.clone(), s.until)).collect(),
+            silenced: self.silences.iter().map(|(id, s)| SilencedRule { id: id.clone(), until: s.until, lan: s.lan }).collect(),
             blocked_dests: self.blocked.iter().copied().collect(),
             airlocked: self.airlocked.iter().cloned().collect(),
         }
@@ -250,7 +305,7 @@ mod tests {
         assert_eq!(r.apply(&Op::UnblockDest { cidr: "198.51.100.0/24".parse().unwrap() }), Err("not blocked".into()));
         assert!(r.apply(&Op::Rules).is_err());
         let reply = r.reply();
-        assert_eq!(reply.silenced, vec![(a.clone(), Some(5000))]);
+        assert_eq!(reply.silenced, vec![crate::helper::SilencedRule { id: a.clone(), until: Some(5000), lan: true }]);
         assert_eq!(reply.blocked_dests.len(), 1);
         assert_eq!(reply.airlocked, vec![id("path:/usr/bin/ollama")]);
 

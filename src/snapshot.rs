@@ -176,9 +176,18 @@ impl Snapshot {
                 && p.ai.models.iter().all(|m| ok(m))
                 && p.ai.model_files.iter().all(|m| okp(m))
                 && p.service_hint.as_ref().is_none_or(|id| crate::model::ServiceId::parse(id.as_str()).is_ok())
+                // deep#7: code-signing identity strings reach the terminal and
+                // JSON output too, so they must be checked as well.
+                && match &p.identity {
+                    CodeIdentity::Signed { team, ident, .. } => ok(ident.as_str()) && team.as_deref().is_none_or(ok),
+                    CodeIdentity::AdHoc { ident } => ident.as_deref().is_none_or(ok),
+                    CodeIdentity::Unsigned | CodeIdentity::Invalid | CodeIdentity::Unknown => true,
+                }
         }) && self.sockets.iter().all(|s| ok(&s.state_text))
             && self.hostnames.iter().all(|(_, h)| ok(h))
             && self.warnings.iter().all(|w| ok(w))
+            // deep#7: a crafted fixture could carry an invalid service id.
+            && self.blocked.iter().all(|b| crate::model::ServiceId::parse(b.service.as_str()).is_ok())
     }
 
     /// Replaces every unsafe character with `?` (see [`Snapshot::is_clean`]).
@@ -214,7 +223,24 @@ impl Snapshot {
             if p.service_hint.as_ref().is_some_and(|id| crate::model::ServiceId::parse(id.as_str()).is_err()) {
                 p.service_hint = None;
             }
+            // deep#7: clean the code-signing identity strings as well.
+            match &mut p.identity {
+                CodeIdentity::Signed { team, ident, .. } => {
+                    fix(ident);
+                    if let Some(t) = team {
+                        fix(t);
+                    }
+                }
+                CodeIdentity::AdHoc { ident } => {
+                    if let Some(i) = ident {
+                        fix(i);
+                    }
+                }
+                CodeIdentity::Unsigned | CodeIdentity::Invalid | CodeIdentity::Unknown => {}
+            }
         }
+        // deep#7: drop a crafted invalid service id from the blocked list.
+        self.blocked.retain(|b| crate::model::ServiceId::parse(b.service.as_str()).is_ok());
         self.sockets.iter_mut().for_each(|s| fix(&mut s.state_text));
         self.hostnames.iter_mut().for_each(|(_, h)| fix(h));
         self.warnings.iter_mut().for_each(fix);

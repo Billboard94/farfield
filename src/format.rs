@@ -178,13 +178,25 @@ pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn truncate(s: &str, width: usize) -> String {
-    if s.chars().count() <= width {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if s.width() <= width {
         return s.to_string();
     }
     if width == 0 {
         return String::new();
     }
-    let mut out: String = s.chars().take(width - 1).collect();
+    // L-T9: count display columns, not chars — a CJK name is two columns wide.
+    // Reserve one column for the ellipsis.
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = UnicodeWidthChar::width(c).unwrap_or(0);
+        if w + cw > width - 1 {
+            break;
+        }
+        w += cw;
+        out.push(c);
+    }
     out.push('…');
     out
 }

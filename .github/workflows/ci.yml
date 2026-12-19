@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -79,6 +81,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: ShieldCore tests
         working-directory: shield
         run: swift test
@@ -91,12 +95,21 @@ jobs:
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
           test -x "build/Build/Products/Release/FarfieldShield.app/Contents/MacOS/farfield-shield-bridge"
           test -d "build/Build/Products/Release/FarfieldShield.app/Contents/Library/SystemExtensions/com.nearfield.farfield.shield.filter.systemextension"
+      - name: privacy (P1 grep, P2/P3 symbols — Shield too, M16)
+        run: |
+          app=shield/build/Build/Products/Release/FarfieldShield.app
+          scripts/privacy-check.sh \
+            "$app/Contents/MacOS/FarfieldShield" \
+            "$app/Contents/MacOS/farfield-shield-bridge" \
+            "$app/Contents/Library/SystemExtensions/com.nearfield.farfield.shield.filter.systemextension/Contents/MacOS/com.nearfield.farfield.shield.filter"
 
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.88
       - run: cargo check --workspace --all-targets
 
@@ -105,6 +118,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
@@ -114,6 +129,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install cargo-fuzz --locked
       - name: fuzz each parser for 60 s

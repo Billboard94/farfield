@@ -114,13 +114,20 @@ pub struct EventMerger {
     inner: Box<dyn Collector>,
     source: Source,
     flows: HashMap<u64, Tracked>,
+    /// Process start times seen in platform snapshots, to tell a reused pid
+    /// from the process a Shield event was attributed to (M6).
+    pid_starts: HashMap<Pid, Millis>,
+    /// The Shield extension generation behind the current flows (M15). A
+    /// change clears the table so a restarted filter's reused ids cannot
+    /// inherit the previous generation's identity and counters.
+    generation: u64,
     lost: u64,
     connected: bool,
 }
 
 impl EventMerger {
     pub fn new(inner: Box<dyn Collector>, source: Source) -> Self {
-        EventMerger { inner, source, flows: HashMap::new(), lost: 0, connected: false }
+        EventMerger { inner, source, flows: HashMap::new(), pid_starts: HashMap::new(), generation: 0, lost: 0, connected: false }
     }
 
     /// Whether events are flowing: capture is event-based only then.
@@ -128,12 +135,31 @@ impl EventMerger {
         self.connected
     }
 
-    fn apply(&mut self, ev: Event, blocked: &mut HashMap<(ServiceId, Pid), BlockedAttempt>, now: Millis) {
+    fn apply(&mut self, ev: Event, blocked: &mut HashMap<(ServiceId, Pid), BlockedAttempt>, now: Millis, reused: &HashSet<Pid>) {
         match ev {
-            Event::Flow { flow, pid, ppid, app_pid, service, proto, local, remote, inbound: _, opened, closed, up, down } => {
+            Event::Flow { generation, flow, pid, ppid, app_pid, service, proto, local, remote, inbound: _, opened, closed, up, down } => {
                 // SEC-3: identities from the helper are validated like any input.
                 if ServiceId::parse(service.as_str()).is_err() || pid == 0 {
                     return;
+                }
+                // M6: a Shield pid is only as good as the process behind it.
+                // A start seen in a later sample that differs from the first
+                // one means the pid was reused; and a process that started
+                // after the flow opened cannot be its owner.
+                if !pid_lifetime_ok(pid, opened, &self.pid_starts, reused)
+                    || app_pid.is_some_and(|a| a != 0 && !pid_lifetime_ok(a, opened, &self.pid_starts, reused))
+                {
+                    return;
+                }
+                // M15: the filter restarts its id counter at 1. A generation
+                // change means ids have been reused: forget the old flows
+                // instead of fusing a new flow's events into stale state.
+                // gen == 0 means an older Shield that doesn't report it.
+                if generation != 0 {
+                    if self.generation != 0 && generation != self.generation {
+                        self.flows.clear();
+                    }
+                    self.generation = generation;
                 }
                 let t = self.flows.entry(flow).or_insert_with(|| Tracked {
                     pid,
@@ -189,20 +215,24 @@ impl EventMerger {
         }
         let known: HashSet<Pid> = snap.processes.iter().map(|p| p.pid).collect();
         let mut drop_sockets: HashSet<usize> = HashSet::new();
+        // Each sampled socket may be claimed by at most one flow (NEW-12).
+        let mut claimed: HashSet<usize> = HashSet::new();
         let mut synth: Vec<SocketRecord> = Vec::new();
         let mut minimal: HashMap<Pid, ProcessRecord> = HashMap::new();
 
         for (&id, t) in self.flows.iter_mut() {
             // A sampled socket for the same flow: same process, same remote,
             // and the same local endpoint when the Shield knows it.
-            let hit = snap.sockets.iter().position(|s| {
-                s.remote == Some(t.remote)
+            let hit = snap.sockets.iter().enumerate().position(|(i, s)| {
+                !claimed.contains(&i)
+                    && s.remote == Some(t.remote)
                     && same_proto(s.proto, t.proto)
                     && (s.pid == t.pid || s.pid == t.owner())
                     && t.local.is_none_or(|l| l.port() == 0 || l == s.local)
             });
             match hit {
                 Some(i) if !t.synthetic => {
+                    claimed.insert(i);
                     t.sampled = true;
                     // Delegated: credit the originating app (§6.5).
                     snap.sockets[i].pid = t.owner();
@@ -257,14 +287,43 @@ impl EventMerger {
     }
 }
 
+/// M6: whether the platform collector still sees the same process that the
+/// Shield named. `start == 0` means the collector could not read it, so
+/// there is no lifetime to compare against (fail open for display only).
+fn pid_lifetime_ok(pid: Pid, opened: Millis, starts: &HashMap<Pid, Millis>, reused: &HashSet<Pid>) -> bool {
+    if reused.contains(&pid) {
+        return false;
+    }
+    starts.get(&pid).is_none_or(|&start| start == 0 || start <= opened)
+}
+
 impl Collector for EventMerger {
     fn sample(&mut self) -> Result<Snapshot> {
         let mut snap = self.inner.sample()?;
+        // M6: remember the first start time we see for each pid. A later
+        // different start is a reuse, so Shield events for that pid are stale.
+        let live: HashSet<Pid> = snap.processes.iter().map(|p| p.pid).collect();
+        let mut reused: HashSet<Pid> = HashSet::new();
+        for p in &snap.processes {
+            if p.start != 0 {
+                if let Some(prev) = self.pid_starts.insert(p.pid, p.start) {
+                    if prev != p.start {
+                        // M6: the pid now belongs to a different process.
+                        // Drop flows from the old one; events carrying the
+                        // old lifetime in this batch are stale too.
+                        reused.insert(p.pid);
+                        self.flows.retain(|_, t| t.pid != p.pid && t.app_pid != Some(p.pid));
+                    }
+                }
+            }
+        }
+        // Keep the lifetime table bounded by the processes still alive.
+        self.pid_starts.retain(|pid, _| live.contains(pid));
         let mut events = Vec::new();
         self.connected = self.source.drain(&mut events);
         let mut blocked: HashMap<(ServiceId, Pid), BlockedAttempt> = HashMap::new();
         for ev in events {
-            self.apply(ev, &mut blocked, snap.at);
+            self.apply(ev, &mut blocked, snap.at, &reused);
         }
         self.evict(snap.at);
         self.merge(&mut snap);
@@ -332,6 +391,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn flow(flow: u64, pid: Pid, app: Option<Pid>, service: &str, remote: &str, closed: Option<Millis>, up: u64, down: u64) -> Event {
         Event::Flow {
+            generation: 0,
             flow,
             pid,
             ppid: Some(1),
@@ -368,6 +428,64 @@ mod tests {
         let s = m.sample().unwrap();
         assert!(s.sockets.is_empty());
         assert!(m.capabilities().short_flows);
+    }
+
+    #[test]
+    fn reused_shield_pid_drops_old_flows() {
+        // M6: a Shield pid whose process start changes is a reused pid; old
+        // flows must not keep crediting traffic to it.
+        let proc = |start| ProcessRecord { pid: APP, ppid: 1, name: "Spotify".into(), start, ..Default::default() };
+        let (mut m, tx) = merger(vec![
+            Snapshot { at: 1_000, processes: vec![proc(100)], ..Default::default() },
+            Snapshot { at: 2_000, processes: vec![proc(900)], ..Default::default() },
+            Snapshot { at: 3_000, processes: vec![proc(900)], ..Default::default() },
+        ]);
+        m.sample().unwrap();
+        tx.send(flow(5, APP, None, "mac:com.spotify.client", "93.184.216.34:443", None, 10, 20)).unwrap();
+        let s = m.sample().unwrap();
+        assert!(s.sockets.iter().all(|s| s.key != Some(SYNTH_KEY | 5)), "the reused pid must not keep the old flow");
+
+        // Once the new process is established, its own events are credited.
+        tx.send(flow(5, APP, None, "mac:com.spotify.client", "93.184.216.34:443", None, 30, 40)).unwrap();
+        let s = m.sample().unwrap();
+        let synth = s.sockets.iter().find(|s| s.key == Some(SYNTH_KEY | 5)).unwrap();
+        assert_eq!((synth.bytes_out, synth.bytes_in), (Some(30), Some(40)));
+    }
+
+    #[test]
+    fn restarted_extension_flow_does_not_merge_into_stale_id() {
+        // M15: the filter restarts flow ids at 1. Without the generation
+        // token, the second flow inherits the first one's pid/remote/bytes.
+        let ev = |gen: u64, pid: Pid, remote: &str, up: u64| Event::Flow {
+            generation: gen,
+            flow: 1,
+            pid,
+            ppid: None,
+            app_pid: None,
+            service: ServiceId("mac:com.spotify.client".into()),
+            proto: Proto::Tcp,
+            local: None,
+            remote: remote.parse().unwrap(),
+            inbound: false,
+            opened: 1_000,
+            closed: None,
+            up,
+            down: 0,
+        };
+        let (mut m, tx) = merger(vec![base(1_000, vec![], vec![]), base(2_000, vec![], vec![]), base(3_000, vec![], vec![])]);
+        m.sample().unwrap();
+        tx.send(ev(1, APP, "93.184.216.34:443", 100)).unwrap();
+        let s = m.sample().unwrap();
+        let synth = s.sockets.iter().find(|s| s.key == Some(SYNTH_KEY | 1)).unwrap();
+        assert_eq!((synth.pid, synth.bytes_out), (APP, Some(100)));
+
+        tx.send(ev(2, DAEMON, "151.101.2.217:443", 5)).unwrap();
+        let s = m.sample().unwrap();
+        let synth: Vec<_> = s.sockets.iter().filter(|s| s.key == Some(SYNTH_KEY | 1)).collect();
+        assert_eq!(synth.len(), 1);
+        assert_eq!(synth[0].pid, DAEMON, "the recycled id must not keep the old owner");
+        assert_eq!(synth[0].remote.unwrap().to_string(), "151.101.2.217:443");
+        assert_eq!(synth[0].bytes_out, Some(5), "the recycled id must not keep old bytes");
     }
 
     #[test]
@@ -437,7 +555,7 @@ mod tests {
         assert_eq!(s.sockets[0].bytes_out, Some(5_000));
         let mut blocked = HashMap::new();
         for i in 0..(MAX_FLOWS as u64 + 500) {
-            m.apply(flow(100 + i, APP, None, "mac:com.spotify.client", "93.184.216.34:443", None, 1, 1), &mut blocked, 2_000);
+            m.apply(flow(100 + i, APP, None, "mac:com.spotify.client", "93.184.216.34:443", None, 1, 1), &mut blocked, 2_000, &HashSet::new());
         }
         m.evict(2_000);
         assert!(m.flows.len() <= MAX_FLOWS);

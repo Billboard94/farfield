@@ -43,7 +43,6 @@ final class FilterDataProvider: NEFilterDataProvider {
 
     override func startFilter(completionHandler: @escaping (Error?) -> Void) {
         let service = Self.service
-        XPCServer.shared.activate(service: service, identities: identities)
         // The rules file can change behind our back (`farfield release
         // --all` while the bridge is down). Check once a second.
         let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
@@ -62,7 +61,13 @@ final class FilterDataProvider: NEFilterDataProvider {
         let any = NENetworkRule(remoteNetwork: nil, remotePrefix: 0, localNetwork: nil, localPrefix: 0, protocol: .any, direction: .any)
         let settings = NEFilterSettings(rules: [NEFilterRule(networkRule: any, action: .filterData)], defaultAction: .allow)
         apply(settings) { error in
-            if let error { self.logger.error("could not apply filter settings: \(error.localizedDescription, privacy: .public)") }
+            if let error {
+                self.logger.error("could not apply filter settings: \(error.localizedDescription, privacy: .public)")
+            } else {
+                // H1: only serve XPC once the settings are actually applied, so
+                // a failed apply never reports the filter as active.
+                XPCServer.shared.activate(service: service, identities: self.identities)
+            }
             completionHandler(error)
         }
         logger.log("filter started with \(service.current.silences.count, privacy: .public) silences")
@@ -167,7 +172,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         case .unknown:
             // Nobody to attribute it to: with identity rules in force, it
             // could be any of them.
-            return blocked || rules.hasIdentityRules ? .drop : (zone == .near ? .pass : .watch)
+            return blocked || rules.hasIdentityRules(now: now) ? .drop : (zone == .near ? .pass : .watch)
         }
         // Delegated traffic (§6.5): the originating app, when it differs.
         var app: IdentityResolver.Identity?
@@ -193,7 +198,12 @@ final class FilterDataProvider: NEFilterDataProvider {
         guard let t = flows.get(flow.identifier) else { return evaluate(flow, isNew: false) != .drop }
         let now = nowMs()
         if case .drop(let reason) = Self.service.decide(service: t.record.service, ancestors: t.ancestors, remote: t.record.remote.ip, now: now) {
-            Self.service.log.append(.attempt(service: t.record.service, pid: t.record.pid, remote: t.record.remote, at: now, reason: reason))
+            // NEW-15: a cut flow stays in the table and gets more data and
+            // complete callbacks, each of which would log another attempt.
+            // Only the first cut for a flow counts.
+            if let first = flows.markCut(flow.identifier) {
+                Self.service.log.append(.attempt(service: first.0.service, pid: first.0.pid, remote: first.0.remote, at: now, reason: reason))
+            }
             return false
         }
         return true
@@ -215,6 +225,9 @@ final class FlowTable: @unchecked Sendable {
     struct Entry {
         var record: FlowRecord
         let ancestors: [ServiceID]
+        /// NEW-15: set on the first drop so later data/complete callbacks for
+        /// the same (retained) flow cannot log the attempt again.
+        var cut = false
     }
 
     private let lock = NSLock()
@@ -230,8 +243,17 @@ final class FlowTable: @unchecked Sendable {
                            inbound: inbound, opened: now)
         next += 1
         // Bounded: if reports never arrive for some flows, don't grow forever.
-        if byUUID.count >= limit, let oldest = byUUID.min(by: { $0.value.record.opened < $1.value.record.opened })?.key {
-            byUUID.removeValue(forKey: oldest)
+        // NEW-16: at the cap, evict a batch of the oldest so the O(n) scan is
+        // amortized over the batch instead of run on every new flow.
+        if byUUID.count >= limit {
+            let toRemove = byUUID.count - limit * 9 / 10
+            if toRemove > 0 {
+                var ordered: [(Millis, UUID)] = byUUID.map { ($0.value.record.opened, $0.key) }
+                ordered.sort { $0.0 < $1.0 }
+                for entry in ordered.prefix(toRemove) {
+                    byUUID.removeValue(forKey: entry.1)
+                }
+            }
         }
         byUUID[uuid] = Entry(record: r, ancestors: ancestors)
         return r
@@ -241,6 +263,17 @@ final class FlowTable: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return byUUID[uuid]
+    }
+
+    /// NEW-15: claims the first cut of a flow, returning its record only once.
+    /// Later callbacks get nil even though the entry stays for byte reports.
+    func markCut(_ uuid: UUID) -> (FlowRecord, [ServiceID])? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var e = byUUID[uuid], !e.cut else { return nil }
+        e.cut = true
+        byUUID[uuid] = e
+        return (e.record, e.ancestors)
     }
 
     func update(uuid: UUID, up: UInt64, down: UInt64, closed: Millis?) -> FlowRecord? {

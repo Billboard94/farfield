@@ -32,7 +32,7 @@ impl DestEntry {
 /// IPv4 entries live inside `::ffff:0:0/96` and only inherit from each
 /// other; IPv6 entries never apply to IPv4-mapped addresses, as in
 /// [`crate::net::ZoneMap::classify`], which reads those as IPv4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Domain {
     V4,
     V6,
@@ -70,7 +70,7 @@ fn entry(c: &Cidr) -> Option<(Domain, u32, [u8; 16])> {
 /// loopback, and blocked ranges. Each entry carries the flags of every
 /// range containing it, so a longest-prefix lookup gives an address's
 /// complete flags. An address without a match is far.
-pub fn dest_table(lan: LanMode, near: &[Cidr], blocked: &BTreeSet<Cidr>) -> Vec<DestEntry> {
+fn own_table(lan: LanMode, near: &[Cidr], blocked: &BTreeSet<Cidr>) -> BTreeMap<(Domain, u32, [u8; 16]), u32> {
     let c = |s: &str| s.parse::<Cidr>().expect("valid built-in range");
     let mut raw: Vec<(Cidr, u32)> = Vec::new();
     for s in ["127.0.0.0/8", "0.0.0.0/8", "::1/128", "::/128"] {
@@ -96,12 +96,44 @@ pub fn dest_table(lan: LanMode, near: &[Cidr], blocked: &BTreeSet<Cidr>) -> Vec<
             *own.entry(k).or_insert(0) |= flags;
         }
     }
-    own.keys()
-        .map(|&(d, prefix, addr)| {
-            let flags = own.iter().filter(|((d2, p2, a2), _)| *d2 == d && *p2 <= prefix && in_prefix(a2, *p2, &addr)).fold(0, |f, (_, v)| f | v);
-            DestEntry { prefix, addr, flags }
-        })
-        .collect()
+    own
+}
+
+pub fn dest_table(lan: LanMode, near: &[Cidr], blocked: &BTreeSet<Cidr>) -> Vec<DestEntry> {
+    let own = own_table(lan, near, blocked);
+    // M9: flags flow from a range into every more-specific range it contains.
+    // `own` is a BTreeMap keyed by (domain, prefix, addr), so it is already in
+    // shortest-prefix-first order: each entry's nearest existing ancestor has
+    // been emitted and carries the flags of *its* whole ancestor chain. Reuse
+    // that instead of re-scanning every entry for every entry (O(n^2 * 128)
+    // once per second under the rules mutex — 1.39 s at 4,366 entries).
+    // Every key's address is a masked network address (see entry()), so the
+    // ancestor at p2 is simply `addr` with bits p2.. cleared.
+    let mut out: Vec<DestEntry> = Vec::with_capacity(own.len());
+    let mut at: HashMap<(Domain, u32, [u8; 16]), usize> = HashMap::with_capacity(own.len());
+    for (&(domain, prefix, addr), &flags) in &own {
+        let mut parent = None;
+        for p2 in (0..prefix).rev() {
+            let mut net = addr;
+            let whole = (p2 / 8) as usize;
+            if p2 % 8 == 0 {
+                net[whole..].fill(0);
+            } else {
+                // Keep the high `p2 % 8` bits of this byte, clear the rest
+                // and every following byte.
+                net[whole] &= 0xffu8 << (8 - p2 % 8);
+                net[whole + 1..].fill(0);
+            }
+            if let Some(&ix) = at.get(&(domain, p2, net)) {
+                parent = Some(ix);
+                break;
+            }
+        }
+        let inherited = parent.map_or(0, |ix| out[ix].flags);
+        at.insert((domain, prefix, addr), out.len());
+        out.push(DestEntry { prefix, addr, flags: flags | inherited });
+    }
+    out
 }
 
 /// A destination's flags: what the kernel's longest-prefix lookup returns.
@@ -439,6 +471,42 @@ mod tests {
         let far_lan = dest_table(LanMode::Far, &[], &BTreeSet::new());
         assert_eq!(lookup(&far_lan, ip("192.168.1.2")), 0);
         assert_eq!(lookup(&far_lan, ip("fd00::1")), 0);
+    }
+
+    /// The old, deliberately naive all-ancestors fold, used as an oracle for
+    /// the linear-time accumulation in dest_table (M9).
+    fn reference_table(own: &BTreeMap<(Domain, u32, [u8; 16]), u32>) -> Vec<DestEntry> {
+        own.keys()
+            .map(|&(d, prefix, addr)| {
+                let flags = own.iter().filter(|((d2, p2, a2), _)| *d2 == d && *p2 <= prefix && in_prefix(a2, *p2, &addr)).fold(0, |f, (_, v)| f | v);
+                DestEntry { prefix, addr, flags }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dest_table_handles_many_ranges_quickly() {
+        // M9: the old fold took ~1.39 s here, every second under the mutex.
+        use std::time::Instant;
+        let near: Vec<Cidr> = (0..256u32).map(|i| format!("100.64.{}.0/24", i >> 8).parse().unwrap()).collect();
+        let blocked: BTreeSet<Cidr> = (0..4096u32).map(|i| format!("198.18.{}.{}/32", i >> 8, i & 0xff).parse().unwrap()).collect();
+        let start = Instant::now();
+        let t = dest_table(LanMode::Near, &near, &blocked);
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "dest_table took {elapsed:?}");
+        assert_ne!(lookup(&t, ip("198.18.15.255")) & BLOCKED, 0);
+    }
+
+    proptest! {
+        #[test]
+        fn table_matches_reference_fold(far_lan in any::<bool>(), near_ix in proptest::collection::vec(0usize..15, 0..4), blocked_ix in proptest::collection::vec(0usize..15, 0..4)) {
+            let pool = cidr_pool();
+            let lan = if far_lan { LanMode::Far } else { LanMode::Near };
+            let near: Vec<Cidr> = near_ix.iter().map(|&i| pool[i]).collect();
+            let blocked: BTreeSet<Cidr> = blocked_ix.iter().map(|&i| pool[i]).collect();
+            let own = own_table(lan, &near, &blocked);
+            prop_assert_eq!(dest_table(lan, &near, &blocked), reference_table(&own));
+        }
     }
 
     fn cidr_pool() -> Vec<Cidr> {

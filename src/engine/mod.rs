@@ -403,11 +403,24 @@ pub fn evaluate(mut prev: State, snap: &Snapshot, ctx: &Ctx<'_>) -> State {
         };
         let key = FlowKey { pid: s.pid, proto: s.proto, local: s.local, remote: Some(remote), key: s.key };
         let (cin, cout) = (s.bytes_in.unwrap_or(0), s.bytes_out.unwrap_or(0));
-        let is_new = !first && !prev.counters.contains_key(&key);
-        let (d_in, d_out) = match prev.counters.get(&key) {
-            _ if first => (0, 0),
+        // A delegation rewrite changes only the pid between samples. Treat the
+        // re-attributed flow as continuing, not brand-new, so its cumulative
+        // bytes are not counted a second time under the new service (deep #3).
+        let direct = prev.counters.get(&key).copied();
+        let reattributed = if direct.is_none() && !first {
+            prev.counters
+                .iter()
+                .find(|(k, _)| k.pid != s.pid && k.proto == s.proto && k.local == s.local && k.remote == Some(remote) && k.key == s.key)
+                .map(|(_, v)| *v)
+        } else {
+            None
+        };
+        let prior = direct.or(reattributed);
+        let is_new = !first && prior.is_none();
+        let (d_in, d_out) = match prior {
+            None if first => (0, 0),
             // Counters that went backwards were reset: count from zero.
-            Some(&(pin, pout)) => (if cin >= pin { cin - pin } else { cin }, if cout >= pout { cout - pout } else { cout }),
+            Some((pin, pout)) => (if cin >= pin { cin - pin } else { cin }, if cout >= pout { cout - pout } else { cout }),
             None => (cin, cout),
         };
         counters.insert(key, (cin, cout));
@@ -428,15 +441,16 @@ pub fn evaluate(mut prev: State, snap: &Snapshot, ctx: &Ctx<'_>) -> State {
             a.blocklisted.push(remote.ip());
         }
         if zone == Zone::Far {
-            a.up += d_out;
-            a.down += d_in;
+            a.up = a.up.saturating_add(d_out);
+            a.down = a.down.saturating_add(d_in);
             if is_new && s.state != SockState::Listen {
                 a.new_conns += 1;
             }
-            *a.orgs.entry(org.clone().unwrap_or_else(|| remote.ip().to_string())).or_default() += cin + cout + 1;
+            let org_slot = a.orgs.entry(org.clone().unwrap_or_else(|| remote.ip().to_string())).or_default();
+            *org_slot = org_slot.saturating_add(cin).saturating_add(cout).saturating_add(1);
             let t = pid_far.entry(s.pid).or_default();
-            t.up += d_out;
-            t.down += d_in;
+            t.up = t.up.saturating_add(d_out);
+            t.down = t.down.saturating_add(d_in);
             if is_new {
                 t.new_conns += 1;
             }
@@ -534,9 +548,9 @@ pub fn evaluate(mut prev: State, snap: &Snapshot, ctx: &Ctx<'_>) -> State {
         svc.reaches = orgs.into_iter().map(|(o, _)| o).collect();
 
         update_window(&mut svc, Bucket { at: now, up: a.up, down: a.down, new_conns: a.new_conns, attempts }, now, window_ms);
-        svc.lifetime.up_bytes += a.up;
-        svc.lifetime.down_bytes += a.down;
-        svc.lifetime.attempts_blocked += u64::from(attempts);
+        svc.lifetime.up_bytes = svc.lifetime.up_bytes.saturating_add(a.up);
+        svc.lifetime.down_bytes = svc.lifetime.down_bytes.saturating_add(a.down);
+        svc.lifetime.attempts_blocked = svc.lifetime.attempts_blocked.saturating_add(u64::from(attempts));
         if a.up + a.down > 0 || a.new_conns > 0 || attempts > 0 || svc.far_flows().next().is_some() {
             svc.last_far_activity = Some(now);
         }
@@ -637,10 +651,25 @@ pub fn evaluate(mut prev: State, snap: &Snapshot, ctx: &Ctx<'_>) -> State {
     st
 }
 
-/// The least trustworthy identity among a service's processes: one invalid
-/// or unsigned helper inside a signed bundle must not hide behind it.
+/// The least trustworthy identity among a service's processes: an invalid,
+/// unsigned or ad-hoc member must not hide behind a signed one. Ranked so the
+/// verdict never depends on pid order (M1).
 fn worst_identity(members: &[&ProcessRecord]) -> Option<CodeIdentity> {
-    members.iter().find(|p| p.identity == CodeIdentity::Invalid).map(|_| CodeIdentity::Invalid)
+    fn rank(id: &CodeIdentity) -> u8 {
+        match id {
+            CodeIdentity::Invalid => 3,
+            CodeIdentity::Unsigned => 2,
+            CodeIdentity::AdHoc { .. } => 1,
+            CodeIdentity::Signed { .. } | CodeIdentity::Unknown => 0,
+        }
+    }
+    let mut worst: Option<&CodeIdentity> = None;
+    for p in members {
+        if worst.is_none_or(|w| rank(&p.identity) > rank(w)) {
+            worst = Some(&p.identity);
+        }
+    }
+    worst.filter(|w| rank(w) > 0).cloned()
 }
 
 fn update_window(svc: &mut Service, b: Bucket, now: Millis, window_ms: u64) {
@@ -650,10 +679,10 @@ fn update_window(svc: &mut Service, b: Bucket, now: Millis, window_ms: u64) {
     }
     let mut st = WindowStats::default();
     for x in &svc.window {
-        st.up_bytes += x.up;
-        st.down_bytes += x.down;
-        st.new_conns += x.new_conns;
-        st.attempts_blocked += x.attempts;
+        st.up_bytes = st.up_bytes.saturating_add(x.up);
+        st.down_bytes = st.down_bytes.saturating_add(x.down);
+        st.new_conns = st.new_conns.saturating_add(x.new_conns);
+        st.attempts_blocked = st.attempts_blocked.saturating_add(x.attempts);
     }
     // Recent rate: the samples inside the last RATE_SPAN_MS, over the time
     // they actually cover.
