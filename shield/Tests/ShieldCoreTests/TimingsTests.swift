@@ -15,7 +15,7 @@ final class TimingsTests: XCTestCase {
 
     func testCapKeepsCountAndMax() {
         let t = FilterTimings(cap: 3)
-        for us in [5, 6, 7, 900, 8] { t.record(.data, micros: UInt64(us)) }
+        for us in [5, 6, 7, 900, 8] { t.record(.verdict, micros: UInt64(us)) }
         let s = t.drain()[0]
         XCTAssertEqual(s.count, 5)
         XCTAssertEqual(s.max, 900, "the max survives the cap")

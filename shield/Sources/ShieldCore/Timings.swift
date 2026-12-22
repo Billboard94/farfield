@@ -1,18 +1,16 @@
 import Foundation
 
 /// Where the filter's time goes (§10.4): how long a new flow waits for its
-/// verdict, how much of that is identity resolution, and how long data
-/// callbacks take. Durations only: no endpoints, no payload (P3).
+/// verdict, and how long identity resolution takes. Durations only: no endpoints, no payload (P3).
 public final class FilterTimings: @unchecked Sendable {
     public enum Stage: String, CaseIterable, Sendable {
         /// `handleNewFlow`, start to verdict: the flow's first packet waits this long.
         case verdict
-        /// Identity resolution on a cache miss (code signature checks).
+        /// Identity resolution on a cache miss (code signature checks). Part
+        /// of a flow's wait only while a rule could apply to it.
         case identity
         /// The parent-chain walk on a cache miss.
         case ancestors
-        /// One data callback.
-        case data
     }
 
     public struct Summary: Equatable, Sendable {

@@ -19,6 +19,16 @@ public enum Decision: Equatable, Sendable {
     case drop(DropReason)
 }
 
+/// What a new flow needs before its verdict (`RuleSet.gate`).
+public enum FlowGate: Equatable, Sendable {
+    /// Near field, and no rule reaches it: allow, nothing to record.
+    case near
+    /// No rule can apply, whoever owns it: allow without waiting to find out.
+    case open
+    /// A rule may apply: the verdict depends on the owner.
+    case identify
+}
+
 /// Every rule the Shield enforces, and the decision for one flow. Pure, so
 /// the extension's only job is to feed it flows.
 public struct RuleSet: Equatable, Sendable {
@@ -71,6 +81,18 @@ public struct RuleSet: Equatable, Sendable {
         remote.map { r in blocked.contains(where: { $0.contains(r) }) } ?? false
     }
 
+    /// Whether the verdict for a new flow to `remote` has to wait for its
+    /// owner's identity, which can take a second when the system is busy.
+    /// With no rule that could match, nothing waits. An unknown remote counts
+    /// as far field.
+    public func gate(remote: IPAddress?, now: Millis) -> FlowGate {
+        if isBlocked(remote) { return .identify }
+        if remote.map(zones.classify) == .near {
+            return silences.values.contains { $0.lan && isActive($0, now: now) } ? .identify : .near
+        }
+        return hasIdentityRules(now: now) ? .identify : .open
+    }
+
     /// The verdict for a flow from `service` (or a process descending from
     /// one of `ancestors`, for airlock's spawned scope) to `remote`. An
     /// unknown remote counts as far field: fail closed.
@@ -88,14 +110,18 @@ public struct RuleSet: Equatable, Sendable {
     }
 
     private func activeSilence(_ id: ServiceID, now: Millis) -> Silence? {
-        silences[id].flatMap { s in s.until.map { $0 > now } ?? true ? s : nil }
+        silences[id].flatMap { isActive($0, now: now) ? $0 : nil }
+    }
+
+    private func isActive(_ s: Silence, now: Millis) -> Bool {
+        s.until.map { $0 > now } ?? true
     }
 
     /// Whether any rule is about identities (as opposed to destinations).
     /// Expiry-aware: a timed silence that has lapsed no longer counts, so
     /// unknown flows are not dropped forever after it ends (NEW-14).
     public func hasIdentityRules(now: Millis) -> Bool {
-        silences.values.contains { s in s.until.map { $0 > now } ?? true } || !airlocked.isEmpty
+        silences.values.contains { isActive($0, now: now) } || !airlocked.isEmpty
     }
 
     /// A process that is, or descends from, a silenced or airlocked service.

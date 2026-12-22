@@ -19,7 +19,16 @@ pub const LIMITATIONS: &[&str] = &[
     "short-lived flows between samples, unless an event-based backend is active",
     #[cfg(target_os = "linux")]
     "a new process of a silenced service can reach the far field until farfieldd tags it (well under a second; the flow is then cut)",
+    #[cfg(target_os = "macos")]
+    "Shield judges connections as they open: one already open when a rule is made runs until it closes",
 ];
+
+/// Added to the confirmation of a new rule. Shield never holds the traffic of
+/// an open connection, so it can't cut one (§10.4); farfieldd can.
+#[cfg(target_os = "macos")]
+pub const OPEN_FLOWS_NOTE: &str = " Connections already open run until they close; restart the app to end them now.";
+#[cfg(not(target_os = "macos"))]
+pub const OPEN_FLOWS_NOTE: &str = "";
 
 pub const FOOTER: &str = "Observed, not guaranteed. farfield sees this machine's sockets only; see `farfield doctor`.";
 /// Shield exists on macOS only; on Linux sampling is all there is (v1.0).

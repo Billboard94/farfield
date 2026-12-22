@@ -1341,7 +1341,7 @@ fn draw_overlay(f: &mut Frame, tui: &Tui) {
         }
         Overlay::Silence { name, choice, lan, .. } => {
             let w = 68u16;
-            let text = format!("Silence {name}? It keeps running, it just can't reach the far field. `u` undoes it.");
+            let text = format!("Silence {name}? It keeps running, it just can't reach the far field. `u` undoes it.{}", crate::report::OPEN_FLOWS_NOTE);
             let lines = wrap(&text, (w - 4) as usize);
             let r = dialog(f, &t, w, lines.len() as u16 + 7, "Silence");
             let buf = f.buffer_mut();

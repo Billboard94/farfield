@@ -16,6 +16,7 @@ use crate::model::{CaptureMode, Millis, Mode, Pid, ServiceId};
 use crate::net::Cidr;
 use crate::paths::Paths;
 use crate::policy::{DestRule, Policy, RulesFile, SilenceRule, Store, TrustEntry};
+use crate::report::OPEN_FLOWS_NOTE;
 use crate::snapshot::Snapshot;
 
 const POLICY_RELOAD: Duration = Duration::from_secs(2);
@@ -421,7 +422,7 @@ impl App {
         }
         self.helper_for(Cap::Silence)?.silence(id, until, lan, how == SilenceFor::UntilRestart)?;
         self.reload_policy(now)?;
-        Ok(format!("Silenced {name} {}. It keeps running, it just can't reach the far field. `u` undoes it.", how.label()))
+        Ok(format!("Silenced {name} {}. It keeps running, it just can't reach the far field. `u` undoes it.{OPEN_FLOWS_NOTE}", how.label()))
     }
 
     pub fn release(&mut self, id: &ServiceId, name: &str) -> Result<String> {
@@ -498,7 +499,7 @@ impl App {
         self.store.save_rules(&r)?;
         self.helper_for(Cap::BlockDest)?.block_dest(cidr)?;
         self.reload_policy(self.now())?;
-        Ok(format!("Blocked {cidr} for every service."))
+        Ok(format!("Blocked {cidr} for every service.{OPEN_FLOWS_NOTE}"))
     }
 
     pub fn unblock_dest(&mut self, cidr: Cidr) -> Result<String> {
@@ -640,9 +641,11 @@ impl App {
                 // farfield is running, so say so instead of implying the
                 // runtime is already sealed.
                 match m {
-                    crate::config::AirlockMode::Always => format!("Airlock on for {name}: it can never reach the far field while farfield is running."),
+                    crate::config::AirlockMode::Always => {
+                        format!("Airlock on for {name}: it can never reach the far field while farfield is running.{OPEN_FLOWS_NOTE}")
+                    }
                     crate::config::AirlockMode::Session => {
-                        format!("Airlock on for {name}: no far-field traffic while it is inferring and farfield is running.")
+                        format!("Airlock on for {name}: no far-field traffic while it is inferring and farfield is running.{OPEN_FLOWS_NOTE}")
                     }
                 }
             }

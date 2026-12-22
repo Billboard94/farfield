@@ -44,6 +44,35 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(r.hasIdentityRules(now: 0))
     }
 
+    /// Without a rule that could match, a flow never waits for its owner's
+    /// identity: a Shield with no rules must not slow or break anything.
+    func testGateWaitsOnlyWhenARuleCouldMatch() {
+        var r = RuleSet()
+        XCTAssertEqual(r.gate(remote: far, now: 0), .open)
+        XCTAssertEqual(r.gate(remote: nil, now: 0), .open)
+        XCTAssertEqual(r.gate(remote: lan, now: 0), .near)
+
+        r.apply(.blockDest(CIDR("93.184.216.0/24")!))
+        XCTAssertEqual(r.gate(remote: far, now: 0), .identify, "the attempt names its owner")
+        XCTAssertEqual(r.gate(remote: IPAddress("1.1.1.1")!, now: 0), .open, "other destinations are unaffected")
+        r.apply(.releaseAll)
+
+        r.apply(.silence(id: spotify, until: 10_000, lan: false, untilRestart: false))
+        XCTAssertEqual(r.gate(remote: far, now: 9_999), .identify)
+        XCTAssertEqual(r.gate(remote: nil, now: 9_999), .identify, "unknown counts as far")
+        XCTAssertEqual(r.gate(remote: lan, now: 9_999), .near)
+        XCTAssertEqual(r.gate(remote: far, now: 10_000), .open, "expired even before expire() runs")
+
+        r.apply(.silence(id: spotify, until: 10_000, lan: true, untilRestart: false))
+        XCTAssertEqual(r.gate(remote: lan, now: 9_999), .identify)
+        XCTAssertEqual(r.gate(remote: lan, now: 10_000), .near)
+        r.apply(.releaseAll)
+
+        r.apply(.airlock(id: ollama, on: true))
+        XCTAssertEqual(r.gate(remote: far, now: 0), .identify)
+        XCTAssertEqual(r.gate(remote: lan, now: 0), .near)
+    }
+
     func testLoosening() {
         var r = RuleSet()
         XCTAssertFalse(r.loosens(.silence(id: spotify, until: nil, lan: false, untilRestart: false)), "a new silence tightens")

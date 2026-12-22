@@ -7,7 +7,7 @@ airlock local AI runtimes on macOS (§10.4). It has three parts, all in
 | Part | Runs as | Does |
 |---|---|---|
 | **Farfield Shield.app** (`App/`) | you, when opened | Installs and switches on the filter and the bridge. Has an Uninstall button. Makes no rules. |
-| **Filter** (`Filter/`), a Network Extension system extension | root | Sees every TCP and UDP flow. Allows near-field flows at once. Drops far-field flows from silenced, airlocked or blocked services and counts them as attempts. Reads byte *counts* only, never content. |
+| **Filter** (`Filter/`), a Network Extension system extension | root | Sees every TCP and UDP flow as it opens, and allows or drops it then. Drops far-field flows from silenced, airlocked or blocked services and counts them as attempts. Gets byte *counts* from the system, never sees content. |
 | **Bridge** (`Sources/farfield-shield-bridge`), a LaunchAgent | you | Serves the §10.2 socket at `~/Library/Application Support/farfield/shield.sock` (mode 0600) and relays to the filter over XPC. |
 
 `ShieldCore` (`Sources/ShieldCore`) holds everything that can be tested
@@ -45,8 +45,7 @@ so the wire format can't drift.
 - Every doubt resolves towards the rules. Blocked destinations are checked
   before identity. A flow with an unknown remote counts as far field. A
   process that can't be identified is dropped while any silence or airlock is
-  in force. A flow missing from the filter's table is evaluated again, never
-  passed through.
+  in force.
 - Rule changes are logged to the unified log
   (`log show --predicate 'subsystem == "com.nearfield.farfield.shield"'`).
 - No network connections, no DNS (P1, P2). Hostnames in flow endpoints are
@@ -76,7 +75,17 @@ drops. The app says so. "Turn on" changes only what is off: it leaves a
 filter that is already on (and an extension of the same version) alone, and
 only registers the bridge.
 
-While on, each new far-field flow waits in `handleNewFlow` for its verdict.
+The filter judges a flow once, when it opens, and never touches its data. So a
+connection that is already open when you silence its service, airlock it or
+block its destination **runs until it closes**; restart the app to end it
+sooner. (Up to 0.1.4 the filter kept every far-field flow under data filtering
+to be able to cut it. The kernel then holds each packet until the filter
+answers. It is the likely cause of FaceTime calls losing their outgoing audio
+and video while the Shield was on.)
+
+With no rule that could match, a new flow is allowed at once and its owner is
+looked up afterwards. While a silence or airlock is in force, each new
+far-field flow waits in `handleNewFlow` for its verdict.
 The first flow of a process the filter hasn't seen yet pays for the code
 signature checks of the process and its parent chain; later ones hit the
 cache (5 minutes per process). The filter logs where its time goes, as
@@ -86,9 +95,8 @@ durations only (no endpoints):
 /usr/bin/log stream --predicate 'subsystem == "com.nearfield.farfield.shield" AND category == "timing"'
 ```
 
-- Every 10 s while flows arrive: `verdict`, `identity` (cache misses),
-  `ancestors` (parent-chain walk) and `data` (data callbacks), each with
-  count, p50, p95 and max, plus identity cache hits and misses.
+- Every 10 s while flows arrive: `verdict`, `identity` (cache misses) and
+  `ancestors` (parent-chain walk), each with count, p50, p95 and max, plus identity cache hits and misses.
 - At once, any verdict that took 20 ms or more, with the service it was for.
 
 The `verdict` interval is also an `os_signpost`, for Instruments. In zsh,
@@ -148,7 +156,13 @@ approve them (§14.5):
       delegation.
 - [ ] S3: silence an updater; new connections are dropped and its attempts
       count in the TUI.
-- [ ] Silencing a service mid-download cuts the open connection.
+- [ ] Silencing a service mid-download: the open connection finishes, its next
+      one is dropped, and the confirmation said so.
+- [ ] FaceTime, Shield on with no rules, then with an unrelated service
+      silenced: call for 5 minutes, hang up, call again at once. The other side
+      sees and hears you throughout. After each call this prints 0 (thousands
+      means outgoing media was stuck in this Mac):
+      `/usr/bin/log show --last 10m --predicate 'process == "avconferenced" AND eventMessage CONTAINS "direct write failed"' | grep -c error_number`
 - [ ] Delegated attribution: a Safari download through `nsurlsessiond` shows
       under Safari.
 - [ ] S10: airlock a runtime; a far-field request from it and from a child

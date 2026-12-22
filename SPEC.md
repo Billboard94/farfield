@@ -361,7 +361,7 @@ in both directions, is blocked. Near-field traffic is unaffected, unless
 
 - **F-ACT-1** `s` on any row opens the silence dialog: duration **15 min / 1 h / until restart / always**, with **always** as the default.
 - **F-ACT-2** The rule targets the service **identity** (§5.1), not PIDs, so it also applies to new processes of that service.
-- **F-ACT-3** The rule takes effect for new flows within 1 s, and existing far-field flows are cut too (Linux: packets dropped at once, sockets destroyed with `SOCK_DESTROY` where the kernel allows, §10.3; macOS: see §10.4).
+- **F-ACT-3** The rule takes effect for new flows within 1 s, and on Linux existing far-field flows are cut too (packets dropped at once, sockets destroyed with `SOCK_DESTROY` where the kernel allows, §10.3). On macOS they run until they close (§10.4).
 - **F-ACT-4** Blocked attempts are counted per service and shown: `silenced · 14 attempts blocked`.
 - **F-ACT-5** `u` releases a silenced service. `farfield release --all` releases everything (S7).
 - **F-ACT-6** **Guarded services** need a second confirmation that states the consequence:
@@ -803,7 +803,9 @@ pf cannot match traffic by process on macOS, so per-service silencing needs a
 - **Verdicts:**
   - Near-field flows: `.allow()` immediately, with no further callbacks (low overhead).
   - Far-field flows from silenced identities: `.drop()`, and an attempt event goes to subscribers.
-  - Other far-field flows: allow, but with a peek verdict (`filterDataVerdict(withFilterInbound:true, peekInboundBytes:0, filterOutbound:true, peekOutboundBytes:0)`), so the provider can drop the flow mid-stream if it is silenced later (F-ACT-3). Payload bytes are never read (P3). If this proves costly, fall back to "new flows only" and state it in `doctor`.
+  - Other far-field flows: `.allow()`, with byte counts and the close taken from the system's filter reports. A flow is judged once, when it opens, and its data is never requested (P3).
+  - **New flows only.** A flow already open when its service is silenced, airlocked or its destination blocked runs until it closes (F-ACT-3); the confirmation and `doctor` say so. Up to 0.1.4 the filter kept a peek verdict (`filterDataVerdict`) on every far-field flow so it could cut it later. That makes the kernel hold each packet until the extension answers, the likely cause of FaceTime calls losing their outgoing audio and video while the Shield was on. Do not bring it back for flows no rule applies to.
+  - No waiting without a reason: the owner's identity is resolved before the verdict only while a rule could match the flow, otherwise after it.
   - Attribution: `sourceAppAuditToken` and `sourceProcessAuditToken` → code identity (§6.3, §6.5).
 - **Fail-safe:** releasing all rules, or deactivating the extension in System Settings, restores normal networking. `farfield release --all` works with the Shield app closed: the bridge runs as an agent, and if it is gone the extension's rules file is cleared by the CLI with an authorisation prompt.
 - **Watch-only without Shield:** the full observation layer (§6.2) works without the extension. Only silence and blocked-attempt counts need it.
