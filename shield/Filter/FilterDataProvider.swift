@@ -152,7 +152,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             return .pass
         case .open:
             recorder.async { [self] in
-                if case .known(let owner) = owner(of: seen) { record(seen, owner) }
+                if case .known(let o) = self.owner(of: seen) { self.record(seen, o) }
             }
             return .report
         case .identify:
@@ -177,7 +177,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             return .drop
         }
         guard far else { return .pass }
-        recorder.async { [self] in record(seen, owner) }
+        recorder.async { [self] in self.record(seen, owner) }
         return .report
     }
 
