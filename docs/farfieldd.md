@@ -1,6 +1,6 @@
 # farfieldd
 
-farfieldd is farfield's Linux helper (§10.3). On its own, farfield on Linux
+farfieldd is farfield's Linux helper. On its own, farfield on Linux
 attributes only your own processes, because other users' `/proc/<pid>/fd`
 tables are closed to you. farfieldd runs as root and serves the full picture:
 every socket with its process, unit and code fingerprint, for watch and
@@ -30,7 +30,7 @@ farfield doctor                         # mode: watch+farfieldd
 - The socket is `/run/farfield/farfieldd.sock`, mode `0660`, group
   `farfield`. Only root and members of that group can connect. farfieldd
   checks the peer's credentials (`SO_PEERCRED`, and the groups of the peer
-  process itself) again on every connection (SEC-2).
+  process itself) again on every connection.
 - A member sees what `farfield` shows: every user's processes that hold
   sockets, their remote addresses, executable paths and code hashes, and the
   hostnames of those remote addresses (below). Add only people who may see
@@ -39,7 +39,7 @@ farfield doctor                         # mode: watch+farfieldd
   farfieldd subscribes to its monitor interface
   (`/run/systemd/resolve/io.systemd.Resolve.Monitor`, root only) and keeps
   the names in the answers the resolver already gave, at most 8192, in
-  memory. It never sends a query (P2). A snapshot carries names only for the
+  memory. It never sends a query. A snapshot carries names only for the
   remote addresses in that snapshot, so members learn the names of
   connections they can see, not every name anyone on the machine looked up.
   A hostname is a hint: the latest name the resolver returned for that
@@ -81,7 +81,7 @@ farfield doctor                         # mode: watch+farfieldd
   aren't recorded: remote senders could otherwise fill the map.
 
   The programs read packet lengths, socket cookies and the addresses of
-  the call, never a byte of a packet (P3). Unit tests pin the context
+  the call, never a byte of a packet. Unit tests pin the context
   fields and helpers each one may use. They allow every packet and call
   unless a rule says otherwise (below). Counts are IP packet sizes since
   attachment. With it, Linux
@@ -95,7 +95,7 @@ farfield doctor                         # mode: watch+farfieldd
 
 ## Silencing
 
-In eBPF mode the same programs also enforce rules (§10.3). Nothing else is
+In eBPF mode the same programs also enforce rules. Nothing else is
 involved: no nftables or iptables rules, and no process is moved to another
 cgroup.
 
@@ -109,7 +109,7 @@ cgroup.
   and UDP (raw, ICMP "ping", SCTP, MPTCP), near field included, because
   the packet programs can't tell their peer.
 - **How a service is matched.** farfieldd groups processes as farfield
-  does (§5.1). The guard holds:
+  does. The guard holds:
   - the process ids of every process whose service has a rule;
   - the cgroup ids of silenced units, user scopes, Flatpak and Snap apps
     (`app-gnome-firefox-1234.scope` counts as `firefox`);
@@ -178,7 +178,7 @@ cgroup.
 
 ## Protocol
 
-The §10.2 protocol:
+The helper protocol:
 
 | Op | Reply |
 |---|---|
@@ -197,7 +197,7 @@ only `CAP_SYS_PTRACE` (reading other users' fd tables and `/proc/<pid>/exe`)
 and `CAP_DAC_READ_SEARCH`. It also sets:
 
 - `RestrictAddressFamilies=AF_UNIX AF_NETLINK` and `IPAddressDeny=any`, so it
-  can't open a network connection at all (P1);
+  can't open a network connection at all;
 - `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp`,
   `NoNewPrivileges`, `MemoryDenyWriteExecute`, and a `@system-service`
   syscall filter.
@@ -209,7 +209,7 @@ are cached by inode, never by path.
 ## Limits
 
 - Without eBPF mode, UDP rows show flows without rates (Linux keeps no
-  per-socket UDP byte counters, §6.2), and nothing can be silenced.
+  per-socket UDP byte counters), and nothing can be silenced.
 - AI runtimes come from the shipped catalogue and `/etc/farfield/ai_runtimes.toml`.
   A user's own `~/.config/farfield/ai_runtimes.toml` isn't read by the helper.
 - If farfieldd stops, farfield carries on with your own processes and says

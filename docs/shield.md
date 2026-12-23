@@ -1,14 +1,14 @@
 # Farfield Shield
 
 Farfield Shield lets farfield silence services, block destinations and
-airlock local AI runtimes on macOS (§10.4). It has three parts, all in
+airlock local AI runtimes on macOS. It has three parts, all in
 `shield/`:
 
 | Part | Runs as | Does |
 |---|---|---|
 | **Farfield Shield.app** (`App/`) | you, when opened | Installs and switches on the filter and the bridge. Has an Uninstall button. Makes no rules. |
 | **Filter** (`Filter/`), a Network Extension system extension | root | Sees every TCP and UDP flow as it opens, and allows or drops it then. Drops far-field flows from silenced, airlocked or blocked services and counts them as attempts. Gets byte *counts* from the system, never sees content. |
-| **Bridge** (`Sources/farfield-shield-bridge`), a LaunchAgent | you | Serves the §10.2 socket at `~/Library/Application Support/farfield/shield.sock` (mode 0600) and relays to the filter over XPC. |
+| **Bridge** (`Sources/farfield-shield-bridge`), a LaunchAgent | you | Serves the helper socket at `~/Library/Application Support/farfield/shield.sock` (mode 0600) and relays to the filter over XPC. |
 
 `ShieldCore` (`Sources/ShieldCore`) holds everything that can be tested
 without a signed extension: the protocol parser, service identity, zones,
@@ -30,7 +30,7 @@ so the wire format can't drift.
   process that is silenced or airlocked, or was started by one, can't change
   rules even with approval. A caller the filter can't identify (exited, or
   replaced by `exec` since it connected) may only tighten rules.
-- The filter re-parses and validates every request itself (SEC-3). The bridge
+- The filter re-parses and validates every request itself. The bridge
   is not trusted.
 - The filter accepts XPC only from code signed by the same Team ID with the
   bridge's identifier. Without a Team ID in its Info.plist it accepts nobody.
@@ -48,7 +48,7 @@ so the wire format can't drift.
   in force.
 - Rule changes are logged to the unified log
   (`log show --predicate 'subsystem == "com.nearfield.farfield.shield"'`).
-- No network connections, no DNS (P1, P2). Hostnames in flow endpoints are
+- No network connections, no DNS. Hostnames in flow endpoints are
   ignored, never resolved.
 
 ## Rules
@@ -149,7 +149,7 @@ it.
 ## Integration checklist (signed build, test Mac or VM)
 
 Hosted CI can't run this, because system extensions need a person to
-approve them (§14.5):
+approve them:
 
 - [ ] Turn on: approve the extension and the login item; `farfield doctor`
       shows the Shield with caps silence, block_dest, airlock, events,
