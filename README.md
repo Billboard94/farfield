@@ -48,6 +48,23 @@ Watching needs no root and no setup. To silence services on macOS, also install
 brew install --cask billboard94/tap/farfield-shield
 ```
 
+<details>
+<summary><b>Upgrade fails with "It seems the App source is not there"</b></summary>
+
+<br />
+
+`FarfieldShield.app` was removed without Homebrew, which still has the old
+version on record. Clear the record and install again:
+
+```sh
+brew uninstall --cask --force farfield-shield
+brew install --cask billboard94/tap/farfield-shield
+```
+
+Then open Farfield Shield and approve its extension again if macOS asks.
+
+</details>
+
 On Linux, download the `.deb`, `.rpm` or tarball for your machine from the
 [releases page](https://github.com/Billboard94/farfield/releases/latest), then:
 
